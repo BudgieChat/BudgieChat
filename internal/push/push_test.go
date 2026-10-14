@@ -1,0 +1,225 @@
+package push
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"io"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"golang.org/x/oauth2"
+)
+
+func p8(t *testing.T, key any) []byte {
+	t.Helper()
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
+}
+
+func TestParseP8(t *testing.T) {
+	ec, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if got, err := ParseP8(p8(t, ec)); err != nil || !got.Equal(ec) {
+		t.Fatalf("ecdsa key: %v", err)
+	}
+	rs, _ := rsa.GenerateKey(rand.Reader, 1024)
+	for name, b := range map[string][]byte{"rsa": p8(t, rs), "not pem": []byte("hello"), "bad der": pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: []byte("x")})} {
+		if _, err := ParseP8(b); err == nil {
+			t.Errorf("%s: want error", name)
+		}
+	}
+}
+
+// verify checks an ES256 JWT with the public key and returns its claims.
+func verify(t *testing.T, jwt string, pub *ecdsa.PublicKey) map[string]any {
+	t.Helper()
+	parts := strings.Split(jwt, ".")
+	if len(parts) != 3 {
+		t.Fatalf("jwt: %s", jwt)
+	}
+	sig, _ := base64.RawURLEncoding.DecodeString(parts[2])
+	sum := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
+	if len(sig) != 64 || !ecdsa.Verify(pub, sum[:], new(big.Int).SetBytes(sig[:32]), new(big.Int).SetBytes(sig[32:])) {
+		t.Fatal("jwt signature does not verify")
+	}
+	var head, claims map[string]any
+	b, _ := base64.RawURLEncoding.DecodeString(parts[0])
+	json.Unmarshal(b, &head)
+	b, _ = base64.RawURLEncoding.DecodeString(parts[1])
+	json.Unmarshal(b, &claims)
+	if head["alg"] != "ES256" || head["kid"] != "KEY1" {
+		t.Fatalf("jwt head: %v", head)
+	}
+	return claims
+}
+
+func TestAPNs(t *testing.T) {
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	type got struct {
+		r    *http.Request
+		body map[string]any
+	}
+	reqs := make(chan got, 4)
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		json.NewDecoder(r.Body).Decode(&body)
+		reqs <- got{r, body}
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/gone"):
+			w.WriteHeader(http.StatusGone)
+			io.WriteString(w, `{"reason":"Unregistered"}`)
+		case strings.HasSuffix(r.URL.Path, "/bad"):
+			w.WriteHeader(http.StatusBadRequest)
+			io.WriteString(w, `{"reason":"BadDeviceToken"}`)
+		case strings.HasSuffix(r.URL.Path, "/busy"):
+			w.WriteHeader(http.StatusTooManyRequests)
+			io.WriteString(w, `{"reason":"TooManyRequests"}`)
+		}
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+	a := &APNs{Host: srv.URL, Topic: "com.budgiechat.budgie", KeyID: "KEY1", TeamID: "TEAM1", Key: key, Client: srv.Client()}
+	ctx := context.Background()
+
+	err := a.Send(ctx, Message{Platform: "ios", Token: "abc", Title: "#general", Body: "Ada: hi", Badge: 3, Collapse: "c:4",
+		Data: map[string]string{"channel_id": "4"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := <-reqs
+	if g.r.ProtoMajor != 2 || g.r.URL.Path != "/3/device/abc" || g.r.Header.Get("apns-topic") != "com.budgiechat.budgie" ||
+		g.r.Header.Get("apns-collapse-id") != "c:4" || g.r.Header.Get("apns-push-type") != "alert" {
+		t.Fatalf("request: %v %s %v", g.r.Proto, g.r.URL.Path, g.r.Header)
+	}
+	claims := verify(t, strings.TrimPrefix(g.r.Header.Get("authorization"), "bearer "), &key.PublicKey)
+	if claims["iss"] != "TEAM1" {
+		t.Fatalf("claims: %v", claims)
+	}
+	aps := g.body["aps"].(map[string]any)
+	if aps["badge"] != 3.0 || aps["thread-id"] != "c:4" || aps["alert"].(map[string]any)["body"] != "Ada: hi" || g.body["channel_id"] != "4" {
+		t.Fatalf("payload: %v", g.body)
+	}
+
+	// the same jwt is used until it is 50 minutes old
+	first := a.jwt
+	if j, _ := a.token(time.Now().Add(49 * time.Minute)); j != first {
+		t.Fatal("jwt made again too soon")
+	}
+	if j, _ := a.token(time.Now().Add(51 * time.Minute)); j == first {
+		t.Fatal("old jwt kept")
+	}
+
+	if err := a.Send(ctx, Message{Token: "abc", Collapse: "c:4", Clear: true}); err != nil {
+		t.Fatal(err)
+	}
+	if g := <-reqs; g.body["clear"] != true || g.body["aps"].(map[string]any)["sound"] != nil {
+		t.Fatalf("clear payload: %v", g.body)
+	}
+	for token, want := range map[string]error{"gone": ErrBadToken, "bad": ErrBadToken} {
+		if err := a.Send(ctx, Message{Token: token}); !errors.Is(err, want) {
+			t.Errorf("%s: %v", token, err)
+		}
+		<-reqs
+	}
+	if err := a.Send(ctx, Message{Token: "busy"}); err == nil || errors.Is(err, ErrBadToken) {
+		t.Errorf("busy: %v", err)
+	}
+}
+
+func TestFCM(t *testing.T) {
+	type got struct {
+		r    *http.Request
+		body map[string]any
+	}
+	reqs := make(chan got, 4)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		json.NewDecoder(r.Body).Decode(&body)
+		reqs <- got{r, body}
+		switch body["message"].(map[string]any)["token"] {
+		case "gone":
+			w.WriteHeader(http.StatusNotFound)
+			io.WriteString(w, `{"error":{"status":"NOT_FOUND","details":[{"errorCode":"UNREGISTERED"}]}}`)
+		case "broken":
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer srv.Close()
+	f := &FCM{Host: srv.URL, ProjectID: "budgie", Tokens: oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "secret"}), Client: srv.Client()}
+	ctx := context.Background()
+
+	if err := f.Send(ctx, Message{Platform: "android", Token: "abc", Title: "Ada", Body: "hi", Badge: 2, Collapse: "c:4", Data: map[string]string{"channel_id": "4"}}); err != nil {
+		t.Fatal(err)
+	}
+	g := <-reqs
+	msg := g.body["message"].(map[string]any)
+	data := msg["data"].(map[string]any)
+	if g.r.URL.Path != "/v1/projects/budgie/messages:send" || g.r.Header.Get("Authorization") != "Bearer secret" ||
+		data["tag"] != "c:4" || data["badge"] != "2" || data["channel_id"] != "4" || data["clear"] != nil ||
+		msg["android"].(map[string]any)["priority"] != "HIGH" || msg["notification"] != nil {
+		t.Fatalf("request: %s %v", g.r.URL.Path, g.body)
+	}
+	f.Send(ctx, Message{Token: "abc", Collapse: "c:4", Clear: true})
+	if msg := (<-reqs).body["message"].(map[string]any); msg["android"].(map[string]any)["priority"] != "NORMAL" || msg["data"].(map[string]any)["clear"] != "1" {
+		t.Fatalf("clear: %v", msg)
+	}
+	if err := f.Send(ctx, Message{Token: "gone"}); !errors.Is(err, ErrBadToken) {
+		t.Fatalf("gone: %v", err)
+	}
+	<-reqs
+	if err := f.Send(ctx, Message{Token: "broken"}); err == nil || errors.Is(err, ErrBadToken) {
+		t.Fatalf("broken: %v", err)
+	}
+}
+
+func TestDirect(t *testing.T) {
+	var sent []string
+	rec := senderFunc(func(_ context.Context, m Message) error { sent = append(sent, m.Platform); return nil })
+	d := Direct{IOS: rec}
+	if err := d.Send(context.Background(), Message{Platform: "ios"}); err != nil || len(sent) != 1 {
+		t.Fatalf("ios: %v", err)
+	}
+	if err := d.Send(context.Background(), Message{Platform: "android"}); err == nil {
+		t.Fatal("android is not set up")
+	}
+	if err := (Log{}).Send(context.Background(), Message{Platform: "ios"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type senderFunc func(context.Context, Message) error
+
+func (f senderFunc) Send(ctx context.Context, m Message) error { return f(ctx, m) }
+
+func TestFCMFromJSON(t *testing.T) {
+	key, _ := rsa.GenerateKey(rand.Reader, 2048)
+	sa, _ := json.Marshal(map[string]string{
+		"type": "service_account", "project_id": "budgie-prod", "client_email": "push@budgie-prod.iam.gserviceaccount.com",
+		"private_key": string(p8(t, key)), "token_uri": "https://oauth2.googleapis.com/token",
+	})
+	f, err := FCMFromJSON(context.Background(), sa)
+	if err != nil || f.ProjectID != "budgie-prod" || f.Tokens == nil {
+		t.Fatalf("%+v %v", f, err)
+	}
+	// any other credential type is refused
+	user, _ := json.Marshal(map[string]string{"type": "authorized_user", "client_id": "x", "client_secret": "y", "refresh_token": "z"})
+	if _, err := FCMFromJSON(context.Background(), user); err == nil {
+		t.Fatal("authorized_user file was accepted")
+	}
+}

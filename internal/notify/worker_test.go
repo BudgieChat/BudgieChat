@@ -1,0 +1,185 @@
+package notify
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"database/sql"
+	"errors"
+
+	"github.com/budgiechat/budgiechat/internal/store/sqlite"
+	"github.com/budgiechat/budgiechat/internal/testdb"
+)
+
+// world is a channel with ada (the writer) and bob, one message in it, and a
+// worker with a fake clock, fake devices and a fake push sender.
+type world struct {
+	t                  *testing.T
+	db                 *sqlite.Store
+	w                  *Worker
+	now                time.Time
+	bobDevices         []Device
+	sent               []Push
+	ws, bob, ch, msgID int64
+}
+
+func newWorld(t *testing.T) *world {
+	t.Helper()
+	ctx := context.Background()
+	db := testdb.New(t)
+	ws, ada := testdb.Seed(t, db)
+	x := &world{t: t, db: db, ws: ws, now: time.Now()}
+	q := db.DB()
+	err := q.QueryRowContext(ctx, `INSERT INTO users (workspace_id, email, display_name, password_hash, role)
+		VALUES (?, 'bob@x.co', 'Bob', 'x', 'member') RETURNING id`, ws).Scan(&x.bob)
+	if err == nil {
+		err = q.QueryRowContext(ctx, `INSERT INTO channels (workspace_id, kind, name, created_by, last_seq)
+			VALUES (?, 'public', 'general', ?, 1) RETURNING id`, ws, ada).Scan(&x.ch)
+	}
+	if err == nil {
+		_, err = q.ExecContext(ctx, `INSERT INTO channel_members (channel_id, user_id, notify_level)
+			VALUES (?1, ?2, 'all'), (?1, ?3, 'all')`, x.ch, ada, x.bob)
+	}
+	if err == nil {
+		err = q.QueryRowContext(ctx, `INSERT INTO messages (workspace_id, channel_id, user_id, seq, client_id, body)
+			VALUES (?, ?, ?, 1, randomblob(16), 'lunch?') RETURNING id`, ws, x.ch, ada).Scan(&x.msgID)
+	}
+	if err == nil {
+		_, err = q.ExecContext(ctx, `INSERT INTO sessions (user_id, token_hash, platform, push_token)
+			VALUES (?1, 'phone', 'ios', 'apns-token'), (?1, 'mac', 'macos', NULL)`, x.bob)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defaults := map[string]int{"notify.route_idle_s": 120, "notify.recheck_s": 60, "notify.job_ttl_h": 24}
+	x.w = NewWorker(db, func() time.Time { return x.now },
+		func(user int64) []Device {
+			if user == x.bob {
+				return x.bobDevices
+			}
+			return nil
+		},
+		func(_ int64, key string) int { return defaults[key] },
+		func(_ context.Context, p Push) { x.sent = append(x.sent, p) })
+	return x
+}
+
+// job is what the message transaction writes for bob, due after wait.
+func (x *world) job(wait time.Duration) {
+	x.t.Helper()
+	err := x.db.Notify().UpsertJobs(context.Background(), []Job{{UserID: x.bob, ChannelID: x.ch, MessageID: x.msgID, RunAt: x.now.Add(wait)}})
+	if err != nil {
+		x.t.Fatal(err)
+	}
+}
+
+// at moves the clock and runs the worker once.
+func (x *world) at(d time.Duration) int {
+	x.t.Helper()
+	x.now = x.now.Add(d)
+	n, err := x.w.Once(context.Background())
+	if err != nil {
+		x.t.Fatal(err)
+	}
+	return n
+}
+
+func (x *world) state() string {
+	var s string
+	err := x.db.DB().QueryRow("SELECT state FROM notify_jobs WHERE user_id = ?", x.bob).Scan(&s)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "gone"
+	}
+	return s
+}
+
+var atDesk = []Device{{Session: 2, Idle: 5 * time.Second}}
+
+func TestReadOnDesktopNoPush(t *testing.T) {
+	t.Parallel()
+	x := newWorld(t)
+	x.bobDevices = atDesk
+	x.job(2 * time.Minute)
+	if x.at(time.Minute) != 0 {
+		t.Fatal("job taken before run_at")
+	}
+	x.db.DB().Exec("UPDATE channel_members SET last_read_seq = 1 WHERE user_id = ?", x.bob)
+	x.at(time.Minute + time.Second)
+	if x.state() != "gone" || len(x.sent) != 0 {
+		t.Fatalf("state %s, pushes %d", x.state(), len(x.sent))
+	}
+}
+
+func TestAwayPushAfterDebounce(t *testing.T) {
+	t.Parallel()
+	x := newWorld(t)
+	x.job(10 * time.Second)
+	x.at(11 * time.Second)
+	if x.state() != "pushed" || len(x.sent) != 1 {
+		t.Fatalf("state %s, pushes %d", x.state(), len(x.sent))
+	}
+	p := x.sent[0]
+	if p.MessageID != x.msgID || p.SenderName != "Admin" || p.ChannelName != "general" || p.Body != "lunch?" ||
+		p.Count != 1 || len(p.Tokens) != 1 || p.Tokens[0].Value != "apns-token" || p.Tokens[0].Platform != "ios" {
+		t.Fatalf("push: %+v", p)
+	}
+}
+
+func TestAtDeskWaitsThenPushes(t *testing.T) {
+	t.Parallel()
+	x := newWorld(t)
+	x.bobDevices = atDesk
+	x.job(2 * time.Minute)
+	x.at(2*time.Minute + time.Second) // still at the desk: try again after recheck
+	if x.state() != "pending" || len(x.sent) != 0 {
+		t.Fatalf("at the desk: state %s, pushes %d", x.state(), len(x.sent))
+	}
+	if x.at(30*time.Second) != 0 {
+		t.Fatal("job taken before recheck")
+	}
+	x.bobDevices = nil // bob left the desk
+	x.at(31 * time.Second)
+	if x.state() != "pushed" || len(x.sent) != 1 {
+		t.Fatalf("after leaving: state %s, pushes %d", x.state(), len(x.sent))
+	}
+}
+
+func TestWorkerDrops(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	x := newWorld(t)
+
+	// bob leaves the channel: nothing to tell him
+	x.job(0)
+	x.db.DB().Exec("DELETE FROM channel_members WHERE user_id = ?", x.bob)
+	x.at(time.Second)
+	if x.state() != "gone" || len(x.sent) != 0 {
+		t.Fatalf("after leaving: %s", x.state())
+	}
+
+	// a pushed job ends after the ttl
+	x.db.DB().Exec("INSERT INTO channel_members (channel_id, user_id, notify_level) VALUES (?, ?, 'all')", x.ch, x.bob)
+	x.job(0)
+	x.at(time.Second)
+	if x.state() != "pushed" {
+		t.Fatalf("state %s", x.state())
+	}
+	x.now = x.now.Add(25 * time.Hour)
+	if err := x.w.dropOld(ctx); err != nil || x.state() != "gone" {
+		t.Fatalf("after ttl: %s %v", x.state(), err)
+	}
+}
+
+func TestRunSendsDueJobs(t *testing.T) {
+	t.Parallel()
+	x := newWorld(t)
+	x.w.now = time.Now // the real clock: the job is due now
+	x.job(0)
+	ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+	defer cancel()
+	x.w.Run(ctx) // one tick a second
+	if x.state() != "pushed" || len(x.sent) != 1 {
+		t.Fatalf("state %s, pushes %d", x.state(), len(x.sent))
+	}
+}

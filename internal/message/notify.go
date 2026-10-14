@@ -1,0 +1,49 @@
+package message
+
+import (
+	"context"
+	"time"
+
+	"github.com/budgiechat/budgiechat/internal/notify"
+	"github.com/budgiechat/budgiechat/internal/settings"
+	"github.com/budgiechat/budgiechat/store"
+)
+
+// planNotify runs eligibility and routing for a written message inside its
+// transaction, upserts the push jobs, and returns the session that shows the
+// notification for each user. only limits it to some users (new mentions of an edit).
+func (h *Handler) planNotify(ctx context.Context, tx store.Store, ws int64, m Message, only []int64) (map[int64]int64, error) {
+	var root int64
+	if m.ParentID != nil {
+		root = *m.ParentID
+	}
+	recipients, dm, err := tx.Notify().Recipients(ctx, m.ChannelID, m.ID, root, only)
+	if err != nil {
+		return nil, err
+	}
+	sec := func(key string) time.Duration {
+		return time.Duration(settings.Get[int](h.settings, ws, key)) * time.Second
+	}
+	routeIdle, escalate, debounce := sec("notify.route_idle_s"), sec("notify.escalate_after_s"), sec("notify.debounce_s")
+
+	now := time.Now()
+	msg := notify.Message{SenderID: m.UserID, DM: dm, Reply: root != 0}
+	to := map[int64]int64{}
+	var jobs []notify.Job
+	for _, r := range recipients {
+		if !notify.Eligible(msg, r, now) {
+			continue
+		}
+		var devices []notify.Device
+		for _, d := range h.hub.Devices(r.UserID) {
+			devices = append(devices, notify.Device{Session: d.Session, Mobile: d.Mobile, Locked: d.Locked, Foreground: d.Foreground, Idle: d.Idle})
+		}
+		session, active := notify.Route(devices, routeIdle)
+		if session != 0 {
+			to[r.UserID] = session
+		}
+		jobs = append(jobs, notify.Job{UserID: r.UserID, ChannelID: m.ChannelID, RootID: root, MessageID: m.ID,
+			RunAt: notify.RunAt(now, active, escalate, debounce)})
+	}
+	return to, tx.Notify().UpsertJobs(ctx, jobs)
+}

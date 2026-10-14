@@ -1,0 +1,76 @@
+package push
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"golang.org/x/oauth2"
+	"golang.org/x/oauth2/google"
+)
+
+// FCM sends data only messages with the HTTP v1 API. The app draws the notification
+// itself, so a clear can remove it.
+type FCM struct {
+	Host      string // https://fcm.googleapis.com
+	ProjectID string
+	Tokens    oauth2.TokenSource
+	Client    *http.Client
+}
+
+// FCMFromJSON reads a service account file of the Firebase project.
+func FCMFromJSON(ctx context.Context, b []byte) (*FCM, error) {
+	creds, err := google.CredentialsFromJSONWithType(ctx, b, google.ServiceAccount, "https://www.googleapis.com/auth/firebase.messaging")
+	if err != nil {
+		return nil, err
+	}
+	return &FCM{Host: "https://fcm.googleapis.com", ProjectID: creds.ProjectID, Tokens: creds.TokenSource, Client: http.DefaultClient}, nil
+}
+
+func (f *FCM) Send(ctx context.Context, m Message) error {
+	tok, err := f.Tokens.Token()
+	if err != nil {
+		return err
+	}
+	data := map[string]string{"title": m.Title, "body": m.Body, "tag": m.Collapse, "badge": strconv.Itoa(m.Badge)}
+	if m.Clear {
+		data["clear"] = "1"
+	}
+	for k, v := range m.Data {
+		data[k] = v
+	}
+	// a clear shows nothing; high priority without a visible notification makes FCM lower the app
+	priority := "HIGH"
+	if m.Clear {
+		priority = "NORMAL"
+	}
+	body, _ := json.Marshal(map[string]any{"message": map[string]any{
+		"token":   m.Token,
+		"data":    data,
+		"android": map[string]any{"priority": priority},
+	}})
+	req, err := http.NewRequestWithContext(ctx, "POST", f.Host+"/v1/projects/"+f.ProjectID+"/messages:send", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+tok.AccessToken)
+	resp, err := f.Client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusOK {
+		return nil
+	}
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode == http.StatusNotFound || strings.Contains(string(b), "UNREGISTERED") {
+		return ErrBadToken
+	}
+	return fmt.Errorf("fcm: %d %s", resp.StatusCode, b)
+}

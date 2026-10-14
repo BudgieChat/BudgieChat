@@ -1,0 +1,7 @@
+*.md
+.DS_Store
+.env
+/bin/
+/data/
+/cover.out
+/internal/webui/dist/assets/

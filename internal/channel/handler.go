@@ -1,0 +1,349 @@
+package channel
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net/http"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/budgiechat/budgiechat/internal/auth"
+	"github.com/budgiechat/budgiechat/internal/httpx"
+	"github.com/budgiechat/budgiechat/internal/realtime"
+	"github.com/budgiechat/budgiechat/internal/settings"
+	"github.com/budgiechat/budgiechat/model"
+	"github.com/budgiechat/budgiechat/store"
+)
+
+type Handler struct {
+	st       store.Store
+	settings *settings.Store
+	hub      *realtime.Hub
+}
+
+func NewHandler(st store.Store, settings *settings.Store, hub *realtime.Hub) *Handler {
+	return &Handler{st: st, settings: settings, hub: hub}
+}
+
+// event is channel.updated (refetch the channel list), member.joined or member.left.
+type event struct {
+	Type      string `json:"type"`
+	ChannelID int64  `json:"channel_id,string"`
+	UserID    int64  `json:"user_id,string,omitempty"`
+}
+
+// toMembers sends e to the members of its channel and to extra users.
+// It runs after commit; a failed lookup only costs the event, clients sync later.
+func (h *Handler) toMembers(ctx context.Context, e event, extra ...int64) {
+	ids, err := h.st.Channels().MemberIDs(ctx, e.ChannelID)
+	if err != nil {
+		slog.Warn("event not sent", "type", e.Type, "err", err)
+		return
+	}
+	h.hub.ToUsers(append(ids, extra...), e)
+}
+
+var errNotFound = store.ErrNotFound
+
+// fail writes 404 for errNotFound and 500 for the rest.
+func fail(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, errNotFound) {
+		httpx.NotFound(w)
+		return
+	}
+	httpx.Internal(w, r, err)
+}
+
+func (h *Handler) List(w http.ResponseWriter, r *http.Request) {
+	list, err := h.st.Channels().List(r.Context(), auth.FromContext(r.Context()).UserID)
+	if err != nil {
+		fail(w, r, err)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, map[string]any{"channels": list})
+}
+
+// Browse lists the public channels of the workspace.
+func (h *Handler) Browse(w http.ResponseWriter, r *http.Request) {
+	s := auth.FromContext(r.Context())
+	list, err := h.st.Channels().Public(r.Context(), s.WorkspaceID, s.UserID)
+	if err != nil {
+		fail(w, r, err)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, map[string]any{"channels": list})
+}
+
+func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
+	s := auth.FromContext(r.Context())
+	var req struct {
+		Name string `json:"name"`
+		Kind string `json:"kind"`
+	}
+	if !httpx.Decode(w, r, &req) {
+		return
+	}
+	name := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(req.Name), "#"))
+	if req.Kind == "" {
+		req.Kind = "public"
+	}
+	if req.Kind != "public" && req.Kind != "private" {
+		httpx.Error(w, http.StatusBadRequest, "invalid_input", "kind must be public or private")
+		return
+	}
+	if name == "" || utf8.RuneCountInString(name) > 80 {
+		httpx.Error(w, http.StatusBadRequest, "invalid_input", "name must be 1 to 80 characters")
+		return
+	}
+
+	ctx := r.Context()
+	var c model.Channel
+	err := h.st.Tx(ctx, func(tx store.Store) error {
+		id, err := tx.Channels().Create(ctx, s.WorkspaceID, req.Kind, name, s.UserID)
+		if err != nil {
+			return err
+		}
+		if err := tx.Channels().AddMember(ctx, id, s.UserID, "mentions"); err != nil {
+			return err
+		}
+		c, err = tx.Channels().Get(ctx, s.UserID, id)
+		return err
+	})
+	if errors.Is(err, store.ErrConflict) {
+		httpx.Error(w, http.StatusConflict, "name_taken", "a channel with this name already exists")
+		return
+	}
+	if err != nil {
+		fail(w, r, err)
+		return
+	}
+	h.hub.ToUsers([]int64{s.UserID}, event{Type: "channel.updated", ChannelID: c.ID})
+	httpx.JSON(w, http.StatusCreated, c)
+}
+
+// lookup finds a channel the user may see. Private channels and dms of others are errNotFound.
+func (h *Handler) lookup(ctx context.Context, s auth.Session, id int64) (model.ChannelAccess, error) {
+	in, err := h.st.Channels().Access(ctx, s.WorkspaceID, id, s.UserID)
+	if err == nil && in.Kind != "public" && !in.Member {
+		err = errNotFound
+	}
+	return in, err
+}
+
+// Join is for public channels only; private ones need an invite from a member.
+func (h *Handler) Join(w http.ResponseWriter, r *http.Request) {
+	s := auth.FromContext(r.Context())
+	id, ok := httpx.PathID(w, r, "id")
+	if !ok {
+		return
+	}
+	in, err := h.lookup(r.Context(), s, id)
+	if err == nil && in.Kind != "public" {
+		err = errNotFound
+	}
+	if err == nil {
+		err = h.st.Channels().AddMember(r.Context(), id, s.UserID, "mentions")
+	}
+	var c model.Channel
+	if err == nil {
+		c, err = h.st.Channels().Get(r.Context(), s.UserID, id)
+	}
+	if err != nil {
+		fail(w, r, err)
+		return
+	}
+	h.toMembers(r.Context(), event{Type: "member.joined", ChannelID: id, UserID: s.UserID})
+	httpx.JSON(w, http.StatusOK, c)
+}
+
+const dmFixed = "dm members are fixed; mute the dm instead"
+
+func (h *Handler) Leave(w http.ResponseWriter, r *http.Request) {
+	s := auth.FromContext(r.Context())
+	id, ok := httpx.PathID(w, r, "id")
+	if !ok {
+		return
+	}
+	in, err := h.lookup(r.Context(), s, id)
+	if err != nil {
+		fail(w, r, err)
+		return
+	}
+	if in.Kind == "dm" {
+		httpx.Error(w, http.StatusBadRequest, "dm_members_fixed", dmFixed)
+		return
+	}
+	if err := h.st.Channels().RemoveMember(r.Context(), id, s.UserID); err != nil {
+		fail(w, r, err)
+		return
+	}
+	h.toMembers(r.Context(), event{Type: "member.left", ChannelID: id, UserID: s.UserID}, s.UserID)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// AddMember lets a member bring someone into the channel.
+func (h *Handler) AddMember(w http.ResponseWriter, r *http.Request) {
+	s := auth.FromContext(r.Context())
+	id, ok := httpx.PathID(w, r, "id")
+	if !ok {
+		return
+	}
+	var req struct {
+		UserID httpx.ID `json:"user_id"`
+	}
+	if !httpx.Decode(w, r, &req) {
+		return
+	}
+	ctx := r.Context()
+	in, err := h.lookup(ctx, s, id)
+	if err != nil {
+		fail(w, r, err)
+		return
+	}
+	switch {
+	case in.Kind == "dm":
+		httpx.Error(w, http.StatusBadRequest, "dm_members_fixed", dmFixed)
+		return
+	case !in.Member:
+		httpx.Error(w, http.StatusForbidden, "not_a_member", "join the channel first")
+		return
+	}
+	n, err := h.st.Users().CountActive(ctx, s.WorkspaceID, []int64{int64(req.UserID)})
+	if err == nil && n == 0 {
+		httpx.Error(w, http.StatusBadRequest, "invalid_input", "no such user")
+		return
+	}
+	if err == nil {
+		err = h.st.Channels().AddMember(ctx, id, int64(req.UserID), "mentions")
+	}
+	if err != nil {
+		fail(w, r, err)
+		return
+	}
+	h.toMembers(ctx, event{Type: "member.joined", ChannelID: id, UserID: int64(req.UserID)})
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// RemoveMember is for admins and the person who made the channel.
+func (h *Handler) RemoveMember(w http.ResponseWriter, r *http.Request) {
+	s := auth.FromContext(r.Context())
+	id, ok := httpx.PathID(w, r, "id")
+	if !ok {
+		return
+	}
+	target, ok := httpx.PathID(w, r, "user_id")
+	if !ok {
+		return
+	}
+	in, err := h.lookup(r.Context(), s, id)
+	if err != nil {
+		fail(w, r, err)
+		return
+	}
+	switch {
+	case in.Kind == "dm":
+		httpx.Error(w, http.StatusBadRequest, "dm_members_fixed", dmFixed)
+		return
+	case s.Role != "admin" && in.CreatedBy != s.UserID:
+		httpx.Error(w, http.StatusForbidden, "forbidden", "only admins and the channel creator can remove people")
+		return
+	}
+	if err := h.st.Channels().RemoveMember(r.Context(), id, target); err != nil {
+		fail(w, r, err)
+		return
+	}
+	h.toMembers(r.Context(), event{Type: "member.left", ChannelID: id, UserID: target}, target)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// OpenDM returns the dm of this group of people, making it the first time.
+func (h *Handler) OpenDM(w http.ResponseWriter, r *http.Request) {
+	s := auth.FromContext(r.Context())
+	var req struct {
+		UserIDs []httpx.ID `json:"user_ids"`
+	}
+	if !httpx.Decode(w, r, &req) {
+		return
+	}
+	if len(req.UserIDs) == 0 {
+		httpx.Error(w, http.StatusBadRequest, "invalid_input", "user_ids is empty")
+		return
+	}
+	others := make([]int64, len(req.UserIDs))
+	for i, id := range req.UserIDs {
+		others[i] = int64(id)
+	}
+	key, ids, err := dmKey(s.UserID, others, settings.Get[int](h.settings, s.WorkspaceID, "dm.max_members"))
+	if err != nil {
+		httpx.Error(w, http.StatusBadRequest, "invalid_input", err.Error())
+		return
+	}
+
+	ctx := r.Context()
+	n, err := h.st.Users().CountActive(ctx, s.WorkspaceID, ids)
+	if err == nil && n != len(ids) {
+		httpx.Error(w, http.StatusBadRequest, "invalid_input", "some users do not exist or are deactivated")
+		return
+	}
+	var id int64
+	created := false
+	if err == nil {
+		id, created, err = h.st.Channels().OpenDM(ctx, s.WorkspaceID, key, s.UserID, ids)
+	}
+	var c model.Channel
+	if err == nil {
+		c, err = h.st.Channels().Get(ctx, s.UserID, id)
+	}
+	if err != nil {
+		fail(w, r, err)
+		return
+	}
+	if created {
+		h.hub.ToUsers(ids, event{Type: "channel.updated", ChannelID: id})
+	}
+	httpx.JSON(w, http.StatusOK, c)
+}
+
+// Prefs is PATCH /api/channels/{id}/prefs {"notify_level": "all", "muted": true}; both optional.
+// Muting drops the pushes still waiting for this channel.
+func (h *Handler) Prefs(w http.ResponseWriter, r *http.Request) {
+	s := auth.FromContext(r.Context())
+	id, ok := httpx.PathID(w, r, "id")
+	if !ok {
+		return
+	}
+	var req struct {
+		NotifyLevel *string `json:"notify_level"`
+		Muted       *bool   `json:"muted"`
+	}
+	if !httpx.Decode(w, r, &req) {
+		return
+	}
+	if req.NotifyLevel != nil && *req.NotifyLevel != "all" && *req.NotifyLevel != "mentions" && *req.NotifyLevel != "none" {
+		httpx.Error(w, http.StatusBadRequest, "invalid_input", "notify_level must be all, mentions or none")
+		return
+	}
+	ctx := r.Context()
+	var c model.Channel
+	err := h.st.Tx(ctx, func(tx store.Store) error {
+		if err := tx.Channels().SetPrefs(ctx, id, s.UserID, req.NotifyLevel, req.Muted); err != nil {
+			return err
+		}
+		if req.Muted != nil && *req.Muted {
+			if err := tx.Notify().DropPending(ctx, s.UserID, id); err != nil {
+				return err
+			}
+		}
+		var err error
+		c, err = tx.Channels().Get(ctx, s.UserID, id)
+		return err
+	})
+	if err != nil {
+		fail(w, r, err)
+		return
+	}
+	// the user's other devices fetch the list again
+	h.hub.ToUsers([]int64{s.UserID}, event{Type: "channel.updated", ChannelID: id})
+	httpx.JSON(w, http.StatusOK, c)
+}

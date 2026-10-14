@@ -1,0 +1,34 @@
+package file
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestCleanNames(t *testing.T) {
+	names := map[string]string{
+		"photo.png":              "photo.png",
+		"../../etc/passwd":       "passwd",
+		`C:\Users\ada\cv.pdf`:    "cv.pdf",
+		"":                       "file",
+		"/":                      "file",
+		"\xff":                   "file",
+		strings.Repeat("ş", 200): strings.Repeat("ş", 127), // 255 bytes, cut on a rune
+	}
+	for in, want := range names {
+		if got := cleanName(in); got != want {
+			t.Errorf("cleanName(%q) = %q, want %q", in, got, want)
+		}
+	}
+	mimes := map[string]string{
+		"image/png":                 "image/png",
+		"text/plain; charset=utf-8": "text/plain",
+		"":                          "application/octet-stream",
+		"not a type":                "application/octet-stream",
+	}
+	for in, want := range mimes {
+		if got := cleanMime(in); got != want {
+			t.Errorf("cleanMime(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

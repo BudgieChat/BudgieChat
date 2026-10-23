@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -43,7 +44,9 @@ func next(t *testing.T, c *websocket.Conn) map[string]any {
 		t.Fatal(err)
 	}
 	var e map[string]any
-	json.Unmarshal(b, &e)
+	if err := json.Unmarshal(b, &e); err != nil {
+		t.Fatalf("event is not a json object: %v: %.200s", err, b)
+	}
 	return e
 }
 
@@ -59,7 +62,7 @@ func TestRealtimeMessage(t *testing.T) {
 	for _, c := range []*websocket.Conn{bobWS, adminWS} { // the writer gets the echo too
 		e := next(t, c)
 		m := e["message"].(map[string]any)
-		if e["type"] != "message.new" || e["rev"] == nil || m["id"] != sent["id"] || m["client_id"] != sent["client_id"] || m["rendered"] == nil {
+		if e["type"] != "message.new" || e["rev"] == nil || m["id"] != sent["id"] || m["client_id"] != sent["client_id"] {
 			t.Fatalf("event: %v", e)
 		}
 	}
@@ -238,7 +241,7 @@ func TestNotifyRouting(t *testing.T) {
 	_, carolID := join(t, srv, admin, "carol@example.com")
 	general := channels(t, srv, admin)["general"]["id"].(string)
 	_, login := call(t, srv, "POST", "/api/login", "", map[string]any{
-		"email": "bob@example.com", "password": "bob password", "device": map[string]string{"platform": "ios", "name": "phone"},
+		"email": "bob@example.com", "auth_key": authKey("bob password"), "device": map[string]string{"platform": "ios", "name": "phone"},
 	})
 	bobMac, bobPhone := dial(t, srv, bob), dial(t, srv, login["token"].(string))
 	_, dm := call(t, srv, "POST", "/api/dms", admin, map[string]any{"user_ids": []string{bobID}})
@@ -315,7 +318,7 @@ func TestPushToken(t *testing.T) {
 	admin := setup(t, srv)
 	phoneLogin := func() string {
 		_, out := call(t, srv, "POST", "/api/login", "", map[string]any{
-			"email": "ada@example.com", "password": "correct horse", "device": map[string]string{"platform": "ios", "name": "iPhone"},
+			"email": "ada@example.com", "auth_key": authKey("correct horse"), "device": map[string]string{"platform": "ios", "name": "iPhone"},
 		})
 		return out["token"].(string)
 	}
@@ -334,7 +337,7 @@ func TestPushToken(t *testing.T) {
 	// the phone changes hands: bob logs in on it, ada's session no longer gets its pushes
 	join(t, srv, admin, "bob@example.com")
 	_, bobPhone := call(t, srv, "POST", "/api/login", "", map[string]any{
-		"email": "bob@example.com", "password": "bob password", "device": map[string]string{"platform": "ios", "name": "iPhone"},
+		"email": "bob@example.com", "auth_key": authKey("bob password"), "device": map[string]string{"platform": "ios", "name": "iPhone"},
 	})
 	if code, _ := call(t, srv, "PUT", "/api/me/push-token", bobPhone["token"].(string), map[string]any{"token": "device-1"}); code != 204 {
 		t.Fatalf("bob's put: %d", code)
@@ -370,11 +373,13 @@ func TestReadClearsPush(t *testing.T) {
 	admin := setup(t, srv)
 	bob, bobID := join(t, srv, admin, "bob@example.com")
 	_, login := call(t, srv, "POST", "/api/login", "", map[string]any{
-		"email": "bob@example.com", "password": "bob password", "device": map[string]string{"platform": "ios", "name": "phone"},
+		"email": "bob@example.com", "auth_key": authKey("bob password"), "device": map[string]string{"platform": "ios", "name": "phone"},
 	})
 	call(t, srv, "PUT", "/api/me/push-token", login["token"].(string), map[string]any{"token": "bob-phone"})
 	_, dm := call(t, srv, "POST", "/api/dms", admin, map[string]any{"user_ids": []string{bobID}})
 	dmID := dm["id"].(string)
+	_, me := call(t, srv, "GET", "/api/me", bob, nil)
+	uid := me["workspace"].(map[string]any)["uid"].(string)
 	jobs := func() int {
 		var n int
 		db.DB().QueryRowContext(t.Context(), "SELECT count(*) FROM notify_jobs WHERE user_id = ?1", bobID).Scan(&n)
@@ -399,7 +404,7 @@ func TestReadClearsPush(t *testing.T) {
 	call(t, srv, "POST", "/api/channels/"+dmID+"/read", bob, map[string]any{"seq": 3})
 	select {
 	case m := <-pushes:
-		if !m.Clear || m.Collapse != "c:"+dmID || m.Token != "bob-phone" || m.Badge != 0 {
+		if !m.Clear || m.Collapse != "c:"+uid+":"+dmID || m.Data["workspace"] != uid || m.Token != "bob-phone" || m.Badge != 0 {
 			t.Fatalf("clear: %+v", m)
 		}
 	case <-time.After(5 * time.Second):
@@ -417,10 +422,62 @@ func TestReadClearsPush(t *testing.T) {
 	call(t, srv, "POST", "/api/threads/"+root+"/read", bob, map[string]any{"message_id": reply["id"]})
 	select {
 	case m := <-pushes:
-		if !m.Clear || m.Collapse != "t:"+root {
+		if !m.Clear || m.Collapse != "t:"+uid+":"+root {
 			t.Fatalf("thread clear: %+v", m)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("no thread clear push")
+	}
+}
+
+// Logout closes the session's socket with 4001, so the app does not reconnect.
+func TestLogoutCloseCode(t *testing.T) {
+	t.Parallel()
+	srv, _ := newServer(t)
+	setup(t, srv)
+	_, login := call(t, srv, "POST", "/api/login", "", map[string]any{"email": "ada@example.com", "auth_key": authKey("correct horse"), "device": app})
+	tok := login["token"].(string)
+	c := dial(t, srv, tok)
+	if code, _ := call(t, srv, "POST", "/api/logout", tok, nil); code != 204 {
+		t.Fatalf("logout: %d", code)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, _, err := c.Read(ctx)
+	if websocket.CloseStatus(err) != 4001 {
+		t.Fatalf("close: %v", err)
+	}
+}
+
+// Sends at the same time reach a socket in rev order: a sync cursor taken from
+// the last event must never skip an earlier change.
+func TestEventsInRevOrder(t *testing.T) {
+	t.Parallel()
+	srv, _ := newServer(t)
+	admin := setup(t, srv)
+	unlimited(t, srv, admin)
+	bob, _ := join(t, srv, admin, "bob@example.com")
+	general := channels(t, srv, admin)["general"]["id"].(string)
+	ws := dial(t, srv, bob)
+	const n = 60
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Go(func() {
+			token := admin
+			if i%2 == 0 {
+				token = bob
+			}
+			call(t, srv, "POST", "/api/channels/"+general+"/messages", token, map[string]any{"client_id": clientID(), "body": "hi"})
+		})
+	}
+	wg.Wait()
+	last := 0.0
+	for range n {
+		e := next(t, ws)
+		rev, _ := e["rev"].(float64)
+		if e["type"] != "message.new" || rev <= last {
+			t.Fatalf("event after rev %v: %v", last, e)
+		}
+		last = rev
 	}
 }

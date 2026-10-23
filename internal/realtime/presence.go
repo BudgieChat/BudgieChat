@@ -107,6 +107,9 @@ func (h *Hub) subscribe(cn *conn, ids []httpx.ID) {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if !h.live(cn) {
+		return
+	}
 	h.unwatch(cn)
 	cn.watches = map[int64]struct{}{}
 	statuses := map[string]string{}

@@ -32,6 +32,19 @@ func get(a *Auth, token string) int {
 	return rec.Code
 }
 
+func TestTokenFrom(t *testing.T) {
+	for header, want := range map[string]string{
+		"Bearer abc": "abc", "bearer abc": "abc", "BEARER abc": "abc",
+		"Basic abc": "", "Bearerabc": "", "Bearer": "", "": "",
+	} {
+		r := httptest.NewRequest("GET", "/", nil)
+		r.Header.Set("Authorization", header)
+		if got := tokenFrom(r); got != want {
+			t.Errorf("%q: %q, want %q", header, got, want)
+		}
+	}
+}
+
 func lastSeen(t *testing.T, db *sqlite.Store, token string) time.Time {
 	t.Helper()
 	var ts time.Time
@@ -119,5 +132,45 @@ func TestRunDropsIdleAtStart(t *testing.T) {
 	db.DB().QueryRow("SELECT count(*) FROM sessions").Scan(&n)
 	if n != 0 {
 		t.Fatalf("idle session left: %d", n)
+	}
+}
+
+// Run writes last_seen_at on its tick; without it every active user would be
+// logged out after session_idle_days.
+func TestRunWritesLastSeen(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	a, db, _, user := newAuth(t)
+	a.every = 20 * time.Millisecond
+	token, _ := CreateSession(ctx, db, user, "ios", "phone")
+	db.DB().Exec("UPDATE sessions SET last_seen_at = ?", time.Now().Add(-24*time.Hour))
+	get(a, token)
+	run, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	a.Run(run)
+	if time.Since(lastSeen(t, db, token)) > time.Minute {
+		t.Fatal("Run did not write last_seen_at")
+	}
+}
+
+// session_idle_days is days: a day short of the limit works, a day past it does not.
+func TestIdleDaysAreDays(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	a, db, _, user := newAuth(t)
+	a.idleDays = func(int64) int { return 3 }
+	recent, _ := CreateSession(ctx, db, user, "ios", "phone")
+	old, _ := CreateSession(ctx, db, user, "macos", "mac")
+	db.DB().Exec("UPDATE sessions SET last_seen_at = ? WHERE token_hash = ?", time.Now().Add(-2*24*time.Hour), Hash(recent))
+	db.DB().Exec("UPDATE sessions SET last_seen_at = ? WHERE token_hash = ?", time.Now().Add(-4*24*time.Hour), Hash(old))
+	if get(a, recent) != 200 || get(a, old) != 401 {
+		t.Fatalf("on request: recent %d, old %d", get(a, recent), get(a, old))
+	}
+	db.DB().Exec("UPDATE sessions SET last_seen_at = ? WHERE token_hash = ?", time.Now().Add(-2*24*time.Hour), Hash(recent))
+	if err := a.dropIdle(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if get(a, recent) != 200 {
+		t.Fatal("dropIdle took a session 2 days idle with a 3 day limit")
 	}
 }

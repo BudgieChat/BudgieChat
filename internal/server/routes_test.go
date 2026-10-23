@@ -4,20 +4,24 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/budgiechat/budgiechat/internal/auth"
 	"github.com/budgiechat/budgiechat/internal/file"
+	"github.com/budgiechat/budgiechat/internal/license"
 	"github.com/budgiechat/budgiechat/internal/push"
 	"github.com/budgiechat/budgiechat/internal/realtime"
 	"github.com/budgiechat/budgiechat/internal/settings"
 	"github.com/budgiechat/budgiechat/internal/store/sqlite"
 	"github.com/budgiechat/budgiechat/internal/testdb"
+	"github.com/budgiechat/budgiechat/pro"
 )
 
 func TestHealthz(t *testing.T) {
@@ -36,8 +40,19 @@ func newServer(t *testing.T) (*httptest.Server, *sqlite.Store) {
 // newServerWith is newServer with a push sender the test can watch.
 func newServerWith(t *testing.T, pushes push.Sender) (*httptest.Server, *sqlite.Store) {
 	t.Helper()
+	return start(t, pushes, nil)
+}
+
+// newServerPro is newServer with a Pro module, as in an official build.
+func newServerPro(t *testing.T, p pro.Pro) (*httptest.Server, *sqlite.Store) {
+	t.Helper()
+	return start(t, push.Log{}, p)
+}
+
+func start(t *testing.T, pushes push.Sender, p pro.Pro) (*httptest.Server, *sqlite.Store) {
+	t.Helper()
 	db := testdb.New(t)
-	st, err := settings.Load(context.Background(), db)
+	st, err := settings.Load(context.Background(), auth.Guard(db)) // as main does
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,17 +61,26 @@ func newServerWith(t *testing.T, pushes push.Sender) (*httptest.Server, *sqlite.
 		return time.Duration(settings.Get[int](st, ws, "notify.away_after_s")) * time.Second
 	})
 	dir := t.TempDir()
-	srv := httptest.NewServer(New(Deps{Store: db, Settings: st, Auth: a, Hub: hub, Disk: file.Disk{Dir: dir}, Push: pushes}))
+	srv := httptest.NewServer(New(Deps{Store: db, Settings: st, Auth: a, Hub: hub, Disk: file.Disk{Dir: dir}, Push: pushes,
+		License: license.New(auth.Guard(db), p, hub), SetupCode: setupCode}))
 	t.Cleanup(srv.Close)
 	dataDirs.Store(srv.URL, dir)
 	return srv, db
 }
+
+const setupCode = "ABCDEFGH2345"
 
 // dataDirs maps a test server's url to its DATA_DIR.
 var dataDirs sync.Map
 
 // call sends a JSON request and decodes a JSON object back.
 func call(t *testing.T, srv *httptest.Server, method, path, token string, body any) (int, map[string]any) {
+	t.Helper()
+	return callFrom(t, srv, "", method, path, token, body)
+}
+
+// callFrom is call with the client ip in X-Forwarded-For, as a proxy sends it.
+func callFrom(t *testing.T, srv *httptest.Server, ip, method, path, token string, body any) (int, map[string]any) {
 	t.Helper()
 	var rd io.Reader
 	if body != nil {
@@ -67,14 +91,33 @@ func call(t *testing.T, srv *httptest.Server, method, path, token string, body a
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
+	if ip != "" {
+		req.Header.Set("X-Forwarded-For", ip)
+	}
 	resp, err := srv.Client().Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer resp.Body.Close()
+	return resp.StatusCode, decode(t, resp)
+}
+
+// decode reads a JSON object body. A body that says it is JSON and is not
+// fails the test: a check on the status alone would pass a broken response.
+func decode(t *testing.T, resp *http.Response) map[string]any {
+	t.Helper()
+	b, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b) == 0 || !strings.HasPrefix(resp.Header.Get("Content-Type"), "application/json") {
+		return nil
+	}
 	var out map[string]any
-	json.NewDecoder(resp.Body).Decode(&out)
-	return resp.StatusCode, out
+	if err := json.Unmarshal(b, &out); err != nil {
+		t.Fatalf("%s %s: body is not a json object: %v: %.200s", resp.Request.Method, resp.Request.URL.Path, err, b)
+	}
+	return out
 }
 
 var app = map[string]string{"platform": "macos", "name": "test mac"}
@@ -83,7 +126,7 @@ func setup(t *testing.T, srv *httptest.Server) string {
 	t.Helper()
 	code, out := call(t, srv, "POST", "/api/setup", "", map[string]any{
 		"workspace_name": "Acme", "email": "Ada@example.com", "display_name": "Ada",
-		"password": "correct horse", "device": app,
+		"auth_key": authKey("correct horse"), "salt": testSalt, "key": testKey, "device": app, "setup_code": setupCode,
 	})
 	if code != 201 {
 		t.Fatalf("setup: %d %v", code, out)
@@ -96,7 +139,7 @@ func TestAuthFlow(t *testing.T) {
 	srv, _ := newServer(t)
 	first := setup(t, srv)
 
-	login := map[string]any{"email": "ada@example.com", "password": "correct horse", "device": app}
+	login := map[string]any{"email": "ada@example.com", "auth_key": authKey("correct horse"), "device": app}
 	code, out := call(t, srv, "POST", "/api/login", "", login)
 	if code != 200 {
 		t.Fatalf("login: %d %v", code, out)
@@ -128,12 +171,21 @@ func TestAuthFlow(t *testing.T) {
 func TestSetupOnlyOnce(t *testing.T) {
 	t.Parallel()
 	srv, _ := newServer(t)
+	if _, out := call(t, srv, "GET", "/api/setup", "", nil); out["needed"] != true {
+		t.Fatalf("before setup: %v", out)
+	}
+	defer func() {
+		if _, out := call(t, srv, "GET", "/api/setup", "", nil); out["needed"] != false {
+			t.Fatalf("after setup: %v", out)
+		}
+	}()
 
 	// two setups at the same time: one wins
 	codes := make(chan int, 2)
 	for _, email := range []string{"a@example.com", "b@example.com"} {
 		b, _ := json.Marshal(map[string]any{
-			"workspace_name": "W", "email": email, "display_name": "A", "password": "12345678", "device": app,
+			"workspace_name": "W", "email": email, "display_name": "A", "auth_key": authKey("12345678"), "salt": testSalt, "key": testKey, "device": app,
+			"setup_code": setupCode,
 		})
 		go func() {
 			resp, err := srv.Client().Post(srv.URL+"/api/setup", "application/json", bytes.NewReader(b))
@@ -150,9 +202,31 @@ func TestSetupOnlyOnce(t *testing.T) {
 		t.Fatalf("got %d and %d", a, b)
 	}
 	if code, out := call(t, srv, "POST", "/api/setup", "", map[string]any{
-		"workspace_name": "W", "email": "c@example.com", "display_name": "A", "password": "12345678", "device": app,
+		"workspace_name": "W", "email": "c@example.com", "display_name": "A", "auth_key": authKey("12345678"), "salt": testSalt, "key": testKey, "device": app,
 	}); code != 409 || out["error"] != "already_set_up" {
 		t.Fatalf("third setup: %d %v", code, out)
+	}
+}
+
+func TestSetupCode(t *testing.T) {
+	t.Parallel()
+	srv, _ := newServer(t)
+	body := map[string]any{"workspace_name": "W", "email": "a@example.com", "display_name": "A", "auth_key": authKey("12345678"), "salt": testSalt, "key": testKey, "device": app}
+	for _, code := range []any{nil, "", "ABCDEFGH2346", setupCode + "X"} {
+		body["setup_code"] = code
+		if got, out := call(t, srv, "POST", "/api/setup", "", body); got != 403 || out["error"] != "bad_setup_code" {
+			t.Fatalf("code %v: %d %v", code, got, out)
+		}
+	}
+	// people copy it from a log: case and spaces do not matter
+	body["setup_code"] = " abcdefgh2345\n"
+	if got, out := call(t, srv, "POST", "/api/setup", "", body); got != 201 {
+		t.Fatalf("right code: %d %v", got, out)
+	}
+	// set up: the code no longer matters, the answer is the same for everyone
+	body["setup_code"] = ""
+	if got, out := call(t, srv, "POST", "/api/setup", "", body); got != 409 || out["error"] != "already_set_up" {
+		t.Fatalf("after setup: %d %v", got, out)
 	}
 }
 
@@ -160,7 +234,7 @@ func TestSetupRejectsBadInput(t *testing.T) {
 	t.Parallel()
 	srv, _ := newServer(t)
 	code, out := call(t, srv, "POST", "/api/setup", "", map[string]any{
-		"workspace_name": "W", "email": "not an email", "display_name": "A", "password": "12345678", "device": app,
+		"workspace_name": "W", "email": "not an email", "display_name": "A", "auth_key": authKey("12345678"), "salt": testSalt, "key": testKey, "device": app,
 	})
 	if code != 400 || out["error"] != "invalid_input" {
 		t.Fatalf("got %d %v", code, out)
@@ -177,28 +251,102 @@ func TestLoginFailures(t *testing.T) {
 	t.Parallel()
 	srv, _ := newServer(t)
 	setup(t, srv)
-	bad := map[string]any{"email": "ada@example.com", "password": "wrong password", "device": app}
+	bad := map[string]any{"email": "ada@example.com", "auth_key": authKey("wrong password"), "device": app}
 
 	if code, out := call(t, srv, "POST", "/api/login", "", map[string]any{
-		"email": "nobody@example.com", "password": "x", "device": app,
+		"email": "nobody@example.com", "auth_key": authKey("x"), "device": app,
 	}); code != 401 || out["error"] != "invalid_login" {
 		t.Fatalf("unknown email: %d %v", code, out)
 	}
 	if code, out := call(t, srv, "POST", "/api/login", "", map[string]any{
-		"email": "ada@example.com", "password": "correct horse", "device": map[string]string{"platform": "tv"},
+		"email": "ada@example.com", "auth_key": authKey("correct horse"), "device": map[string]string{"platform": "tv"},
 	}); code != 400 || out["error"] != "invalid_input" {
 		t.Fatalf("bad device: %d %v", code, out)
 	}
 
-	// default limit is 10 failed logins in 15 minutes
+	// default limit is 10 failed logins in 15 minutes, counted per client ip
 	for i := range 10 {
-		if code, _ := call(t, srv, "POST", "/api/login", "", bad); code != 401 {
+		if code, _ := callFrom(t, srv, "203.0.113.5", "POST", "/api/login", "", bad); code != 401 {
 			t.Fatalf("try %d: %d", i, code)
 		}
 	}
-	good := map[string]any{"email": "ada@example.com", "password": "correct horse", "device": app}
-	if code, out := call(t, srv, "POST", "/api/login", "", good); code != 429 || out["error"] != "too_many_attempts" {
+	good := map[string]any{"email": "ada@example.com", "auth_key": authKey("correct horse"), "device": app}
+	if code, out := callFrom(t, srv, "203.0.113.5", "POST", "/api/login", "", good); code != 429 || out["error"] != "too_many_attempts" {
 		t.Fatalf("after 10 fails: %d %v", code, out)
+	}
+	// another ip (or a spoofed header) is not blocked, but the email is over its
+	// limit, so the attempt is slowed down: the limit cannot be skipped
+	start := time.Now()
+	if code, _ := callFrom(t, srv, "203.0.113.6", "POST", "/api/login", "", bad); code != 401 || time.Since(start) < time.Second {
+		t.Fatalf("from another ip: %d after %v", code, time.Since(start))
+	}
+	// no X-Forwarded-For from the loopback test server is a proxy that hides the
+	// client: a block would lock the account for everyone, so the right password
+	// still works, slowed down
+	start = time.Now()
+	if code, out := call(t, srv, "POST", "/api/login", "", good); code != 200 || time.Since(start) < time.Second {
+		t.Fatalf("with the ip hidden: %d %v after %v", code, out, time.Since(start))
+	}
+}
+
+// An unknown email is limited like a real one, and a good login does not clear
+// what other ips piled up on the email.
+func TestLoginLimitSameForAll(t *testing.T) {
+	t.Parallel()
+	srv, _ := newServer(t)
+	admin := setup(t, srv)
+	if code, _ := call(t, srv, "PATCH", "/api/admin/settings", admin, map[string]any{"auth.login_attempts_per_15m": 3}); code != 200 {
+		t.Fatalf("settings: %d", code)
+	}
+	for _, email := range []string{"ada@example.com", "nobody@example.com"} {
+		bad := map[string]any{"email": email, "auth_key": authKey("wrong password"), "device": app}
+		for i := range 3 {
+			if code, _ := callFrom(t, srv, "203.0.113.5", "POST", "/api/login", "", bad); code != 401 {
+				t.Fatalf("%s try %d: %d", email, i, code)
+			}
+		}
+		if code, _ := callFrom(t, srv, "203.0.113.5", "POST", "/api/login", "", bad); code != 429 {
+			t.Fatalf("%s after 3 fails: %d", email, code)
+		}
+	}
+
+	good := map[string]any{"email": "ada@example.com", "auth_key": authKey("correct horse"), "device": app}
+	if code, _ := callFrom(t, srv, "203.0.113.6", "POST", "/api/login", "", good); code != 200 {
+		t.Fatalf("good login: %d", code)
+	}
+	start := time.Now()
+	if code, _ := callFrom(t, srv, "203.0.113.7", "POST", "/api/login", "", good); code != 200 || time.Since(start) < time.Second {
+		t.Fatalf("next login: %d after %v, want slowed", code, time.Since(start))
+	}
+}
+
+// One ip trying many emails gets blocked too, at 5 times the per email limit.
+func TestLoginLimitPerIP(t *testing.T) {
+	t.Parallel()
+	srv, _ := newServer(t)
+	setup(t, srv)
+	if code, out := call(t, srv, "POST", "/api/login", "", map[string]any{
+		"email": strings.Repeat("a", 250) + "@x.io", "auth_key": authKey("x"), "device": app,
+	}); code != 400 || out["error"] != "invalid_input" {
+		t.Fatalf("long email: %d %v", code, out)
+	}
+	var wg sync.WaitGroup
+	for i := range 50 {
+		wg.Go(func() {
+			bad := map[string]any{"email": fmt.Sprintf("nobody%d@example.com", i), "auth_key": authKey("x"), "device": app}
+			if code, _ := callFrom(t, srv, "2001:db8::1", "POST", "/api/login", "", bad); code != 401 {
+				t.Errorf("try %d: %d", i, code)
+			}
+		})
+	}
+	wg.Wait()
+	// same /64, yet another email
+	good := map[string]any{"email": "ada@example.com", "auth_key": authKey("correct horse"), "device": app}
+	if code, out := callFrom(t, srv, "2001:db8::2", "POST", "/api/login", "", good); code != 429 {
+		t.Fatalf("after 50 fails from the network: %d %v", code, out)
+	}
+	if code, _ := callFrom(t, srv, "2001:db9::1", "POST", "/api/login", "", good); code != 200 {
+		t.Fatalf("other network: %d", code)
 	}
 }
 
@@ -210,7 +358,7 @@ func TestLoginDeactivated(t *testing.T) {
 		t.Fatal(err)
 	}
 	code, out := call(t, srv, "POST", "/api/login", "", map[string]any{
-		"email": "ada@example.com", "password": "correct horse", "device": app,
+		"email": "ada@example.com", "auth_key": authKey("correct horse"), "device": app,
 	})
 	if code != 403 || out["error"] != "deactivated" {
 		t.Fatalf("got %d %v", code, out)
@@ -223,7 +371,7 @@ func TestWebLoginUsesCookie(t *testing.T) {
 	setup(t, srv)
 
 	b, _ := json.Marshal(map[string]any{
-		"email": "ada@example.com", "password": "correct horse",
+		"email": "ada@example.com", "auth_key": authKey("correct horse"),
 		"device": map[string]string{"platform": "web", "name": "firefox"},
 	})
 	resp, err := srv.Client().Post(srv.URL+"/api/login", "application/json", bytes.NewReader(b))
@@ -255,6 +403,15 @@ func TestWebLoginUsesCookie(t *testing.T) {
 		t.Fatalf("cross site logout: %v %v", resp, err)
 	}
 	resp.Body.Close()
+
+	// logout tells the browser to drop its cache of private files
+	req, _ = http.NewRequest("POST", srv.URL+"/api/logout", nil)
+	req.AddCookie(cookies[0])
+	resp, err = srv.Client().Do(req)
+	if err != nil || resp.StatusCode != 204 || resp.Header.Get("Clear-Site-Data") != `"cache", "storage"` {
+		t.Fatalf("logout: %v %v", resp, err)
+	}
+	resp.Body.Close()
 }
 
 func TestWebAndUnknownAPI(t *testing.T) {
@@ -264,6 +421,12 @@ func TestWebAndUnknownAPI(t *testing.T) {
 		h.ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
 		if rec.Code != code {
 			t.Errorf("%s: %d, want %d", path, rec.Code, code)
+		}
+		h := rec.Header()
+		csp := h.Get("Content-Security-Policy")
+		if code == 200 && (!strings.Contains(csp, "script-src 'self' 'wasm-unsafe-eval';") || !strings.Contains(csp, "frame-ancestors 'self'") ||
+			h.Get("X-Content-Type-Options") != "nosniff" || h.Get("Referrer-Policy") != "same-origin") {
+			t.Errorf("%s: headers %v", path, h)
 		}
 	}
 }

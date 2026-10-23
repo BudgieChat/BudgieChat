@@ -16,34 +16,27 @@ var (
 	errBadParent   = errors.New("parent_id must be a top level message of this channel")
 )
 
-// send writes a message and returns its rev, or 0 when nothing was written, and
-// the session that shows the notification for each user.
+// send writes a message, tells the channel, and returns its rev, or 0 when
+// nothing was written, and the session that shows the notification for each user.
 // rootID 0 means a top level message, anything else a reply in that thread.
 // A retry with the same client_id gets the first message back and writes nothing.
-func (h *Handler) send(ctx context.Context, s auth.Session, channelID, rootID int64, clientID, body string, fileIDs []int64) (Message, int64, map[int64]int64, error) {
+// env is the envelope of an encrypted dm message, nil for a plain one.
+func (h *Handler) send(ctx context.Context, s auth.Session, channelID, rootID int64, clientID, body string, fileIDs []int64, env []byte, https bool) (Message, int64, map[int64]int64, error) {
 	m, err := h.st.Messages().ByClientID(ctx, s.UserID, clientID)
-	if err == nil || !errors.Is(err, store.ErrNotFound) {
+	if err == nil {
+		return h.retried(ctx, s, channelID, m)
+	}
+	if !errors.Is(err, store.ErrNotFound) {
 		return m, 0, nil, err
 	}
-	ok, err := h.st.Channels().CanWrite(ctx, s.WorkspaceID, channelID, s.UserID)
-	if err == nil && !ok {
-		err = errCannotWrite
-	}
+	// checked here to turn a bad request away before the parse, and again in the transaction
+	root, err := writable(ctx, h.st, s, channelID, rootID)
 	if err != nil {
 		return m, 0, nil, err
 	}
-	var root Message
-	if rootID != 0 {
-		root, err = h.st.Messages().Get(ctx, rootID)
-		if errors.Is(err, store.ErrNotFound) || err == nil && (root.ChannelID != channelID || root.ParentID != nil || root.Deleted) {
-			return m, 0, nil, errBadParent
-		}
-		if err != nil {
-			return m, 0, nil, err
-		}
-	}
-	// parse before the transaction; nothing slow inside it
-	users, everyone, here := markdown.Mentions(markdown.Parse(body))
+	// parse before the transaction; nothing slow inside it or under the lock
+	tree := markdown.Parse(body)
+	users, everyone, here := markdown.Mentions(tree)
 	if here && !everyone {
 		// <!here> is the members online right now
 		members, err := h.st.Channels().MemberIDs(ctx, channelID)
@@ -55,7 +48,16 @@ func (h *Handler) send(ctx context.Context, s auth.Session, channelID, rootID in
 
 	var rev int64
 	var to map[int64]int64
+	h.pubMu.Lock()
+	defer h.pubMu.Unlock()
 	err = h.st.Tx(ctx, func(tx store.Store) error {
+		// the writer queue can take seconds: a removal or a deleted root may have landed meanwhile
+		if _, err := writable(ctx, tx, s, channelID, rootID); err != nil {
+			return err
+		}
+		if err := h.mayWrite(ctx, tx, s.WorkspaceID, channelID, s.UserID, env, https); err != nil {
+			return err
+		}
 		var err error
 		if rootID == 0 {
 			m, err = tx.Messages().InsertTop(ctx, s.WorkspaceID, channelID, s.UserID, clientID, body)
@@ -67,6 +69,11 @@ func (h *Handler) send(ctx context.Context, s auth.Session, channelID, rootID in
 		}
 		if err := tx.Messages().AddMentions(ctx, m, users, everyone); err != nil {
 			return err
+		}
+		if env != nil {
+			if m, err = h.seal(ctx, tx, s.UserID, m, env); err != nil {
+				return err
+			}
 		}
 		if len(fileIDs) > 0 {
 			if err := file.Attach(ctx, tx, s.UserID, m.ID, fileIDs); err != nil {
@@ -101,8 +108,49 @@ func (h *Handler) send(ctx context.Context, s auth.Session, channelID, rootID in
 	})
 	if errors.Is(err, store.ErrConflict) {
 		// a retry running at the same time won; our seq went back with our rollback
-		m, err = h.st.Messages().ByClientID(ctx, s.UserID, clientID)
+		if m, err = h.st.Messages().ByClientID(ctx, s.UserID, clientID); err != nil {
+			return m, 0, nil, err
+		}
+		return h.retried(ctx, s, channelID, m)
+	}
+	if err != nil {
 		return m, 0, nil, err
 	}
-	return m, rev, to, err
+	h.publish(ctx, s.WorkspaceID, "message.new", rev, m.ID, to)
+	if rootID != 0 {
+		// the root changed too: its reply count
+		h.publish(ctx, s.WorkspaceID, "message.updated", rev, rootID, nil)
+	}
+	return m, rev, to, nil
+}
+
+// retried gives a retry its first message only in the same channel and only
+// while the user can still read it: someone removed must not see it change.
+func (h *Handler) retried(ctx context.Context, s auth.Session, channelID int64, m Message) (Message, int64, map[int64]int64, error) {
+	ok, err := h.st.Channels().CanRead(ctx, s.WorkspaceID, m.ChannelID, s.UserID)
+	if err == nil && (!ok || m.ChannelID != channelID) {
+		err = errCannotWrite
+	}
+	if err != nil {
+		return Message{}, 0, nil, err
+	}
+	return m, 0, nil, nil
+}
+
+// writable checks that the user may post in the channel and that rootID, when
+// set, is a live top level message of it, which it returns.
+func writable(ctx context.Context, st store.Store, s auth.Session, channelID, rootID int64) (Message, error) {
+	var root Message
+	ok, err := st.Channels().CanWrite(ctx, s.WorkspaceID, channelID, s.UserID)
+	if err == nil && !ok {
+		err = errCannotWrite
+	}
+	if err != nil || rootID == 0 {
+		return root, err
+	}
+	root, err = st.Messages().Get(ctx, rootID)
+	if errors.Is(err, store.ErrNotFound) || err == nil && (root.ChannelID != channelID || root.ParentID != nil || root.Deleted) {
+		return root, errBadParent
+	}
+	return root, err
 }

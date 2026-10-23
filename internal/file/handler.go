@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"io/fs"
 	"log/slog"
 	"mime"
 	"mime/multipart"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/budgiechat/budgiechat/internal/auth"
@@ -48,6 +50,12 @@ func (h *Handler) Upload(w http.ResponseWriter, r *http.Request) {
 		tooLarge(w)
 		return
 	}
+	// the quota alone does not do: on a small disk it can be bigger than the disk
+	if !h.Disk.room(r.ContentLength) {
+		httpx.Error(w, http.StatusInsufficientStorage, "disk_full", "the server disk has no room for this file")
+		return
+	}
+	SetBodyDeadline(w, r.ContentLength)
 	p, err := filePart(r)
 	if err != nil {
 		httpx.Error(w, http.StatusBadRequest, "invalid_input", "send the file as a multipart part named file")
@@ -55,6 +63,17 @@ func (h *Handler) Upload(w http.ResponseWriter, r *http.Request) {
 	}
 	defer p.Close()
 	h.store(w, r, s, p.FileName(), p.Header.Get("Content-Type"), p, maxFile, quota)
+}
+
+// SetBodyDeadline gives the client a minute per 10 MB, at least one, to send a
+// body of n bytes: a stalled upload must not sit on its quota reservation.
+func SetBodyDeadline(w http.ResponseWriter, n int64) {
+	// the recorder in tests has no deadline, that is fine
+	http.NewResponseController(w).SetReadDeadline(time.Now().Add(bodyTimeout(n)))
+}
+
+func bodyTimeout(n int64) time.Duration {
+	return time.Duration(1+n/(10<<20)) * time.Minute
 }
 
 // filePart returns the first part of the body; it must be named file.
@@ -91,27 +110,45 @@ func (h *Handler) store(w http.ResponseWriter, r *http.Request, s auth.Session, 
 		return
 	}
 
-	n, err := h.Disk.writeTmp(id, io.LimitReader(body, maxFile+1))
-	if err != nil || n > maxFile {
-		// the client may be gone, so do not tie the cleanup to its context
-		bg := context.WithoutCancel(ctx)
-		h.Disk.Remove(id)
-		if cerr := h.st.Files().Cancel(bg, s.WorkspaceID, id, reserved); cerr != nil {
-			slog.Warn("upload not canceled, cleanup will do it", "id", id, "err", cerr)
+	rd := &bodyReader{r: body}
+	n, err := h.Disk.writeTmp(id, io.LimitReader(rd, maxFile+1))
+	if err == nil && n <= maxFile {
+		err = confirm(ctx, h.st, h.Disk, s.WorkspaceID, id, reserved, n)
+		if err == nil {
+			httpx.JSON(w, http.StatusCreated, Info{ID: id, Name: cleanName(name), Mime: cleanMime(typ), Size: n})
+			return
 		}
-		if n > maxFile {
-			tooLarge(w)
-		} else {
-			httpx.Error(w, http.StatusBadRequest, "upload_failed", "the upload did not finish")
-		}
-		return
 	}
-	if err := confirm(ctx, h.st, h.Disk, s.WorkspaceID, id, reserved, n); err != nil {
-		h.Disk.Remove(id)
+	// the client may be gone, so do not tie the cleanup to its context
+	os.Remove(h.Disk.tmp(id)) // confirm removed the stored file if it was ours
+	if cerr := h.st.Files().Cancel(context.WithoutCancel(ctx), s.WorkspaceID, id, reserved); cerr != nil && !errors.Is(cerr, store.ErrNotFound) {
+		slog.Warn("upload not canceled, cleanup will do it", "id", id, "err", cerr)
+	}
+	switch {
+	case n > maxFile:
+		tooLarge(w)
+	case rd.err != nil:
+		// the client stopped sending; the disk is fine
+		httpx.Error(w, http.StatusBadRequest, "upload_failed", "the upload did not finish")
+	default:
+		// a full or broken disk is the server's problem, and it must be in the log
 		httpx.Internal(w, r, err)
-		return
 	}
-	httpx.JSON(w, http.StatusCreated, Info{ID: id, Name: cleanName(name), Mime: cleanMime(typ), Size: n})
+}
+
+// bodyReader remembers a read error, so a failed upload can tell the client
+// stopping from the disk failing.
+type bodyReader struct {
+	r   io.Reader
+	err error
+}
+
+func (b *bodyReader) Read(p []byte) (int, error) {
+	n, err := b.r.Read(p)
+	if err != nil && err != io.EOF {
+		b.err = err
+	}
+	return n, err
 }
 
 // Info is a file as messages show it.
@@ -181,9 +218,13 @@ func (h *Handler) Download(w http.ResponseWriter, r *http.Request) {
 	}
 
 	f, err := os.Open(h.Disk.path(Key(id)))
-	if err != nil {
-		slog.Error("file is in the db but not on disk", "id", id, "err", err)
+	if errors.Is(err, fs.ErrNotExist) {
+		slog.Error("file is in the db but not on disk", "id", id)
 		httpx.NotFound(w)
+		return
+	}
+	if err != nil {
+		httpx.Internal(w, r, err)
 		return
 	}
 	defer f.Close()

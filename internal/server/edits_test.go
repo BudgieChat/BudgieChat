@@ -33,7 +33,7 @@ func TestEditMessage(t *testing.T) {
 		t.Fatalf("edit by another: %d", code)
 	}
 	code, out := call(t, srv, "PATCH", "/api/messages/"+id, admin, map[string]any{"body": "hi <@" + carolID + ">"})
-	if code != 200 || out["edited_at"] == nil || !strings.Contains(fmt.Sprint(out["rendered"]), carolID) {
+	if code != 200 || out["edited_at"] == nil || out["body"] != "hi <@"+carolID+">" {
 		t.Fatalf("edit: %d %v", code, out)
 	}
 	// mentions follow the new body
@@ -75,7 +75,7 @@ func TestDeleteMessage(t *testing.T) {
 	}
 	_, out := call(t, srv, "GET", "/api/channels/"+general+"/messages", bob, nil)
 	m := out["messages"].([]any)[0].(map[string]any)
-	if m["deleted"] != true || m["body"] != "" || fmt.Sprint(m["rendered"]) != "[]" || fmt.Sprint(m["reactions"]) != "[]" || m["seq"] != 1.0 {
+	if m["deleted"] != true || m["body"] != "" || fmt.Sprint(m["reactions"]) != "[]" || m["seq"] != 1.0 {
 		t.Fatalf("deleted message: %v", m)
 	}
 	var mentions, changes int
@@ -193,5 +193,110 @@ func TestEditHereAndThread(t *testing.T) {
 	db.DB().QueryRowContext(t.Context(), "SELECT EXISTS (SELECT 1 FROM thread_follows WHERE root_id = ?1 AND user_id = ?2)", id, carolID).Scan(&follows)
 	if !follows {
 		t.Fatal("carol does not follow the thread")
+	}
+}
+
+// Edits in a row each come back with their own body, even when two land in
+// the same millisecond.
+func TestQuickEdits(t *testing.T) {
+	t.Parallel()
+	srv, _ := newServer(t)
+	admin := setup(t, srv)
+	unlimited(t, srv, admin)
+	general := channels(t, srv, admin)["general"]["id"].(string)
+	id := send(t, srv, admin, general, "v0")["id"].(string)
+	for i := range 50 {
+		body := fmt.Sprintf("edit%d", i)
+		code, out := call(t, srv, "PATCH", "/api/messages/"+id, admin, map[string]any{"body": body})
+		if code != 200 || out["body"] != body {
+			t.Fatalf("edit %d: %d %v", i, code, out["body"])
+		}
+	}
+}
+
+// After leaving a channel you can no longer edit your messages there (and so
+// mention its members again) or react.
+func TestEditAfterLeaving(t *testing.T) {
+	t.Parallel()
+	srv, _ := newServer(t)
+	admin := setup(t, srv)
+	bob, _ := join(t, srv, admin, "bob@example.com")
+	ch := createChannel(t, srv, admin, "lunch", "public")
+	if code, _ := call(t, srv, "POST", "/api/channels/"+ch+"/join", bob, nil); code != 200 {
+		t.Fatalf("join: %d", code)
+	}
+	id := send(t, srv, bob, ch, "mine")["id"].(string)
+	if code, _ := call(t, srv, "POST", "/api/channels/"+ch+"/leave", bob, nil); code != 204 {
+		t.Fatalf("leave: %d", code)
+	}
+	if code, out := call(t, srv, "PATCH", "/api/messages/"+id, bob, map[string]any{"body": "<!channel>"}); code != 403 || out["error"] != "not_a_member" {
+		t.Fatalf("edit after leaving: %d %v", code, out)
+	}
+	if code, out := call(t, srv, "PUT", "/api/messages/"+id+"/reactions/x", bob, nil); code != 403 || out["error"] != "not_a_member" {
+		t.Fatalf("react after leaving: %d %v", code, out)
+	}
+}
+
+// A reply in a dm reaches every member, so every member follows the thread:
+// the push job survives and the reply counts as unread.
+func TestDMThreadFollowed(t *testing.T) {
+	t.Parallel()
+	srv, db := newServer(t)
+	admin := setup(t, srv)
+	bob, bobID := join(t, srv, admin, "bob@example.com")
+	carol, carolID := join(t, srv, admin, "carol@example.com")
+	_, dm := call(t, srv, "POST", "/api/dms", admin, map[string]any{"user_ids": []string{bobID, carolID}})
+	dmID := dm["id"].(string)
+	root := send(t, srv, admin, dmID, "lunch?")["id"].(string)
+	code, out := call(t, srv, "POST", "/api/channels/"+dmID+"/messages", bob, map[string]any{"client_id": clientID(), "body": "yes", "parent_id": root})
+	if code != 201 {
+		t.Fatalf("reply: %d %v", code, out)
+	}
+	reply := out["id"].(string)
+	var follows, jobs int
+	db.DB().QueryRowContext(t.Context(), "SELECT count(*) FROM thread_follows WHERE root_id = ?1 AND user_id = ?2", root, carolID).Scan(&follows)
+	db.DB().QueryRowContext(t.Context(), "SELECT count(*) FROM notify_jobs WHERE root_id = ?1 AND user_id = ?2", root, carolID).Scan(&jobs)
+	if follows != 1 || jobs != 1 {
+		t.Fatalf("carol follows %d, jobs %d", follows, jobs)
+	}
+	if c := channels(t, srv, carol)[""]; c == nil || c["thread_unread"] != 1.0 { // a dm has no name
+		t.Fatalf("carol's dm: %v", c)
+	}
+	// reading the thread now works for her and ends the job
+	if code, _ := call(t, srv, "POST", "/api/threads/"+root+"/read", carol, map[string]any{"message_id": reply}); code != 204 {
+		t.Fatalf("read: %d", code)
+	}
+	db.DB().QueryRowContext(t.Context(), "SELECT count(*) FROM notify_jobs WHERE root_id = ?1 AND user_id = ?2", root, carolID).Scan(&jobs)
+	if jobs != 0 {
+		t.Fatalf("job after read: %d", jobs)
+	}
+}
+
+// Deleting a reply changes its root: the root gets a change and an event too.
+func TestDeleteReplyUpdatesRoot(t *testing.T) {
+	t.Parallel()
+	srv, db := newServer(t)
+	admin := setup(t, srv)
+	general := channels(t, srv, admin)["general"]["id"].(string)
+	root := send(t, srv, admin, general, "lunch?")["id"].(string)
+	_, out := call(t, srv, "POST", "/api/channels/"+general+"/messages", admin, map[string]any{"client_id": clientID(), "body": "yes", "parent_id": root})
+	reply := out["id"].(string)
+	ws := dial(t, srv, admin)
+	if code, _ := call(t, srv, "DELETE", "/api/messages/"+reply, admin, nil); code != 204 {
+		t.Fatalf("delete: %d", code)
+	}
+	for _, want := range []string{reply, root} {
+		e := next(t, ws)
+		if m := e["message"].(map[string]any); e["type"] != "message.updated" || m["id"] != want {
+			t.Fatalf("event for %s: %v", want, e)
+		}
+		if want == root && e["message"].(map[string]any)["reply_count"] != 0.0 {
+			t.Fatalf("root after delete: %v", e)
+		}
+	}
+	var n int
+	db.DB().QueryRowContext(t.Context(), "SELECT count(*) FROM changes WHERE message_id = ?1", root).Scan(&n)
+	if n != 3 { // sent, reply, reply deleted
+		t.Fatalf("root changes: %d", n)
 	}
 }

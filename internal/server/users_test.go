@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -24,7 +25,7 @@ func inviteWith(t *testing.T, srv *httptest.Server, adminToken string, body map[
 func accept(t *testing.T, srv *httptest.Server, invite, email, password string) (int, map[string]any) {
 	t.Helper()
 	return call(t, srv, "POST", "/api/invites/"+invite+"/accept", "", map[string]any{
-		"email": email, "display_name": "Bob", "password": password, "device": app,
+		"email": email, "display_name": "Bob", "auth_key": authKey(password), "salt": testSalt, "key": testKey, "device": app,
 	})
 }
 
@@ -53,6 +54,9 @@ func TestInvite(t *testing.T) {
 	if code, out := accept(t, srv, link, "carol@example.com", "carol password"); code != 404 || out["error"] != "invite_invalid" {
 		t.Fatalf("second use: %d %v", code, out)
 	}
+	if code, out := accept(t, srv, "not-a-token", "carol@example.com", "carol password"); code != 404 || out["error"] != "invite_invalid" {
+		t.Fatalf("unknown token: %d %v", code, out)
+	}
 	if code, out := call(t, srv, "POST", "/api/invites", bob, nil); code != 403 || out["error"] != "forbidden" {
 		t.Fatalf("member invites: %d %v", code, out)
 	}
@@ -80,6 +84,59 @@ func TestInvite(t *testing.T) {
 	}
 }
 
+func TestInviteListAndDelete(t *testing.T) {
+	t.Parallel()
+	srv, _ := newServer(t)
+	admin := setup(t, srv)
+	bob, _ := join(t, srv, admin, "bob@example.com")
+	link := inviteWith(t, srv, admin, map[string]any{"role": "admin", "email": "carol@example.com"})
+
+	if code, out := call(t, srv, "GET", "/api/invites", bob, nil); code != 403 || out["error"] != "forbidden" {
+		t.Fatalf("member lists: %d %v", code, out)
+	}
+	code, out := call(t, srv, "GET", "/api/invites", admin, nil)
+	list, _ := out["invites"].([]any)
+	if code != 200 || len(list) != 1 {
+		t.Fatalf("list: %d %v", code, out)
+	}
+	in := list[0].(map[string]any)
+	if in["role"] != "admin" || in["email"] != "carol@example.com" || in["created_by"] == nil || in["expires_at"] == nil {
+		t.Fatalf("invite: %v", in)
+	}
+	id := in["id"].(string)
+	if code, _ := call(t, srv, "DELETE", "/api/invites/"+id, bob, nil); code != 403 {
+		t.Fatalf("member deletes: %d", code)
+	}
+	if code, _ := call(t, srv, "DELETE", "/api/invites/"+id, admin, nil); code != 204 {
+		t.Fatalf("delete: %d", code)
+	}
+	if code, out := accept(t, srv, link, "carol@example.com", "carol password"); code != 404 || out["error"] != "invite_invalid" {
+		t.Fatalf("deleted link: %d %v", code, out)
+	}
+	if code, out := call(t, srv, "DELETE", "/api/invites/"+id, admin, nil); code != 404 || out["error"] != "not_found" {
+		t.Fatalf("second delete: %d %v", code, out)
+	}
+}
+
+// An admin who is let go cannot come back through an admin invite they made before.
+func TestDeactivatedAdminsInvites(t *testing.T) {
+	t.Parallel()
+	srv, _ := newServer(t)
+	admin := setup(t, srv)
+	code, out := accept(t, srv, invite(t, srv, admin, "admin"), "eve@example.com", "eve password")
+	if code != 201 {
+		t.Fatalf("accept: %d %v", code, out)
+	}
+	eve, eveID := out["token"].(string), out["user"].(map[string]any)["id"].(string)
+	link := invite(t, srv, eve, "admin")
+	if code, _ := call(t, srv, "POST", "/api/users/"+eveID+"/deactivate", admin, nil); code != 204 {
+		t.Fatalf("deactivate: %d", code)
+	}
+	if code, out := accept(t, srv, link, "eve2@example.com", "eve password"); code != 404 || out["error"] != "invite_invalid" {
+		t.Fatalf("deactivated admin's invite: %d %v", code, out)
+	}
+}
+
 func TestDeactivateAndComeBack(t *testing.T) {
 	t.Parallel()
 	srv, _ := newServer(t)
@@ -95,7 +152,7 @@ func TestDeactivateAndComeBack(t *testing.T) {
 	if code, _ := call(t, srv, "GET", "/api/me", bob, nil); code != 401 {
 		t.Fatalf("deactivated token: %d", code)
 	}
-	login := map[string]any{"email": "bob@example.com", "password": "bob password", "device": app}
+	login := map[string]any{"email": "bob@example.com", "auth_key": authKey("bob password"), "device": app}
 	if code, _ := call(t, srv, "POST", "/api/login", "", login); code != 403 {
 		t.Fatalf("deactivated login: %d", code)
 	}
@@ -128,43 +185,216 @@ func TestDeactivateAndComeBack(t *testing.T) {
 	if code, _ := call(t, srv, "POST", "/api/login", "", login); code != 401 {
 		t.Fatalf("old password: %d", code)
 	}
+	// deactivation ended the old sessions for good: coming back does not revive a stolen token
+	if code, _ := call(t, srv, "GET", "/api/me", bob, nil); code != 401 {
+		t.Fatalf("old token after coming back: %d", code)
+	}
 }
 
-func TestResetPassword(t *testing.T) {
+// Every admin route turns a member away. A route that slips to Require would
+// let a member reset the admin's password or change settings.
+func TestAdminRoutes(t *testing.T) {
+	t.Parallel()
+	srv, _ := newServer(t)
+	admin := setup(t, srv)
+	bob, _ := join(t, srv, admin, "bob@example.com")
+	_, me := call(t, srv, "GET", "/api/me", admin, nil)
+	adminID := me["id"].(string)
+	for _, r := range []struct {
+		method, path string
+		body         any
+	}{
+		{"POST", "/api/invites", map[string]any{"role": "admin"}},
+		{"GET", "/api/invites", nil},
+		{"DELETE", "/api/invites/1", nil},
+		{"POST", "/api/users/" + adminID + "/reset-link", nil},
+		{"POST", "/api/users/" + adminID + "/deactivate", nil},
+		{"GET", "/api/admin/settings", nil},
+		{"PATCH", "/api/admin/settings", map[string]any{"message.max_chars": 600}},
+		{"PUT", "/api/admin/license", map[string]any{"license": ""}},
+	} {
+		if code, out := call(t, srv, r.method, r.path, bob, r.body); code != 403 || out["error"] != "forbidden" {
+			t.Errorf("%s %s as a member: %d %v", r.method, r.path, code, out)
+		}
+	}
+	if code, _ := call(t, srv, "GET", "/api/me", admin, nil); code != 200 {
+		t.Fatal("the admin lost their session")
+	}
+}
+
+// resetLink makes a reset link for id as an admin and returns its token.
+func resetLink(t *testing.T, srv *httptest.Server, admin, id string) string {
+	t.Helper()
+	code, out := call(t, srv, "POST", "/api/users/"+id+"/reset-link", admin, nil)
+	if code != 201 || out["expires_at"] == nil {
+		t.Fatalf("reset link: %d %v", code, out)
+	}
+	return out["token"].(string)
+}
+
+// An admin makes a link; only the person who opens it picks the new password.
+// Old sessions end and the old keys can no longer be opened.
+func TestResetLink(t *testing.T) {
 	t.Parallel()
 	srv, _ := newServer(t)
 	admin := setup(t, srv)
 	bob, bobID := join(t, srv, admin, "bob@example.com")
-	path := "/api/users/" + bobID + "/reset-password"
+	for _, id := range []string{"abc", "999999"} {
+		if code, _ := call(t, srv, "POST", "/api/users/"+id+"/reset-link", admin, nil); code != 404 {
+			t.Fatalf("reset link for %s: %d", id, code)
+		}
+	}
+	// making a link changes nothing yet
+	token := resetLink(t, srv, admin, bobID)
+	if code, _ := call(t, srv, "GET", "/api/me", bob, nil); code != 200 {
+		t.Fatalf("session after the link: %d", code)
+	}
 
-	if code, _ := call(t, srv, "POST", path, admin, map[string]any{"password": "short"}); code != 400 {
-		t.Fatalf("short password: %d", code)
+	body := map[string]any{"auth_key": authKey("new password"), "salt": testSalt, "key": testKey, "device": app}
+	if code, out := call(t, srv, "POST", "/api/reset/"+token, "", map[string]any{"auth_key": "x", "device": app}); code != 400 || out["error"] != "invalid_input" {
+		t.Fatalf("bad input: %d %v", code, out)
 	}
-	if code, _ := call(t, srv, "POST", "/api/users/abc/reset-password", admin, map[string]any{"password": "new password"}); code != 404 {
-		t.Fatalf("bad id: %d", code)
+	if code, out := call(t, srv, "POST", "/api/reset/not-a-token", "", body); code != 404 || out["error"] != "reset_invalid" {
+		t.Fatalf("wrong token: %d %v", code, out)
 	}
-	if code, _ := call(t, srv, "POST", "/api/users/999999/reset-password", admin, map[string]any{"password": "new password"}); code != 404 {
-		t.Fatalf("unknown id: %d", code)
+	code, out := call(t, srv, "POST", "/api/reset/"+token, "", body)
+	if code != 200 || out["token"] == nil || out["user"].(map[string]any)["email"] != "bob@example.com" {
+		t.Fatalf("reset: %d %v", code, out)
 	}
-	if code, _ := call(t, srv, "POST", path, admin, map[string]any{"password": "new password"}); code != 204 {
-		t.Fatalf("reset: %d", code)
-	}
+	fresh := out["token"].(string)
 	if code, _ := call(t, srv, "GET", "/api/me", bob, nil); code != 401 {
 		t.Fatalf("old session: %d", code)
 	}
+	if code, _ := call(t, srv, "POST", "/api/reset/"+token, "", body); code != 404 {
+		t.Fatalf("second use: %d", code)
+	}
+	// the key from the invite stays for old messages but nothing opens it; the new one is open
+	// the sealed keys need the password, not only the session
+	if code, out := call(t, srv, "POST", "/api/me/keys", fresh, map[string]any{"auth_key": authKey("bob password")}); code != 403 || out["error"] != "wrong_password" {
+		t.Fatalf("keys with the old password: %d %v", code, out)
+	}
+	_, keys := call(t, srv, "POST", "/api/me/keys", fresh, map[string]any{"auth_key": authKey("new password")})
+	list := keys["keys"].([]any)
+	if len(list) != 2 || list[0].(map[string]any)["locked"] != nil || list[1].(map[string]any)["locked"] != testKey["locked"] {
+		t.Fatalf("keys: %v", keys)
+	}
 	if code, _ := call(t, srv, "POST", "/api/login", "", map[string]any{
-		"email": "bob@example.com", "password": "new password", "device": app,
+		"email": "bob@example.com", "auth_key": authKey("bob password"), "device": app,
+	}); code != 401 {
+		t.Fatalf("login with the old password: %d", code)
+	}
+	if code, _ := call(t, srv, "POST", "/api/login", "", map[string]any{
+		"email": "bob@example.com", "auth_key": authKey("new password"), "device": app,
 	}); code != 200 {
-		t.Fatalf("login with new password: %d", code)
+		t.Fatalf("login with the new password: %d", code)
 	}
 
-	// own password: the admin stays logged in on this device
-	_, me := call(t, srv, "GET", "/api/me", admin, nil)
-	if code, _ := call(t, srv, "POST", "/api/users/"+me["id"].(string)+"/reset-password", admin, map[string]any{"password": "admin new password"}); code != 204 {
-		t.Fatalf("own reset: %d", code)
+	// a link from an admin who is no longer one stops working
+	eveCode, eveOut := accept(t, srv, invite(t, srv, admin, "admin"), "eve@example.com", "eve password")
+	if eveCode != 201 {
+		t.Fatalf("accept: %d %v", eveCode, eveOut)
 	}
-	if code, _ := call(t, srv, "GET", "/api/me", admin, nil); code != 200 {
-		t.Fatalf("admin after own reset: %d", code)
+	evesLink := resetLink(t, srv, eveOut["token"].(string), bobID)
+	if code, _ := call(t, srv, "POST", "/api/users/"+eveOut["user"].(map[string]any)["id"].(string)+"/deactivate", admin, nil); code != 204 {
+		t.Fatalf("deactivate eve: %d", code)
+	}
+	if code, _ := call(t, srv, "POST", "/api/reset/"+evesLink, "", body); code != 404 {
+		t.Fatalf("link of a removed admin: %d", code)
+	}
+
+	// a link stops working when the account is deactivated, and does not come back with it
+	token = resetLink(t, srv, admin, bobID)
+	if code, _ := call(t, srv, "POST", "/api/users/"+bobID+"/deactivate", admin, nil); code != 204 {
+		t.Fatalf("deactivate: %d", code)
+	}
+	if code, _ := call(t, srv, "POST", "/api/reset/"+token, "", body); code != 404 {
+		t.Fatalf("reset of a deactivated account: %d", code)
+	}
+	if code, _ := call(t, srv, "POST", "/api/users/"+bobID+"/reset-link", admin, nil); code != 404 {
+		t.Fatalf("link for a deactivated account: %d", code)
+	}
+}
+
+// Prelogin gives the salt of the account, and a made up one, the same each
+// time, to an email without a password: the answer looks the same either way.
+func TestPrelogin(t *testing.T) {
+	t.Parallel()
+	srv, db := newServer(t)
+	pre := func(email string) map[string]any {
+		t.Helper()
+		code, out := call(t, srv, "POST", "/api/prelogin", "", map[string]any{"email": email})
+		if code != 200 || out["kdf"] == nil {
+			t.Fatalf("prelogin %s: %d %v", email, code, out)
+		}
+		return out
+	}
+	// before setup there is no secret, but still an answer
+	pre("ada@example.com")
+	setup(t, srv)
+	if got := pre("ADA@example.com"); got["salt"] != testSalt {
+		t.Fatalf("account salt: %v", got)
+	}
+	unknown := pre("nobody@example.com")
+	if s := unknown["salt"].(string); s == testSalt || len(s) != len(testSalt) || pre("Nobody@example.com")["salt"] != s {
+		t.Fatalf("fake salt: %v", unknown)
+	}
+	if kdf := unknown["kdf"].(map[string]any); kdf["alg"] != "argon2id13" || kdf["ops"] != 3.0 || kdf["mem"] != float64(64<<20) {
+		t.Fatalf("kdf: %v", kdf)
+	}
+	// an account whose password the upgrade cleared looks unknown too
+	db.DB().Exec("UPDATE users SET password_hash = ''")
+	if s := pre("ada@example.com")["salt"]; s == testSalt || s == unknown["salt"] {
+		t.Fatalf("cleared account: %v", s)
+	}
+	if code, _ := call(t, srv, "POST", "/api/prelogin", "", map[string]any{"email": strings.Repeat("a", 255)}); code != 400 {
+		t.Fatalf("long email: %d", code)
+	}
+}
+
+// Changing the password seals the keys again; the old password stops working and
+// other sessions end.
+func TestChangePassword(t *testing.T) {
+	t.Parallel()
+	srv, _ := newServer(t)
+	admin := setup(t, srv)
+	other := logIn(t, srv, "ada@example.com", "correct horse")
+	_, keys := call(t, srv, "POST", "/api/me/keys", admin, map[string]any{"auth_key": authKey("correct horse")})
+	kid := keys["keys"].([]any)[0].(map[string]any)["kid"].(string)
+	change := func(old string, locked map[string]any) (int, map[string]any) {
+		return call(t, srv, "POST", "/api/me/password", admin, map[string]any{
+			"old_auth_key": authKey(old), "auth_key": authKey("new horse"), "salt": b64(16), "locked": locked,
+		})
+	}
+	if code, out := change("correct horse", map[string]any{kid: "not base64!"}); code != 400 {
+		t.Fatalf("bad locked: %d %v", code, out)
+	}
+	if code, out := change("correct horse", map[string]any{}); code != 400 {
+		t.Fatalf("newest key left out: %d %v", code, out)
+	}
+	if code, out := change("wrong", map[string]any{kid: b64(100)}); code != 403 || out["error"] != "wrong_password" {
+		t.Fatalf("wrong password: %d %v", code, out)
+	}
+	if code, out := change("correct horse", map[string]any{kid: b64(100)}); code != 204 {
+		t.Fatalf("change: %d %v", code, out)
+	}
+	if code, _ := call(t, srv, "GET", "/api/me", other, nil); code != 401 {
+		t.Fatalf("other session: %d", code)
+	}
+	_, keys = call(t, srv, "POST", "/api/me/keys", admin, map[string]any{"auth_key": authKey("new horse")})
+	if k := keys["keys"].([]any)[0].(map[string]any); k["locked"] != b64(100) {
+		t.Fatalf("relocked: %v", k)
+	}
+	logIn(t, srv, "ada@example.com", "new horse")
+
+	// guessing the old password from a stolen session is limited like a login
+	if code, _ := call(t, srv, "PATCH", "/api/admin/settings", admin, map[string]any{"auth.login_attempts_per_15m": 3}); code != 200 {
+		t.Fatalf("settings: %d", code)
+	}
+	for range 3 {
+		change("guess", map[string]any{kid: b64(100)})
+	}
+	if code, out := change("new horse", map[string]any{kid: b64(100)}); code != 429 {
+		t.Fatalf("after 3 guesses: %d %v", code, out)
 	}
 }
 

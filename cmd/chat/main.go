@@ -2,18 +2,31 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/http/pprof"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
+	"strings"
+	"sync"
 	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"golang.org/x/crypto/acme/autocert"
 
 	"github.com/budgiechat/budgiechat/internal/auth"
 	"github.com/budgiechat/budgiechat/internal/file"
+	"github.com/budgiechat/budgiechat/internal/httpx"
+	"github.com/budgiechat/budgiechat/internal/license"
 	"github.com/budgiechat/budgiechat/internal/message"
 	"github.com/budgiechat/budgiechat/internal/notify"
 	"github.com/budgiechat/budgiechat/internal/push"
@@ -21,13 +34,86 @@ import (
 	"github.com/budgiechat/budgiechat/internal/server"
 	"github.com/budgiechat/budgiechat/internal/settings"
 	"github.com/budgiechat/budgiechat/internal/store/sqlite"
+	"github.com/budgiechat/budgiechat/internal/user"
+	"github.com/budgiechat/budgiechat/pro"
+	"github.com/budgiechat/budgiechat/store"
 )
 
 func main() {
+	if len(os.Args) > 1 {
+		if err := command(context.Background(), os.Stdin, os.Stdout, os.Args[1:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if err := run(); err != nil {
 		slog.Error("server stopped", "err", err)
 		os.Exit(1)
 	}
+}
+
+// command runs a one off job instead of the server.
+//
+//	chat reset-link <email>   prints a link that sets a new password, the way back for an admin who forgot theirs
+//	chat credentials          reads a new password from stdin and prints what /api/setup takes for it (install.sh)
+func command(ctx context.Context, in io.Reader, out io.Writer, args []string) error {
+	switch {
+	case len(args) == 2 && args[0] == "reset-link":
+		return resetLink(ctx, out, args[1])
+	case len(args) == 1 && args[0] == "credentials":
+		b, err := io.ReadAll(io.LimitReader(in, 1024))
+		if err != nil {
+			return err
+		}
+		password := strings.TrimRight(string(b), "\r\n")
+		if msg := passwordProblem(password); msg != "" {
+			return errors.New(msg)
+		}
+		return json.NewEncoder(out).Encode(user.Credentials(password))
+	}
+	return errors.New("usage: chat reset-link <email>, or chat credentials < password")
+}
+
+// passwordProblem is the web client's rule without its guess score, which needs
+// word lists: so 12 characters at least.
+func passwordProblem(p string) string {
+	has := func(f func(rune) bool) bool { return strings.IndexFunc(p, f) >= 0 }
+	if utf8.RuneCountInString(p) < 12 || !has(unicode.IsLetter) || !has(unicode.IsDigit) ||
+		!has(func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) }) {
+		return "the password needs 12 characters or more, with a letter, a digit and a symbol"
+	}
+	return ""
+}
+
+func resetLink(ctx context.Context, out io.Writer, email string) error {
+	db, err := sqlite.Open(ctx, filepath.Join(env("DATA_DIR", "data"), "budgie.db"))
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	l, err := db.Users().Login(ctx, email)
+	if err == nil && l.Deactivated {
+		err = store.ErrNotFound
+	}
+	if errors.Is(err, store.ErrNotFound) {
+		return fmt.Errorf("no active account with the email %s", email)
+	}
+	if err != nil {
+		return err
+	}
+	token, expires, err := user.NewResetLink(ctx, db, l.WorkspaceID, l.ID, 0)
+	if err != nil {
+		return err
+	}
+	link := "/reset/" + token
+	if d := os.Getenv("TLS_DOMAIN"); d != "" {
+		link = "https://" + d + link
+	} else {
+		link = "<your server's address>" + link
+	}
+	_, err = fmt.Fprintf(out, "%s\nIt works once, until %s.\n", link, expires.Format(time.RFC1123))
+	return err
 }
 
 func run() error {
@@ -44,24 +130,39 @@ func run() error {
 		return err
 	}
 	defer db.Close()
-	defer stop() // background jobs end before the database closes
-	st, err := settings.Load(ctx, db)
+	// background jobs end before the database closes: stop them, wait, then close
+	var bg sync.WaitGroup
+	defer bg.Wait()
+	defer stop()
+	// admin settings writes check the session again too, see auth.Guard
+	st, err := settings.Load(ctx, auth.Guard(db))
 	if err != nil {
 		return err
 	}
 	a := auth.New(db, func(ws int64) int { return settings.Get[int](st, ws, "auth.session_idle_days") })
-	go a.Run(ctx)
-	go repeat(ctx, 24*time.Hour, "prune changes", func(ctx context.Context) error {
-		return message.PruneChanges(ctx, db, st)
+	bg.Go(func() { keep(ctx, "sessions", a.Run) })
+	bg.Go(func() {
+		repeat(ctx, 24*time.Hour, "prune changes", func(ctx context.Context) error {
+			return message.PruneChanges(ctx, db, st)
+		})
 	})
-	go repeat(ctx, 24*time.Hour, "optimize db", db.Optimize)
+	bg.Go(func() { repeat(ctx, 24*time.Hour, "optimize db", db.Optimize) })
+	bg.Go(func() { repeat(ctx, 2*time.Second, "wal checkpoint", db.Checkpoint) })
 	disk := file.Disk{Dir: filepath.Join(dataDir, "files")}
-	go repeat(ctx, time.Hour, "file cleanup", func(ctx context.Context) error {
-		return file.Cleanup(ctx, db, disk)
-	})
-	go repeat(ctx, 24*time.Hour, "storage reconcile", func(ctx context.Context) error {
-		_, _, err := file.Reconcile(ctx, db, disk)
+	// after a restore, ids already on disk must not be handed out again; before the first upload
+	if err := file.SkipUsedIDs(ctx, db, disk); err != nil {
 		return err
+	}
+	bg.Go(func() {
+		repeat(ctx, time.Hour, "file cleanup", func(ctx context.Context) error {
+			return file.Cleanup(ctx, db, disk)
+		})
+	})
+	bg.Go(func() {
+		repeat(ctx, 24*time.Hour, "storage reconcile", func(ctx context.Context) error {
+			_, _, err := file.Reconcile(ctx, db, disk)
+			return err
+		})
 	})
 
 	sender, err := pushSender(ctx)
@@ -81,18 +182,73 @@ func run() error {
 		},
 		func(ws int64, key string) int { return settings.Get[int](st, ws, key) },
 		notify.Deliverer{Store: db, Sender: sender, Content: func(ws int64) string { return settings.Get[string](st, ws, "push.content") }}.Send)
-	go worker.Run(ctx)
+	bg.Go(func() { keep(ctx, "notify worker", worker.Run) })
 
+	// pro.Get is nil unless this binary was built with the pro tag
+	lic, err := license.Load(ctx, auth.Guard(db), pro.Get(), hub)
+	if err != nil {
+		return err
+	}
+	slog.Info("pro", "built", lic.Built(), "revision", proRevision)
+
+	if v := os.Getenv("TRUSTED_PROXIES"); v != "" {
+		if httpx.TrustedProxies, err = httpx.ParseProxies(v); err != nil {
+			return fmt.Errorf("TRUSTED_PROXIES: %w", err)
+		}
+	}
+
+	setupCode := user.NewSetupCode()
+	if done, err := db.Workspaces().Any(ctx); err != nil {
+		return err
+	} else if !done {
+		// install.sh reads this line back
+		slog.Info("not set up yet: open the site and enter the setup code", "setup_code", setupCode)
+	}
+	// TLS_DOMAIN set: https with Let's Encrypt; unset: plain http, fine at home
+	domain, addr := env("TLS_DOMAIN", ""), ":8080"
+	if domain != "" {
+		addr = ":443"
+	}
 	srv := &http.Server{
-		Addr:              env("LISTEN_ADDR", ":8080"),
-		Handler:           server.New(server.Deps{Store: db, Settings: st, Auth: a, Hub: hub, Disk: disk, Push: sender}),
+		Addr: env("LISTEN_ADDR", addr),
+		Handler: server.New(server.Deps{Store: db, Settings: st, Auth: a, Hub: hub, Disk: disk, Push: sender,
+			License: lic, SetupCode: setupCode}),
 		ReadHeaderTimeout: 10 * time.Second,
+		// a body that never comes must not hold the conn, also on routes that do not read
+		// it. Uploads extend it with SetBodyDeadline; a websocket hijack clears it
+		ReadTimeout: 30 * time.Second,
+		IdleTimeout: 2 * time.Minute,
 	}
 	// Shutdown does not wait for hijacked websockets
 	srv.RegisterOnShutdown(hub.CloseAll)
-	errc := make(chan error, 1)
-	go func() { errc <- srv.ListenAndServe() }()
-	slog.Info("listening", "addr", srv.Addr)
+	errc := make(chan error, 2)
+	if domain != "" {
+		// gets the certificate on the first visit, renews it 30 days before it ends, keeps it in DATA_DIR/certs
+		m := &autocert.Manager{Prompt: autocert.AcceptTOS, HostPolicy: autocert.HostWhitelist(domain),
+			Cache: autocert.DirCache(filepath.Join(dataDir, "certs"))}
+		srv.TLSConfig = m.TLSConfig()
+		// :80 only answers the ACME challenge and redirects to https
+		redirect := &http.Server{Addr: ":80", Handler: m.HTTPHandler(nil),
+			ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: 2 * time.Minute}
+		srv.RegisterOnShutdown(func() { redirect.Close() })
+		go func() { errc <- redirect.ListenAndServe() }()
+		go func() { errc <- srv.ListenAndServeTLS("", "") }()
+	} else {
+		go func() { errc <- srv.ListenAndServe() }()
+	}
+	slog.Info("listening", "addr", srv.Addr, "tls_domain", domain)
+	// profiles on their own port, only when PPROF_ADDR is set and is a loopback address
+	if addr := env("PPROF_ADDR", ""); addr != "" && !loopback(addr) {
+		slog.Warn("pprof not started, PPROF_ADDR must be a loopback address like 127.0.0.1:6060", "addr", addr)
+	} else if addr != "" {
+		mux := http.NewServeMux()
+		mux.HandleFunc("/debug/pprof/", pprof.Index)
+		// Index knows only the runtime profiles; cpu and trace need their own handlers
+		mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+		mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+		go func() { slog.Warn("pprof stopped", "err", http.ListenAndServe(addr, mux)) }()
+		slog.Info("pprof listening", "addr", addr)
+	}
 
 	select {
 	case err := <-errc:
@@ -113,22 +269,46 @@ func pushSender(ctx context.Context) (push.Sender, error) {
 	case "direct":
 		return push.DirectFromEnv(ctx)
 	case "relay":
-		url, key := os.Getenv("PUSH_RELAY_URL"), os.Getenv("PUSH_RELAY_KEY")
-		if url == "" || key == "" {
-			return nil, errors.New("PUSH_MODE=relay needs PUSH_RELAY_URL and PUSH_RELAY_KEY")
+		// no key: each workspace proves itself with its own relay secret from the database
+		url := os.Getenv("PUSH_RELAY_URL")
+		if url == "" {
+			return nil, errors.New("PUSH_MODE=relay needs PUSH_RELAY_URL")
 		}
-		return push.Relay{URL: url, Key: key, Client: &http.Client{Timeout: 10 * time.Second}}, nil
+		return &push.Relay{URL: url, Client: &http.Client{Timeout: 10 * time.Second}}, nil
 	default:
 		return nil, fmt.Errorf("PUSH_MODE %q is not supported", mode)
 	}
 }
 
 // repeat runs job now and then every d until ctx ends. Errors are logged.
+// guarded turns a panic in f into an error: one bad row must not end the process.
+func guarded(f func() error) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("panic: %v\n%s", r, debug.Stack())
+		}
+	}()
+	return f()
+}
+
+// keep runs a background loop again a minute after it panics, until ctx ends.
+func keep(ctx context.Context, name string, run func(context.Context)) {
+	for ctx.Err() == nil {
+		if err := guarded(func() error { run(ctx); return nil }); err != nil {
+			slog.Error("background job panicked", "job", name, "err", err)
+			select {
+			case <-ctx.Done():
+			case <-time.After(time.Minute):
+			}
+		}
+	}
+}
+
 func repeat(ctx context.Context, d time.Duration, name string, job func(context.Context) error) {
 	t := time.NewTicker(d)
 	defer t.Stop()
 	for {
-		if err := job(ctx); err != nil && ctx.Err() == nil {
+		if err := guarded(func() error { return job(ctx) }); err != nil && ctx.Err() == nil {
 			slog.Warn("job failed", "job", name, "err", err)
 		}
 		select {
@@ -137,6 +317,16 @@ func repeat(ctx context.Context, d time.Duration, name string, job func(context.
 		case <-t.C:
 		}
 	}
+}
+
+// loopback tells if addr is reachable only from this machine; ":6060" listens on every interface
+func loopback(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func env(key, def string) string {

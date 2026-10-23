@@ -40,9 +40,6 @@ func TestSendAndList(t *testing.T) {
 	if first["client_id"] != "0b6e2f3a-1c2d-4e5f-8a9b-0c1d2e3f4a5b" {
 		t.Fatalf("client_id is not canonical: %v", first["client_id"])
 	}
-	if r := first["rendered"].([]any); len(r) != 1 || r[0].(map[string]any)["t"] != "p" {
-		t.Fatalf("rendered: %v", first["rendered"])
-	}
 	// a retry gets the same message back
 	if code, again := call(t, srv, "POST", path, admin, body); code != 200 || again["id"] != first["id"] {
 		t.Fatalf("retry: %d %v", code, again)
@@ -60,11 +57,6 @@ func TestSendAndList(t *testing.T) {
 	_, out = call(t, srv, "GET", path+"?limit=3&before="+oldest, admin, nil)
 	if msgs := out["messages"].([]any); len(msgs) != 2 || out["has_more"] != false || msgs[1].(map[string]any)["seq"] != 2.0 {
 		t.Fatalf("first page: %v", out)
-	}
-	// rendered comes from the cache on the second read, and stays the same
-	_, again := call(t, srv, "GET", path+"?limit=3&before="+oldest, admin, nil)
-	if fmt.Sprint(again) != fmt.Sprint(out) || again["messages"].([]any)[0].(map[string]any)["rendered"] == nil {
-		t.Fatalf("second read: %v", again)
 	}
 
 	for _, q := range []string{"?limit=0", "?limit=x", "?before=999999"} {
@@ -182,6 +174,7 @@ func TestSearch(t *testing.T) {
 	t.Parallel()
 	srv, _ := newServer(t)
 	admin := setup(t, srv)
+	unlimited(t, srv, admin)
 	bob, _ := join(t, srv, admin, "bob@example.com")
 	general := channels(t, srv, admin)["general"]["id"].(string)
 	secret := createChannel(t, srv, admin, "secret", "private")

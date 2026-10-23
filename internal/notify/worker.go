@@ -15,6 +15,7 @@ type Push struct {
 	Count                                    int // messages in this round
 	Badge                                    int
 	DM                                       bool
+	Encrypted                                bool // the server cannot read it; the push says "New message"
 	ChannelName                              string // empty for dms
 	SenderName                               string
 	Body                                     string // raw markdown
@@ -77,7 +78,12 @@ func (w *Worker) sec(ws int64, key string) time.Duration {
 // out after commit, so a push that fails is lost rather than sent twice.
 func (w *Worker) Once(ctx context.Context) (int, error) {
 	now := w.now()
-	var pushes []Push
+	// a look before the transaction: most seconds nothing is due, and an empty
+	// write transaction still takes the writer lock
+	if due, err := w.st.Notify().Due(ctx, now, 1); err != nil || len(due) == 0 {
+		return 0, err
+	}
+	var send []model.DueJob
 	var taken int
 	err := w.st.Tx(ctx, func(tx store.Store) error {
 		// read: the cursor passed the last message; a missing member or follow row
@@ -99,11 +105,7 @@ func (w *Worker) Once(ctx context.Context) (int, error) {
 				err = tx.Notify().Delay(ctx, key, now.Add(w.sec(j.WS, "notify.recheck_s")))
 			case Send:
 				err = tx.Notify().Pushed(ctx, key, now)
-				if err == nil {
-					var p Push
-					p, err = buildPush(ctx, tx, j)
-					pushes = append(pushes, p)
-				}
+				send = append(send, j)
 			}
 			if err != nil {
 				return err
@@ -114,21 +116,28 @@ func (w *Worker) Once(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	for _, p := range pushes {
+	// tokens and badges are read after commit, from a reader: the badge sums
+	// over every channel and held the writer 0.5-1.3 s for 100 jobs
+	for _, j := range send {
+		p, err := buildPush(ctx, w.st, j)
+		if err != nil {
+			slog.Warn("push not sent", "user", j.UserID, "err", err)
+			continue
+		}
 		w.send(ctx, p)
 	}
 	return taken, nil
 }
 
 // buildPush makes the push of a job with the tokens of the user's mobile sessions.
-func buildPush(ctx context.Context, tx store.Store, j model.DueJob) (Push, error) {
-	tokens, err := tx.Sessions().PushTokens(ctx, j.UserID)
+func buildPush(ctx context.Context, st store.Store, j model.DueJob) (Push, error) {
+	tokens, err := st.Sessions().PushTokens(ctx, j.UserID)
 	if err != nil {
 		return Push{}, err
 	}
-	badge, err := tx.Notify().Badge(ctx, j.UserID)
+	badge, err := st.Notify().Badge(ctx, j.UserID)
 	return Push{WS: j.WS, UserID: j.UserID, ChannelID: j.ChannelID, RootID: j.RootID, MessageID: j.MessageID, Count: j.Count, Badge: badge,
-		DM: j.DM, ChannelName: j.ChannelName, SenderName: j.SenderName, Body: j.Body, Tokens: tokens}, err
+		DM: j.DM, Encrypted: j.Encrypted, ChannelName: j.ChannelName, SenderName: j.SenderName, Body: j.Body, Tokens: tokens}, err
 }
 
 // dropOld deletes pushed jobs older than notify.job_ttl_h; nobody read them.

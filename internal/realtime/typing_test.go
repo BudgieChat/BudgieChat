@@ -35,6 +35,16 @@ func TestTyping(t *testing.T) {
 		}
 	}
 
+	// again right away: dropped, and no Access query for it
+	h.Access = nil
+	h.handle(ctx, ada, []byte(`{"type":"typing","channel_id":"5"}`))
+	if got := events(bob); len(got) != 0 {
+		t.Fatalf("typing faster than typingEvery: %v", got)
+	}
+	h.Access = func(_ context.Context, _, channelID, userID int64, _ bool) bool {
+		return channelID == 5 && userID != 9
+	}
+
 	h.handle(ctx, bob, []byte(`{"type":"typing","channel_id":"5","root_id":"70"}`))
 	if got := events(carol); !slices.Equal(got, []string{`{"type":"typing","channel_id":"5","root_id":"70","user_id":"2"}`}) {
 		t.Fatalf("carol in the thread: %v", got)
@@ -53,5 +63,28 @@ func TestTyping(t *testing.T) {
 	h.remove(carol)
 	if len(h.views) != 0 {
 		t.Fatalf("views left: %v", h.views)
+	}
+}
+
+// A removal between setView's Access check and its register leaves no view.
+func TestViewRacingRemoval(t *testing.T) {
+	ctx := context.Background()
+	h := newHub()
+	bob, _ := fake(h, 1, 2, 200, 16)
+	ada, _ := fake(h, 1, 1, 100, 16)
+	member := true
+	h.Access = func(_ context.Context, _, _, userID int64, _ bool) bool {
+		ok := userID != 2 || member
+		if userID == 2 && member {
+			// the check is done; bob is removed before the register
+			member = false
+			h.LeftChannel(2, 5)
+		}
+		return ok
+	}
+	h.handle(ctx, bob, []byte(`{"type":"view","channel_id":"5"}`))
+	h.handle(ctx, ada, []byte(`{"type":"typing","channel_id":"5"}`))
+	if got := events(bob); len(got) != 0 {
+		t.Fatalf("removed member got %v", got)
 	}
 }

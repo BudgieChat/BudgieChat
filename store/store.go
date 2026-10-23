@@ -17,6 +17,9 @@ var (
 	ErrQuota    = errors.New("quota exceeded")
 )
 
+// reaction limits, so one member cannot grow a message for everyone
+const MaxOwnReactions, MaxEmojis = 20, 50
+
 // Store is the whole database. Methods outside Tx run on their own and see
 // every committed write.
 type Store interface {
@@ -29,6 +32,7 @@ type Store interface {
 	Messages() MessageStore
 	Files() FileStore
 	Notify() NotifyStore
+	Keys() KeyStore
 
 	// Tx runs f in one write transaction: commit when f returns nil, rollback
 	// otherwise. Inside f use tx only. Write transactions run one at a time,
@@ -41,7 +45,10 @@ type WorkspaceStore interface {
 	// Any says if the server has a workspace yet.
 	Any(ctx context.Context) (bool, error)
 	Create(ctx context.Context, name string) (int64, error)
+	Get(ctx context.Context, id int64) (model.Workspace, error)
 	IDs(ctx context.Context) ([]int64, error)
+	// SetLicense keeps the workspace's license file, "" for none.
+	SetLicense(ctx context.Context, id int64, license string) error
 }
 
 type UserStore interface {
@@ -53,9 +60,20 @@ type UserStore interface {
 	// Login finds an account by email, in any case, in every workspace.
 	Login(ctx context.Context, email string) (model.Login, error)
 	ByEmail(ctx context.Context, ws int64, email string) (id int64, deactivated bool, err error)
+	// Reactivate also drops sessions left from before the deactivation.
 	Reactivate(ctx context.Context, id int64, name, passwordHash, role string) (model.User, error)
+	// SetPassword also drops a reset link the user has.
 	SetPassword(ctx context.Context, ws, id int64, passwordHash string) error
-	// Deactivate keeps the first deactivation time.
+	// SetReset gives the user a reset token that works until then; a new one replaces
+	// the old. by is the admin who made it, 0 for the server's shell.
+	SetReset(ctx context.Context, ws, id int64, tokenHash []byte, until time.Time, by int64) error
+	// ResetValid says whether UseReset would take the token now, without writing.
+	ResetValid(ctx context.Context, tokenHash []byte, now time.Time) (bool, error)
+	// UseReset takes the reset token of an active user, once. ErrNotFound when it is
+	// used, expired or unknown, or the admin who made it is no longer an active admin.
+	UseReset(ctx context.Context, tokenHash []byte, now time.Time) (id, ws int64, err error)
+	// Deactivate keeps the first deactivation time, deletes the user's unused
+	// invites and closes their requests for old message keys.
 	Deactivate(ctx context.Context, ws, id int64) error
 	// Update changes the name when name is set, and dnd_until when setDND is.
 	Update(ctx context.Context, id int64, name *string, setDND bool, dndUntil *time.Time) error
@@ -64,6 +82,52 @@ type UserStore interface {
 	// CountActive counts the ids that are active users of the workspace.
 	CountActive(ctx context.Context, ws int64, ids []int64) (int, error)
 	Names(ctx context.Context, ids []int64) (map[int64]string, error)
+	// Pins is the user's sealed pins, "" for none.
+	Pins(ctx context.Context, id int64) (string, error)
+	SetPins(ctx context.Context, id int64, pins string) error
+}
+
+// KeyStore keeps users' key pairs. Rows are never deleted: old messages need old keys.
+type KeyStore interface {
+	// Add stores a new key pair of the user; the id it returns is the kid.
+	Add(ctx context.Context, userID int64, box, sign, locked string) (int64, error)
+	// List is the user's keys, oldest first.
+	List(ctx context.Context, userID int64) ([]model.Key, error)
+	// Relock sets locked for the given kids of the user and clears it for the rest:
+	// a new password opens only what was sealed again with it.
+	Relock(ctx context.Context, userID int64, locked map[int64]string) error
+	// Current is the newest kid of each active user that has a key: messages are
+	// not sealed to a deactivated account, which could read them once back.
+	Current(ctx context.Context, userIDs []int64) (map[int64]int64, error)
+	// Lock sets locked of a kid of the user that has none: a device that still
+	// holds a key after a reset seals it with the new password. ErrNotFound otherwise.
+	Lock(ctx context.Context, userID, kid int64, locked string) error
+
+	// RequestKeys opens the user's request in a dm for kid, or moves it to kid.
+	// One closed for the same kid opens again only with again, so a login does
+	// not ask twice. It says whether a request opened.
+	RequestKeys(ctx context.Context, channelID, userID, kid int64, again bool) (bool, error)
+	// KeyRequest is the kid of the user's open request in the dm; ErrNotFound for none.
+	KeyRequest(ctx context.Context, channelID, userID int64) (int64, error)
+	// KeyRequests are the open requests in the user's dms, the user's own too,
+	// but not ones the user dismissed.
+	KeyRequests(ctx context.Context, userID int64) ([]model.KeyRequest, error)
+	// CloseKeyRequest ends the user's request in the dm; none is fine.
+	CloseKeyRequest(ctx context.Context, channelID, userID int64) error
+	// DismissKeyRequest hides the user's open request in the dm from member.
+	// Once every other active member did, it closes, and closed says so. None is fine.
+	DismissKeyRequest(ctx context.Context, channelID, userID, member int64) (closed bool, err error)
+	// Held is the dm's encrypted messages, with their keys, that holder has a
+	// key of and user has none at kid from the sender or from holder, after
+	// message id after, oldest first. Whole messages: the holder's client checks
+	// each signature before it gives a key away.
+	Held(ctx context.Context, channelID, holder, user, kid, after int64, limit int) ([]model.Message, error)
+	// AddMessageKeys adds user's keys at kid that givenBy gave back, by message
+	// id, for the dm's encrypted messages; others and ones givenBy already gave
+	// are skipped. It returns how many were added.
+	AddMessageKeys(ctx context.Context, channelID, userID, kid, givenBy int64, keys map[int64]string) (int, error)
+	// Gave says whether giver gave back any key of user at kid in the dm.
+	Gave(ctx context.Context, channelID, giver, user, kid int64) (bool, error)
 }
 
 type SessionStore interface {
@@ -86,8 +150,16 @@ type SessionStore interface {
 
 type InviteStore interface {
 	Create(ctx context.Context, ws int64, tokenHash []byte, role string, email *string, by int64, expires time.Time) error
+	// Valid says if the invite is there, unused and not expired. A read only, so a
+	// handler can turn a bad link away before any expensive work.
+	Valid(ctx context.Context, tokenHash []byte, now time.Time) (bool, error)
 	// Use marks an unused, unexpired invite used. A second Use of it gets ErrNotFound.
+	// Valid and Use also need the admin who made it to still be an active admin.
 	Use(ctx context.Context, tokenHash []byte, now time.Time) (model.Invite, error)
+	// List is the invites of the workspace that Use would still take, oldest first.
+	List(ctx context.Context, ws int64, now time.Time) ([]model.Invite, error)
+	// Delete removes an unused invite; ErrNotFound when there is none.
+	Delete(ctx context.Context, ws, id int64) error
 }
 
 type SettingStore interface {
@@ -103,9 +175,11 @@ type ChannelStore interface {
 	Get(ctx context.Context, userID, channelID int64) (model.Channel, error)
 	Public(ctx context.Context, ws, userID int64) ([]model.PublicChannel, error)
 	// Create fails with ErrConflict when the name is taken, in any case.
+	// Only public names count: private channels block no name.
 	Create(ctx context.Context, ws int64, kind, name string, by int64) (int64, error)
 	// AddMember does nothing for a member. Old messages do not count as unread.
 	AddMember(ctx context.Context, channelID, userID int64, notifyLevel string) error
+	// RemoveMember also drops the user's push jobs and thread follows in the channel.
 	RemoveMember(ctx context.Context, channelID, userID int64) error
 	CreateGeneral(ctx context.Context, ws, adminID int64) error
 	JoinGeneral(ctx context.Context, ws, userID int64) error
@@ -130,8 +204,9 @@ type MessageStore interface {
 	SeqOf(ctx context.Context, id, channelID int64) (int64, error)
 	// Replies returns a thread page after a reply id, oldest first.
 	Replies(ctx context.Context, rootID, afterID int64, limit int) ([]model.Message, error)
-	// InsertTop gives the message the next seq of its channel, without gaps.
-	// ErrConflict: the user already sent this client id.
+	// InsertTop gives the message the next seq of its channel, without gaps,
+	// and moves the writer's read cursor to it. ErrConflict: the user already
+	// sent this client id.
 	InsertTop(ctx context.Context, ws, channelID, userID int64, clientID, body string) (model.Message, error)
 	InsertReply(ctx context.Context, ws, channelID, rootID, userID int64, clientID, body string) (model.Message, error)
 	// AddMentions writes a row for each mentioned member, never the writer;
@@ -151,10 +226,15 @@ type MessageStore interface {
 	RecordChange(ctx context.Context, ws, channelID int64, ids ...int64) (int64, error)
 	// Edit is ErrNotFound for a deleted message.
 	Edit(ctx context.Context, id int64, body string) (model.Message, error)
-	// Delete empties the message and drops its mentions, reactions and push jobs.
+	// SetE2E makes a message encrypted: its envelope and every member's copy of
+	// its key, which replace the ones it had. Its dm stays encrypted from now on.
+	SetE2E(ctx context.Context, id int64, env string, keys []model.MessageKey) error
+	// Delete empties the message and drops its mentions and reactions. Its push
+	// jobs move to the message before it when they counted more, else they go.
 	// It returns false when it was already deleted.
 	Delete(ctx context.Context, id int64) (bool, error)
 	// React and Unreact return false when nothing changed.
+	// React is ErrQuota past MaxOwnReactions per user or MaxEmojis different emoji per message.
 	React(ctx context.Context, id, userID int64, emoji string) (bool, error)
 	Unreact(ctx context.Context, id, userID int64, emoji string) (bool, error)
 	// ReadChannel moves the read cursor forward, never past last_seq, and closes
@@ -192,6 +272,10 @@ type FileStore interface {
 	FreeStale(ctx context.Context, uploadingBefore, unattachedBefore time.Time) ([]int64, error)
 	// Reconcile sets storage_used to the real sum and returns the bytes of ready files.
 	Reconcile(ctx context.Context) (int64, error)
+	// Known returns the ids of ids that have a row, in any state.
+	Known(ctx context.Context, ids []int64) ([]int64, error)
+	// SkipIDs makes new files get ids above top, so ids on disk are not handed out again.
+	SkipIDs(ctx context.Context, top int64) error
 	// Meta is a ready file of the workspace.
 	Meta(ctx context.Context, ws, id int64) (model.FileMeta, error)
 }

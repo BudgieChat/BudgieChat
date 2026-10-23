@@ -3,6 +3,8 @@
 package model
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"time"
 )
@@ -17,6 +19,8 @@ type User struct {
 	DNDUntil    *time.Time `json:"dnd_until"`
 	Deactivated bool       `json:"deactivated"`
 	AvatarURL   *string    `json:"avatar_url"` // null: draw the initials. The url has the file id, so it never changes.
+	// Key is the current key pair, {"kid","box","sign"}; null for someone who never set a password since the upgrade
+	Key json.RawMessage `json:"key"`
 }
 
 // Login is what a login checks.
@@ -35,11 +39,43 @@ type Session struct {
 	Platform    string // macos, ios, android or web
 }
 
+// Workspace is one team on the server. UID is RelayUID(RelaySecret) and the same
+// forever; pushes carry it, apps match it to an account.
+type Workspace struct {
+	ID   int64  `json:"-"`
+	UID  string `json:"uid"`
+	Name string `json:"name"`
+	// RelaySecret proves the uid to the push relay; it never goes to clients
+	RelaySecret string `json:"-"`
+	// Secret never leaves the server; it keys the fake salts of unknown emails
+	Secret string `json:"-"`
+	// License is the Pro license file an admin uploaded, "" for none
+	License string `json:"-"`
+}
+
+// RelayUID is the workspace uid that belongs to a relay secret: the first 32 hex
+// characters of its sha256. The relay checks a push with it and keeps nothing.
+func RelayUID(secret string) string {
+	sum := sha256.Sum256([]byte(secret))
+	return hex.EncodeToString(sum[:16])
+}
+
+// Key is one of a user's key pairs, base64. ID is the kid.
+type Key struct {
+	ID        int64     `json:"kid,string"`
+	Box       string    `json:"box"`    // X25519 public key
+	Sign      string    `json:"sign"`   // Ed25519 public key
+	Locked    *string   `json:"locked"` // both secret keys, sealed with the key the password gives
+	CreatedAt time.Time `json:"created_at"`
+}
+
 // Invite is a link that is not used yet.
 type Invite struct {
 	ID, WorkspaceID int64
 	Role            string
 	Email           *string // only this email can use it
+	CreatedBy       int64
+	ExpiresAt       time.Time
 }
 
 // Setting is one row of the settings table: a value that differs from the default.
@@ -60,8 +96,12 @@ type Channel struct {
 	NotifyLevel string   `json:"notify_level"`
 	Muted       bool     `json:"muted"`
 	Archived    bool     `json:"archived"`
+	Encrypted   bool     `json:"encrypted"`         // dms only: plain messages are refused
+	CreatedBy   int64    `json:"created_by,string"` // with admins, the one who may remove members
 
-	// unread top level messages are last_seq - last_read_seq; these are the rest
+	// unread top level messages are last_seq - last_read_seq; these are the rest.
+	// A deleted message keeps its seq, so it counts until it is read: counting
+	// live messages would mean a scan per channel on every list.
 	Mentions       int `json:"mention_count"`        // unread top level messages that mention you
 	ThreadUnread   int `json:"thread_unread"`        // followed threads with unread replies
 	ThreadMentions int `json:"thread_mention_count"` // unread replies that mention you
@@ -79,6 +119,7 @@ type ChannelAccess struct {
 	Kind      string
 	CreatedBy int64
 	Member    bool
+	Encrypted bool
 }
 
 // Message is what clients get.
@@ -103,7 +144,27 @@ type Message struct {
 	// [{"id": "3", "name": "a.png", "mime": "image/png", "size": 1200}]
 	Files json.RawMessage `json:"files"`
 
-	Rendered json.RawMessage `json:"rendered"` // markdown tree, made when read
+	// E2E is an encrypted message: {"v","kid","nonce","ct","sig","keys":[{"user_id","kid","enc"}]}.
+	// Null for plain ones. Locked: encrypted, but the workspace's Pro is off.
+	E2E    json.RawMessage `json:"e2e"`
+	Locked bool            `json:"locked,omitempty"`
+}
+
+// MessageKey is one member's copy of a message's key, sealed to their box key kid.
+type MessageKey struct {
+	MessageID int64  `json:"message_id,string"`
+	UserID    int64  `json:"-"`
+	Kid       int64  `json:"kid,string"`
+	Enc       string `json:"enc"` // base64
+}
+
+// KeyRequest asks the members of a dm to seal its old message keys to the
+// requester's new kid, after a reset lost the old ones.
+type KeyRequest struct {
+	ChannelID int64     `json:"channel_id,string"`
+	UserID    int64     `json:"user_id,string"`
+	Kid       int64     `json:"kid,string"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
 // Change is one message of a sync page with its last rev.
@@ -148,7 +209,7 @@ type DueJob struct {
 	WS                                   int64
 	Read, Deleted, Deactivated           bool
 	DNDUntil                             *time.Time
-	DM                                   bool
+	DM, Encrypted                        bool
 	ChannelName, SenderName, Body        string
 }
 

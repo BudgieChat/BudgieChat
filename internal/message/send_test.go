@@ -72,7 +72,7 @@ func fixture(t *testing.T, n int) (*Handler, *sqlite.Store, auth.Session, []int6
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &Handler{st: db, hub: hub, settings: st}, db, auth.Session{UserID: admin, WorkspaceID: ws, Role: "admin"}, ids
+	return &Handler{st: db, hub: hub, settings: st, searching: make(chan struct{}, 2)}, db, auth.Session{UserID: admin, WorkspaceID: ws, Role: "admin"}, ids
 }
 
 func TestConcurrentSends(t *testing.T) {
@@ -80,50 +80,19 @@ func TestConcurrentSends(t *testing.T) {
 	ctx := context.Background()
 	h, db, s, channels := fixture(t, 2)
 
-	// a reader that must never see a hole in revs: a later rev visible before an
-	// earlier one would let a sync cursor skip the earlier change for good
-	stop := make(chan struct{})
-	holes := make(chan string, 1)
-	go func() {
-		for {
-			select {
-			case <-stop:
-				close(holes)
-				return
-			default:
-			}
-			rows, err := db.DB().Query("SELECT rev FROM changes ORDER BY rev")
-			if err != nil {
-				continue // the connection is shared with the writers, a busy moment is fine
-			}
-			revs := scanInts(t, rows)
-			for i, rev := range revs {
-				if rev != revs[0]+int64(i) {
-					holes <- fmt.Sprint(revs)
-					close(holes)
-					return
-				}
-			}
-		}
-	}()
-
 	var wg sync.WaitGroup
 	errs := make(chan error, 40)
 	for i := range 40 {
 		wg.Go(func() {
-			if _, _, _, err := h.send(ctx, s, channels[i%2], 0, uuid(), "hi", nil); err != nil {
+			if _, _, _, err := h.send(ctx, s, channels[i%2], 0, uuid(), "hi", nil, nil, false); err != nil {
 				errs <- err
 			}
 		})
 	}
 	wg.Wait()
-	close(stop)
 	close(errs)
 	for err := range errs {
 		t.Fatal(err)
-	}
-	if hole, ok := <-holes; ok {
-		t.Fatalf("revs with a hole: %s", hole)
 	}
 
 	for _, ch := range channels {
@@ -157,7 +126,7 @@ func TestSendIsIdempotent(t *testing.T) {
 	created := make(chan bool, 5)
 	for range 5 {
 		wg.Go(func() {
-			m, rev, _, err := h.send(ctx, s, channels[0], 0, id, "once", nil)
+			m, rev, _, err := h.send(ctx, s, channels[0], 0, id, "once", nil, nil, false)
 			if err != nil {
 				t.Error(err)
 				return
@@ -183,7 +152,7 @@ func TestSendIsIdempotent(t *testing.T) {
 		t.Fatalf("ids %v, created %d times", ids, news)
 	}
 
-	m, rev, _, err := h.send(ctx, s, channels[0], 0, uuid(), "next", nil)
+	m, rev, _, err := h.send(ctx, s, channels[0], 0, uuid(), "next", nil, nil, false)
 	if err != nil || rev == 0 || *m.Seq != 2 {
 		t.Fatalf("next message: %+v %v %v", m, rev, err)
 	}
@@ -198,7 +167,7 @@ func TestSendNeedsMembership(t *testing.T) {
 	t.Parallel()
 	h, _, s, channels := fixture(t, 1)
 	s.UserID = 999999
-	if _, _, _, err := h.send(context.Background(), s, channels[0], 0, uuid(), "hi", nil); err != errCannotWrite {
+	if _, _, _, err := h.send(context.Background(), s, channels[0], 0, uuid(), "hi", nil, nil, false); err != errCannotWrite {
 		t.Fatalf("got %v", err)
 	}
 }
@@ -228,18 +197,18 @@ func TestSendWritesMentions(t *testing.T) {
 
 	// members only, never the writer, never inside code
 	body := fmt.Sprintf("<@%d> <@%d> <@%d> <@%d>\n```\n<@%d>\n```", member, member, outsider, s.UserID, coder)
-	m, _, _, err := h.send(ctx, s, channels[0], 0, uuid(), body, nil)
+	m, _, _, err := h.send(ctx, s, channels[0], 0, uuid(), body, nil, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got := mentioned(m); !slices.Equal(got, []int64{member}) {
 		t.Fatalf("mentions: %v", got)
 	}
-	m, _, _, _ = h.send(ctx, s, channels[0], 0, uuid(), "<!channel> lunch", nil)
+	m, _, _, _ = h.send(ctx, s, channels[0], 0, uuid(), "<!channel> lunch", nil, nil, false)
 	if got := mentioned(m); !slices.Equal(got, []int64{member, coder}) {
 		t.Fatalf("channel mention: %v", got)
 	}
-	m, _, _, _ = h.send(ctx, s, channels[0], 0, uuid(), "no one", nil)
+	m, _, _, _ = h.send(ctx, s, channels[0], 0, uuid(), "no one", nil, nil, false)
 	if got := mentioned(m); len(got) != 0 {
 		t.Fatalf("no mention: %v", got)
 	}

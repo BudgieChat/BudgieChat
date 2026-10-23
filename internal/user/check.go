@@ -16,13 +16,6 @@ func checkEmail(e string) string {
 	return ""
 }
 
-func checkPassword(p string) string {
-	if len(p) < 8 || len(p) > 72 { // bcrypt reads 72 bytes at most
-		return "password must be 8 to 72 bytes"
-	}
-	return ""
-}
-
 func checkName(n string) string {
 	if n == "" || utf8.RuneCountInString(n) > 80 {
 		return "name must be 1 to 80 characters"

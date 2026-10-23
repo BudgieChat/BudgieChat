@@ -1,7 +1,16 @@
 *.md
 .DS_Store
 .env
+# push keys: APNS_KEY_FILE and the like
+*.p8
+*.pem
+*.key
 /bin/
+/dist/
 /data/
 /cover.out
 /internal/webui/dist/assets/
+/soak/
+# joins ../chat-pro, the closed Pro module, for official builds
+go.work
+go.work.sum

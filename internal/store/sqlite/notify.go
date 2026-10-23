@@ -69,7 +69,9 @@ func (s notify) Badge(ctx context.Context, userID int64) (int, error) {
 		+ (SELECT count(*) FROM mentions mn
 			JOIN thread_follows f ON f.root_id = mn.root_id AND f.user_id = mn.user_id
 			JOIN channel_members m ON m.channel_id = mn.channel_id AND m.user_id = mn.user_id
-			WHERE mn.user_id = ?1 AND mn.root_id IS NOT NULL AND mn.message_id > f.last_read_id AND NOT m.muted)`,
+			JOIN threads t ON t.root_id = mn.root_id
+			WHERE mn.user_id = ?1 AND mn.root_id IS NOT NULL AND mn.message_id > f.last_read_id AND NOT m.muted
+			AND t.last_reply_at > CAST(unixepoch('now', '-30 days') * 1000 AS INTEGER))`,
 		userID).Scan(&n)
 	return n, err
 }
@@ -80,11 +82,11 @@ func (s notify) Due(ctx context.Context, now time.Time, limit int) ([]model.DueJ
 	return query(ctx, s.rd(), func(r *sql.Rows) (model.DueJob, error) {
 		var j model.DueJob
 		return j, r.Scan(&j.UserID, &j.ChannelID, &j.RootID, &j.MessageID, &j.Count, &j.CreatedAt, &j.WS,
-			&j.Read, &j.Deleted, &j.Deactivated, &j.DNDUntil, &j.DM, &j.ChannelName, &j.SenderName, &j.Body)
+			&j.Read, &j.Deleted, &j.Deactivated, &j.DNDUntil, &j.DM, &j.Encrypted, &j.ChannelName, &j.SenderName, &j.Body)
 	}, `SELECT j.user_id, j.channel_id, j.root_id, j.last_message_id, j.msg_count, j.created_at, u.workspace_id,
-		coalesce(CASE WHEN j.root_id = 0 THEN msg.seq <= cm.last_read_seq ELSE j.last_message_id <= tf.last_read_id END, 1),
+		cm.user_id IS NULL OR coalesce(CASE WHEN j.root_id = 0 THEN msg.seq <= cm.last_read_seq ELSE j.last_message_id <= tf.last_read_id END, 1),
 		msg.deleted_at IS NOT NULL, u.deactivated_at IS NOT NULL, u.dnd_until,
-		c.kind = 'dm', coalesce(c.name, ''), s.display_name, msg.body
+		c.kind = 'dm', msg.e2e IS NOT NULL, coalesce(c.name, ''), s.display_name, msg.body
 		FROM notify_jobs j
 		JOIN users u ON u.id = j.user_id
 		JOIN messages msg ON msg.id = j.last_message_id

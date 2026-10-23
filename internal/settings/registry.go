@@ -34,8 +34,9 @@ var Registry = map[string]Def{
 	"notify.recheck_s":             {Default: 60, Min: 10, Max: 3600},
 	"notify.debounce_s":            {Default: 10, Min: 0, Max: 300},
 	"notify.job_ttl_h":             {Default: 24, Min: 1, Max: 168},
-	"render.cache_mb":              {Default: 64, Min: 1, Max: 4096},
 	"sync.changes_retention_days":  {Default: 30, Min: 1, Max: 365},
+	"write.burst":                  {Default: 10, Min: 1, Max: 1000}, // messages, edits, reactions, uploads and invites a user sends at once
+	"write.per_min":                {Default: 60, Min: 1, Max: 6000}, // and a minute after that
 }
 
 // parse decodes a JSON value and checks it against the def.

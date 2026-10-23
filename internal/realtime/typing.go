@@ -11,11 +11,21 @@ type viewKey struct{ channel, root int64 }
 // setView records what a socket shows. A channel the user may not read counts as nothing,
 // so nobody can listen to the typing of a private channel.
 func (h *Hub) setView(ctx context.Context, cn *conn, key viewKey) {
+	h.mu.RLock()
+	left := cn.left
+	h.mu.RUnlock()
 	if key.channel != 0 && !h.Access(ctx, cn.ws, key.channel, cn.user, false) {
 		key = viewKey{}
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if !h.live(cn) {
+		return
+	}
+	// Access ran outside the lock; after a LeftChannel in between its answer may be stale
+	if cn.left != left {
+		key = viewKey{}
+	}
 	h.unview(cn)
 	cn.view = key
 	if key.channel == 0 {
@@ -25,6 +35,19 @@ func (h *Hub) setView(ctx context.Context, cn *conn, key viewKey) {
 		h.views[key] = map[*conn]struct{}{}
 	}
 	h.views[key][cn] = struct{}{}
+}
+
+// LeftChannel drops the user's sockets that show the channel or a thread in it,
+// so someone just removed from a channel hears no more typing there.
+func (h *Hub) LeftChannel(userID, channelID int64) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for cn := range h.users[userID] {
+		cn.left++
+		if cn.view.channel == channelID {
+			h.unview(cn)
+		}
+	}
 }
 
 // unview drops a socket from the view lists. The caller holds h.mu.
@@ -44,7 +67,7 @@ type typingEvent struct {
 }
 
 // typing goes only to sockets that show the same channel or thread, never to the typer.
-// Apps send it at most every 3 seconds; only members can send it.
+// Apps send it every 3 seconds; handle drops it when it comes faster. Only members can send it.
 func (h *Hub) typing(ctx context.Context, cn *conn, key viewKey) {
 	if key.channel == 0 || !h.Access(ctx, cn.ws, key.channel, cn.user, true) {
 		return

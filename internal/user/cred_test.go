@@ -1,0 +1,101 @@
+package user
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"os"
+	"strings"
+	"testing"
+)
+
+func TestCred(t *testing.T) {
+	salt, key := bytes.Repeat([]byte{1}, saltLen), bytes.Repeat([]byte{2}, keyLen)
+	c := newCred(salt, key)
+	if got, ok := credSalt(c); !ok || !bytes.Equal(got, salt) || !strings.HasPrefix(c, "v1$") {
+		t.Fatalf("cred %q, salt %v", c, got)
+	}
+	if !credMatches(c, key) || credMatches(c, bytes.Repeat([]byte{3}, keyLen)) {
+		t.Fatal("match")
+	}
+	// an account without a password, or an old bcrypt hash, matches nothing
+	for _, bad := range []string{"", "$2a$10$abc", "v2$" + c[3:], "v1$short$x"} {
+		if _, ok := credSalt(bad); ok || credMatches(bad, key) {
+			t.Errorf("%q has a salt", bad)
+		}
+	}
+	// the made up salt is the same for an email in any ascii case, and differs by secret
+	if a, b := fakeSalt("s", "Ada@X.co"), fakeSalt("s", "ada@x.co"); !bytes.Equal(a, b) || len(a) != saltLen {
+		t.Fatal("fake salt is not stable")
+	}
+	if bytes.Equal(fakeSalt("s", "a@x.co"), fakeSalt("t", "a@x.co")) {
+		t.Fatal("fake salt ignores the secret")
+	}
+}
+
+func TestCredsCheck(t *testing.T) {
+	b := func(n int) string { return base64.StdEncoding.EncodeToString(make([]byte, n)) }
+	good := creds{AuthKey: b(32), Salt: b(16), Key: newKey{Box: b(32), Sign: b(32), Locked: b(136)}}
+	if msg := good.check(); msg != "" {
+		t.Fatal(msg)
+	}
+	for name, c := range map[string]creds{
+		"short key":   {AuthKey: b(31), Salt: b(16), Key: good.Key},
+		"salt":        {AuthKey: b(32), Salt: b(8), Key: good.Key},
+		"no locked":   {AuthKey: b(32), Salt: b(16), Key: newKey{Box: b(32), Sign: b(32)}},
+		"huge locked": {AuthKey: b(32), Salt: b(16), Key: newKey{Box: b(32), Sign: b(32), Locked: b(maxLocked + 1)}},
+		"url base64":  {AuthKey: "-_" + b(32)[2:], Salt: b(16), Key: good.Key},
+	} {
+		if c.check() == "" {
+			t.Errorf("%s passed", name)
+		}
+	}
+}
+
+// testdata/authkey.json is shared with the web client, which derives the same
+// key with libsodium: both sides must agree on the kdf.
+func TestAuthKey(t *testing.T) {
+	b, err := os.ReadFile("testdata/authkey.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v struct {
+		Password string `json:"password"`
+		Salt     []byte `json:"salt"`
+		AuthKey  []byte `json:"auth_key"`
+	}
+	if err := json.Unmarshal(b, &v); err != nil {
+		t.Fatal(err)
+	}
+	if got := AuthKey(v.Password, v.Salt); !bytes.Equal(got, v.AuthKey) {
+		t.Fatalf("got %x, want %x", got, v.AuthKey)
+	}
+}
+
+// testdata/credentials.json was made by Credentials; the web client opens its
+// locked keys, so both sides seal them the same way.
+func TestCredentials(t *testing.T) {
+	c := Credentials("correct horse ☕")
+	if msg := c.check(); msg != "" {
+		t.Fatal(msg)
+	}
+	salt, _ := base64.StdEncoding.DecodeString(c.Salt)
+	if !credMatches(c.cred(), AuthKey("correct horse ☕", salt)) {
+		t.Fatal("auth_key does not match the salt")
+	}
+	b, err := os.ReadFile("testdata/credentials.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v struct {
+		Password string `json:"password"`
+		creds
+	}
+	if err := json.Unmarshal(b, &v); err != nil || v.check() != "" {
+		t.Fatalf("vector: %v", err)
+	}
+	salt, _ = base64.StdEncoding.DecodeString(v.Salt)
+	if !credMatches(v.cred(), AuthKey(v.Password, salt)) {
+		t.Fatal("vector auth_key")
+	}
+}

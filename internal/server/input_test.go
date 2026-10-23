@@ -29,10 +29,11 @@ func TestBadInput(t *testing.T) {
 
 	jsonRoutes := [][2]string{
 		{"POST", "/api/login"}, {"POST", "/api/invites"}, {"POST", "/api/invites/x/accept"},
-		{"PATCH", "/api/me"}, {"PUT", "/api/me/push-token"}, {"POST", "/api/users/1/reset-password"},
+		{"PATCH", "/api/me"}, {"PUT", "/api/me/push-token"}, {"POST", "/api/me/password"}, {"POST", "/api/me/keys"},
+		{"POST", "/api/prelogin"}, {"POST", "/api/reset/x"},
 		{"POST", "/api/channels"}, {"POST", "/api/channels/" + general + "/members"}, {"PATCH", "/api/channels/" + general + "/prefs"},
 		{"POST", "/api/dms"}, {"POST", "/api/channels/" + general + "/messages"}, {"PATCH", "/api/messages/" + msg},
-		{"POST", "/api/channels/" + general + "/read"}, {"POST", "/api/threads/" + msg + "/read"}, {"PATCH", "/api/admin/settings"},
+		{"POST", "/api/channels/" + general + "/read"}, {"POST", "/api/threads/" + msg + "/read"}, {"PATCH", "/api/admin/settings"}, {"PUT", "/api/admin/license"},
 	}
 	for _, r := range jsonRoutes {
 		if code, out := do(r[0], r[1], "{"); code != 400 || out["error"] != "bad_request" {
@@ -46,7 +47,7 @@ func TestBadInput(t *testing.T) {
 		{"PATCH", "/api/channels/x/prefs"}, {"GET", "/api/channels/x/messages"}, {"POST", "/api/channels/x/messages"},
 		{"GET", "/api/messages/x/replies"}, {"PATCH", "/api/messages/x"}, {"DELETE", "/api/messages/x"},
 		{"PUT", "/api/messages/x/reactions/y"}, {"POST", "/api/channels/x/read"}, {"POST", "/api/threads/x/read"},
-		{"GET", "/api/files/x"}, {"POST", "/api/users/x/deactivate"}, {"POST", "/api/users/x/reset-password"},
+		{"GET", "/api/files/x"}, {"POST", "/api/users/x/deactivate"}, {"POST", "/api/users/x/reset-link"},
 	}
 	for _, r := range idRoutes {
 		if code, out := do(r[0], r[1], "{}"); code != 404 || out["error"] != "not_found" {

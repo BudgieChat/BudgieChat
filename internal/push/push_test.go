@@ -38,7 +38,8 @@ func TestParseP8(t *testing.T) {
 		t.Fatalf("ecdsa key: %v", err)
 	}
 	rs, _ := rsa.GenerateKey(rand.Reader, 1024)
-	for name, b := range map[string][]byte{"rsa": p8(t, rs), "not pem": []byte("hello"), "bad der": pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: []byte("x")})} {
+	p384, _ := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	for name, b := range map[string][]byte{"rsa": p8(t, rs), "p-384": p8(t, p384), "not pem": []byte("hello"), "bad der": pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: []byte("x")})} {
 		if _, err := ParseP8(b); err == nil {
 			t.Errorf("%s: want error", name)
 		}
@@ -74,7 +75,7 @@ func TestAPNs(t *testing.T) {
 		r    *http.Request
 		body map[string]any
 	}
-	reqs := make(chan got, 4)
+	reqs := make(chan got, 8)
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
 		json.NewDecoder(r.Body).Decode(&body)
@@ -89,6 +90,12 @@ func TestAPNs(t *testing.T) {
 		case strings.HasSuffix(r.URL.Path, "/busy"):
 			w.WriteHeader(http.StatusTooManyRequests)
 			io.WriteString(w, `{"reason":"TooManyRequests"}`)
+		case strings.HasSuffix(r.URL.Path, "/other-app"):
+			w.WriteHeader(http.StatusBadRequest)
+			io.WriteString(w, `{"reason":"DeviceTokenNotForTopic"}`)
+		case strings.HasSuffix(r.URL.Path, "/expired"):
+			w.WriteHeader(http.StatusForbidden)
+			io.WriteString(w, `{"reason":"ExpiredProviderToken"}`)
 		}
 	}))
 	srv.EnableHTTP2 = true
@@ -131,14 +138,20 @@ func TestAPNs(t *testing.T) {
 	if g := <-reqs; g.body["clear"] != true || g.body["aps"].(map[string]any)["sound"] != nil {
 		t.Fatalf("clear payload: %v", g.body)
 	}
-	for token, want := range map[string]error{"gone": ErrBadToken, "bad": ErrBadToken} {
+	for token, want := range map[string]error{"gone": ErrBadToken, "bad": ErrBadToken, "other-app": ErrBadToken, "busy": ErrUnavailable} {
 		if err := a.Send(ctx, Message{Token: token}); !errors.Is(err, want) {
 			t.Errorf("%s: %v", token, err)
 		}
 		<-reqs
 	}
-	if err := a.Send(ctx, Message{Token: "busy"}); err == nil || errors.Is(err, ErrBadToken) {
-		t.Errorf("busy: %v", err)
+	// a refused jwt is not used again
+	used := a.jwt
+	if err := a.Send(ctx, Message{Token: "expired"}); !errors.Is(err, ErrUnavailable) {
+		t.Errorf("expired: %v", err)
+	}
+	<-reqs
+	if j, _ := a.token(time.Now()); j == used {
+		t.Error("refused jwt kept")
 	}
 }
 
@@ -158,6 +171,12 @@ func TestFCM(t *testing.T) {
 			io.WriteString(w, `{"error":{"status":"NOT_FOUND","details":[{"errorCode":"UNREGISTERED"}]}}`)
 		case "broken":
 			w.WriteHeader(http.StatusInternalServerError)
+		case "wrong-project":
+			w.WriteHeader(http.StatusNotFound)
+			io.WriteString(w, `{"error":{"status":"NOT_FOUND","message":"Requested entity was not found."}}`)
+		case "bad-request":
+			w.WriteHeader(http.StatusBadRequest)
+			io.WriteString(w, `{"error":{"status":"INVALID_ARGUMENT"}}`)
 		}
 	}))
 	defer srv.Close()
@@ -183,8 +202,16 @@ func TestFCM(t *testing.T) {
 		t.Fatalf("gone: %v", err)
 	}
 	<-reqs
-	if err := f.Send(ctx, Message{Token: "broken"}); err == nil || errors.Is(err, ErrBadToken) {
+	if err := f.Send(ctx, Message{Token: "broken"}); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("broken: %v", err)
+	}
+	<-reqs
+	// a 404 without UNREGISTERED is a wrong project, not a dead token
+	for _, token := range []string{"wrong-project", "bad-request"} {
+		if err := f.Send(ctx, Message{Token: token}); err == nil || errors.Is(err, ErrBadToken) || errors.Is(err, ErrUnavailable) {
+			t.Fatalf("%s: %v", token, err)
+		}
+		<-reqs
 	}
 }
 
@@ -214,12 +241,24 @@ func TestFCMFromJSON(t *testing.T) {
 		"private_key": string(p8(t, key)), "token_uri": "https://oauth2.googleapis.com/token",
 	})
 	f, err := FCMFromJSON(context.Background(), sa)
-	if err != nil || f.ProjectID != "budgie-prod" || f.Tokens == nil {
+	if err != nil || f.ProjectID != "budgie-prod" || f.Tokens == nil || f.Client.Timeout == 0 {
 		t.Fatalf("%+v %v", f, err)
 	}
 	// any other credential type is refused
 	user, _ := json.Marshal(map[string]string{"type": "authorized_user", "client_id": "x", "client_secret": "y", "refresh_token": "z"})
 	if _, err := FCMFromJSON(context.Background(), user); err == nil {
 		t.Fatal("authorized_user file was accepted")
+	}
+}
+
+// A transport error must not carry the device token from the url into the log.
+func TestAPNsErrorHasNoToken(t *testing.T) {
+	ec, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	a := &APNs{Host: "http://127.0.0.1:1", Topic: "t", KeyID: "K", TeamID: "T", Key: ec, Client: http.DefaultClient}
+	for _, tok := range []string{"abcdef0123456789", "bad%zz"} {
+		err := a.Send(context.Background(), Message{Platform: "ios", Token: tok})
+		if err == nil || strings.Contains(err.Error(), tok) {
+			t.Fatalf("%s: %v", tok, err)
+		}
 	}
 }

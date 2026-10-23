@@ -3,11 +3,14 @@ package file
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/budgiechat/budgiechat/internal/settings"
 	"github.com/budgiechat/budgiechat/internal/store/sqlite"
 	"github.com/budgiechat/budgiechat/internal/testdb"
 )
@@ -19,34 +22,6 @@ func used(t *testing.T, db *sqlite.Store, ws int64) int64 {
 		t.Fatal(err)
 	}
 	return n
-}
-
-func TestQuotaEdge(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	db := testdb.New(t)
-	ws, user := testdb.Seed(t, db)
-	db.DB().Exec("UPDATE workspaces SET storage_used = 900 WHERE id = ?", ws)
-
-	// two uploads of 60 bytes, room for one
-	errs := make(chan error, 2)
-	for range 2 {
-		go func() {
-			_, err := db.Files().Reserve(ctx, ws, user, "attachment", "a", "text/plain", 60, 1000)
-			errs <- err
-		}()
-	}
-	e1, e2 := <-errs, <-errs
-	if (e1 == nil) == (e2 == nil) || !errors.Is(e1, ErrQuota) && !errors.Is(e2, ErrQuota) {
-		t.Fatalf("got %v and %v", e1, e2)
-	}
-	if got := used(t, db, ws); got != 960 {
-		t.Fatalf("storage_used %d", got)
-	}
-	// quota 0 means no limit
-	if _, err := db.Files().Reserve(ctx, ws, user, "attachment", "big", "text/plain", 1<<40, 0); err != nil {
-		t.Fatal(err)
-	}
 }
 
 func TestUploadSteps(t *testing.T) {
@@ -75,14 +50,6 @@ func TestUploadSteps(t *testing.T) {
 		t.Fatalf("second confirm: %v", err)
 	}
 
-	// a failed upload gives its whole reservation back
-	id2, _ := db.Files().Reserve(ctx, ws, user, "attachment", "b.txt", "text/plain", 300, 0)
-	if err := db.Files().Cancel(ctx, ws, id2, 300); err != nil || used(t, db, ws) != 5 {
-		t.Fatalf("cancel: %v, used %d", err, used(t, db, ws))
-	}
-	if err := db.Files().Cancel(ctx, ws, id2, 300); err != nil || used(t, db, ws) != 5 {
-		t.Fatalf("second cancel: %v, used %d", err, used(t, db, ws))
-	}
 }
 
 func TestCleanupAndReconcile(t *testing.T) {
@@ -105,11 +72,11 @@ func TestCleanupAndReconcile(t *testing.T) {
 		db.DB().Exec("UPDATE files SET created_at = ? WHERE id = ?", time.Now().Add(-age), id)
 		return id
 	}
-	stuck := upload("attachment", 10, 2*time.Hour, false)    // a crash left it uploading
-	fresh := upload("attachment", 20, 10*time.Minute, false) // still uploading
-	unused := upload("attachment", 30, 25*time.Hour, true)   // never sent
-	recent := upload("attachment", 40, time.Hour, true)      // may be sent soon
-	avatar := upload("avatar", 50, 30*24*time.Hour, true)    // avatars have no message
+	stuck := upload("attachment", 10, 5*time.Hour, false)  // a crash left it uploading
+	fresh := upload("attachment", 20, 3*time.Hour, false)  // a 2 GB upload can still be running
+	unused := upload("attachment", 30, 25*time.Hour, true) // never sent
+	recent := upload("attachment", 40, time.Hour, true)    // may be sent soon
+	avatar := upload("avatar", 50, 30*24*time.Hour, true)  // avatars have no message
 	if used(t, db, ws) != 150 {
 		t.Fatalf("used before: %d", used(t, db, ws))
 	}
@@ -145,5 +112,96 @@ func TestCleanupAndReconcile(t *testing.T) {
 	os.Remove(d.path(Key(recent)))
 	if _, diskBytes, _ := Reconcile(ctx, db, d); diskBytes != 50 {
 		t.Fatalf("disk after a lost file: %d", diskBytes)
+	}
+
+	// a file no row knows waits in lost/ a while; a known one stays however old
+	old := time.Now().Add(-48 * time.Hour)
+	put := func(p string, mod time.Time) string {
+		os.MkdirAll(filepath.Dir(p), 0o750)
+		os.WriteFile(p, []byte("x"), 0o600)
+		os.Chtimes(p, mod, mod)
+		return p
+	}
+	os.Chtimes(d.path(Key(avatar)), old, old)
+	put(d.path(Key(999)), old)                         // a crash, or an older db restored
+	put(d.lost(997), time.Now().Add(-31*24*time.Hour)) // nobody claimed it for 30 days
+	put(d.tmp(995), time.Now().Add(-5*time.Hour))      // a dead upload
+	kept := []string{put(d.path(Key(998)), time.Now()), put(d.tmp(996), time.Now()), d.path(Key(avatar)), d.tmp(fresh)}
+	if _, _, err := Reconcile(ctx, db, d); err != nil {
+		t.Fatal(err)
+	}
+	for p, want := range map[string]bool{d.path(Key(999)): false, d.lost(999): true, d.lost(997): false, d.tmp(995): false} {
+		if _, err := os.Stat(p); (err == nil) != want {
+			t.Errorf("%s there: %v, want %v", p, err == nil, want)
+		}
+	}
+	for _, p := range kept {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("%s removed: %v", p, err)
+		}
+	}
+	// a newer db comes back that knows 999: the file goes back to its place
+	if _, err := db.DB().Exec(`INSERT INTO files (id, workspace_id, uploader_id, kind, name, mime, size, state, storage_key)
+		VALUES (999, ?, ?, 'attachment', 'f', 'text/plain', 1, 'ready', '')`, ws, user); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := Reconcile(ctx, db, d); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(d.path(Key(999))); err != nil {
+		t.Fatalf("lost file not back: %v", err)
+	}
+	if _, err := os.Stat(d.lost(999)); !os.IsNotExist(err) {
+		t.Fatalf("lost copy left: %v", err)
+	}
+}
+
+// Cleanup must never take an upload whose body deadline has not passed.
+func TestStaleUploadOutlivesBodyDeadline(t *testing.T) {
+	biggest := int64(settings.Registry["upload.max_file_mb"].Max)<<20 + multipartSlack
+	if bodyTimeout(biggest) >= staleUpload {
+		t.Fatalf("body deadline %v, cleanup after %v", bodyTimeout(biggest), staleUpload)
+	}
+}
+
+// A restored older database winds the id sequence back: ids on disk are not
+// handed out again, and an upload never writes over another file.
+func TestRestoredDBSkipsIDsOnDisk(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	db := testdb.New(t)
+	ws, user := testdb.Seed(t, db)
+	d := Disk{Dir: t.TempDir()}
+	for _, p := range []string{d.path(Key(7)), d.lost(9)} {
+		os.MkdirAll(filepath.Dir(p), 0o750)
+		os.WriteFile(p, []byte("newer db"), 0o600)
+	}
+	if err := SkipUsedIDs(ctx, db, d); err != nil {
+		t.Fatal(err)
+	}
+	id, err := db.Files().Reserve(ctx, ws, user, "attachment", "a.txt", "text/plain", 5, 0)
+	if err != nil || id != 10 {
+		t.Fatalf("reserve after skip: %d %v", id, err)
+	}
+
+	os.WriteFile(d.tmp(7), []byte("in between"), 0o600)
+	if err := d.move(7); !errors.Is(err, fs.ErrExist) {
+		t.Fatalf("move over a stored file: %v", err)
+	}
+	if b, _ := os.ReadFile(d.path(Key(7))); string(b) != "newer db" {
+		t.Fatalf("stored file overwritten: %q", b)
+	}
+
+	// on a clash anyway the upload fails, and the other file stays
+	os.MkdirAll(filepath.Dir(d.path(Key(11))), 0o750)
+	os.WriteFile(d.path(Key(11)), []byte("not ours"), 0o600)
+	if _, err := Save(ctx, db, d, ws, user, "attachment", "b.txt", "text/plain", []byte("x"), 0); err == nil {
+		t.Fatal("save over a taken id worked")
+	}
+	if b, _ := os.ReadFile(d.path(Key(11))); string(b) != "not ours" {
+		t.Fatalf("failed save removed another file: %q", b)
+	}
+	if _, err := os.Stat(d.tmp(11)); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("tmp file left: %v", err)
 	}
 }

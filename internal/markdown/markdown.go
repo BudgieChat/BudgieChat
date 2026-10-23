@@ -1,11 +1,11 @@
-// Package markdown turns a message body into the JSON tree clients draw.
-// Only a Slack like subset is parsed: bold, italic, strike, inline code,
-// fenced code, quote, lists and links. Everything else stays plain text.
+// Package markdown reads a message body the way clients draw it, for mentions
+// and push text. Clients parse and draw the body themselves. Only a Slack like
+// subset is parsed: bold, italic, strike, inline code, fenced code, quote, lists
+// and links. Everything else stays plain text.
 package markdown
 
 import (
 	"bytes"
-	"net/url"
 	"strings"
 
 	"github.com/yuin/goldmark"
@@ -18,23 +18,21 @@ import (
 )
 
 // Node is one element of the tree. Block types: p, pre, quote, ul, ol, li.
-// Inline types: text, b, i, s, code, a, br, mention.
+// Inline types: text, b, i, s, code, br, mention. Links keep only their text.
 type Node struct {
-	T      string  `json:"t"`
-	V      string  `json:"v,omitempty"` // text, inline code, mention ("123", "channel" or "here")
-	C      []Node  `json:"c,omitempty"`
-	Href   string  `json:"href,omitempty"`
-	Lang   string  `json:"lang,omitempty"`  // pre
-	Start  int     `json:"start,omitempty"` // ol
-	Tokens []Token `json:"tokens,omitempty"`
+	T string
+	V string // text, code, mention ("123", "channel" or "here")
+	C []Node
 }
 
 var md = goldmark.New(
 	goldmark.WithParser(parser.NewParser(
-		// no headings, thematic breaks, indented code or html
+		// no headings, thematic breaks or html. Indented lines are read as code
+		// only to keep them: clients show them as text, and so does the walker.
 		parser.WithBlockParsers(
 			util.Prioritized(parser.NewListParser(), 300),
 			util.Prioritized(parser.NewListItemParser(), 400),
+			util.Prioritized(parser.NewCodeBlockParser(), 600),
 			util.Prioritized(parser.NewFencedCodeBlockParser(), 700),
 			util.Prioritized(parser.NewBlockquoteParser(), 800),
 			util.Prioritized(parser.NewParagraphParser(), 1000),
@@ -46,44 +44,50 @@ var md = goldmark.New(
 			util.Prioritized(parser.NewAutoLinkParser(), 300),
 			util.Prioritized(parser.NewEmphasisParser(), 500),
 		),
-		parser.WithParagraphTransformers(parser.DefaultParagraphTransformers()...),
+		parser.WithParagraphTransformers(append(parser.DefaultParagraphTransformers(),
+			util.Prioritized(tooManyMarks{}, 1000))...),
 	)),
 	goldmark.WithExtensions(extension.Strikethrough, extension.Linkify),
 )
 
 // Parse returns the tree of a body. It never fails; odd input becomes text.
 func Parse(body string) []Node {
-	src := []byte(body)
-	doc := md.Parser().Parse(text.NewReader(src))
-	return blocks(doc, src)
+	w := walker{src: []byte(body)}
+	return w.blocks(md.Parser().Parse(text.NewReader(w.src)))
 }
 
-func blocks(parent ast.Node, src []byte) []Node {
+// walker turns goldmark's ast of one body into Nodes.
+type walker struct {
+	src []byte
+}
+
+func (w walker) blocks(parent ast.Node) []Node {
 	out := []Node{}
 	for n := parent.FirstChild(); n != nil; n = n.NextSibling() {
 		switch n := n.(type) {
 		case *ast.Paragraph, *ast.TextBlock:
-			out = append(out, Node{T: "p", C: inlines(n, src)})
+			out = append(out, Node{T: "p", C: w.inlines(n)})
+		case *asWritten, *ast.CodeBlock:
+			out = append(out, Node{T: "p", C: w.lines(n)})
 		case *ast.FencedCodeBlock:
 			var code bytes.Buffer
 			for i := 0; i < n.Lines().Len(); i++ {
 				seg := n.Lines().At(i)
-				code.Write(seg.Value(src))
+				code.Write(seg.Value(w.src))
 			}
-			lang := string(n.Language(src))
-			out = append(out, Node{T: "pre", Lang: lang, Tokens: highlight(lang, code.String())})
+			out = append(out, Node{T: "pre", V: code.String()})
 		case *ast.Blockquote:
-			out = append(out, Node{T: "quote", C: blocks(n, src)})
+			out = append(out, Node{T: "quote", C: w.blocks(n)})
 		case *ast.List:
-			l := Node{T: "ul", C: blocks(n, src)}
+			t := "ul"
 			if n.IsOrdered() {
-				l.T, l.Start = "ol", n.Start
+				t = "ol"
 			}
-			out = append(out, l)
+			out = append(out, Node{T: t, C: w.blocks(n)})
 		case *ast.ListItem:
-			out = append(out, Node{T: "li", C: blocks(n, src)})
+			out = append(out, Node{T: "li", C: w.blocks(n)})
 		default:
-			out = append(out, blocks(n, src)...)
+			out = append(out, w.blocks(n)...)
 		}
 	}
 	return out
@@ -91,7 +95,7 @@ func blocks(parent ast.Node, src []byte) []Node {
 
 // inlines converts the children of a block. Text pieces next to each other are
 // joined first: goldmark can split "<@12>" in two at the "<".
-func inlines(parent ast.Node, src []byte) []Node {
+func (w walker) inlines(parent ast.Node) []Node {
 	out := []Node{}
 	var buf strings.Builder
 	flush := func() {
@@ -103,7 +107,7 @@ func inlines(parent ast.Node, src []byte) []Node {
 	for n := parent.FirstChild(); n != nil; n = n.NextSibling() {
 		switch n := n.(type) {
 		case *ast.Text:
-			buf.Write(util.UnescapePunctuations(n.Value(src))) // \* is a plain *
+			buf.Write(util.UnescapePunctuations(n.Value(w.src))) // \* is a plain *
 			if n.SoftLineBreak() || n.HardLineBreak() {
 				flush()
 				out = append(out, Node{T: "br"})
@@ -120,52 +124,75 @@ func inlines(parent ast.Node, src []byte) []Node {
 			if n.Level == 2 {
 				t = "b"
 			}
-			out = append(out, Node{T: t, C: inlines(n, src)})
+			out = append(out, Node{T: t, C: w.inlines(n)})
 		case *extast.Strikethrough:
-			out = append(out, Node{T: "s", C: inlines(n, src)})
+			out = append(out, Node{T: "s", C: w.inlines(n)})
 		case *ast.CodeSpan:
 			var code strings.Builder
 			for c := n.FirstChild(); c != nil; c = c.NextSibling() {
 				if t, ok := c.(*ast.Text); ok {
-					code.Write(t.Value(src))
+					code.Write(t.Value(w.src))
 				}
 			}
 			out = append(out, Node{T: "code", V: code.String()})
-		case *ast.Link:
-			out = append(out, link(string(n.Destination), inlines(n, src)))
-		case *ast.Image: // no inline images; show it as a link
-			out = append(out, link(string(n.Destination), inlines(n, src)))
 		case *ast.AutoLink:
-			href := string(n.URL(src))
-			if n.AutoLinkType == ast.AutoLinkEmail {
-				href = "mailto:" + href
-			}
-			out = append(out, link(href, []Node{{T: "text", V: string(n.Label(src))}}))
-		default:
-			out = append(out, inlines(n, src)...)
+			out = append(out, Node{T: "text", V: string(n.Label(w.src))})
+		default: // links and images keep their text
+			out = append(out, w.inlines(n)...)
 		}
 	}
 	flush()
 	return out
 }
 
-// link drops links with a scheme other than http, https or mailto, like javascript:.
-func link(href string, children []Node) Node {
-	u, err := url.Parse(href)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https" && u.Scheme != "mailto") {
-		return Node{T: "text", V: plain(children)}
+// lines is the text of a block that is not parsed, a line each, with mentions.
+func (w walker) lines(n ast.Node) []Node {
+	out := []Node{}
+	for i := 0; i < n.Lines().Len(); i++ {
+		if i > 0 {
+			out = append(out, Node{T: "br"})
+		}
+		seg := n.Lines().At(i)
+		out = append(out, splitMentions(strings.TrimRight(string(seg.Value(w.src)), "\n"))...)
 	}
-	return Node{T: "a", Href: href, C: children}
+	return out
 }
 
-// plain is the text of nodes without any marks.
-func plain(nodes []Node) string {
-	var b strings.Builder
-	for _, n := range nodes {
-		b.WriteString(n.V)
-		b.WriteString(plain(n.C))
+// maxMarks is how many *, _ and ~ a paragraph may have and still be parsed.
+// Emphasis takes time quadratic in them: a message of nothing else could hold
+// the server, and every client that draws it. web/src/lib/markdown.ts has the
+// same limit and shows such a paragraph as written, mentions included.
+const maxMarks = 300
+
+// asWritten is a paragraph with more marks than that, kept as written.
+type asWritten struct{ ast.BaseBlock }
+
+var kindAsWritten = ast.NewNodeKind("AsWritten")
+
+func (n *asWritten) Kind() ast.NodeKind { return kindAsWritten }
+func (n *asWritten) IsRaw() bool        { return true }
+func (n *asWritten) Dump(src []byte, level int) {
+	ast.DumpHelper(n, src, level, nil, nil)
+}
+
+type tooManyMarks struct{}
+
+func (tooManyMarks) Transform(p *ast.Paragraph, r text.Reader, _ parser.Context) {
+	marks := 0
+	for i := 0; i < p.Lines().Len(); i++ {
+		seg := p.Lines().At(i)
+		for _, c := range seg.Value(r.Source()) {
+			if c == '*' || c == '_' || c == '~' {
+				marks++
+			}
+		}
 	}
-	return b.String()
+	if marks <= maxMarks || p.Parent() == nil {
+		return
+	}
+	n := &asWritten{}
+	n.SetLines(p.Lines())
+	p.Parent().ReplaceChild(p.Parent(), p, n)
 }
 
 // PlainText is the text of a tree without marks, for push notifications.
@@ -184,10 +211,6 @@ func PlainText(nodes []Node, names map[string]string) string {
 				}
 			case "br":
 				b.WriteString("\n")
-			case "pre":
-				for _, t := range n.Tokens {
-					b.WriteString(t.V)
-				}
 			default:
 				b.WriteString(n.V)
 				walk(n.C)

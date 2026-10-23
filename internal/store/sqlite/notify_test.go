@@ -2,12 +2,17 @@ package sqlite_test
 
 import (
 	"context"
+	"fmt"
 	"testing"
+	"time"
 
 	"github.com/budgiechat/budgiechat/internal/testdb"
 )
 
-func TestBadge(t *testing.T) {
+// Threads quiet for 30 days leave the badge and thread_mention_count. The store
+// API cannot age a thread, so this one sets last_reply_at by hand; the rest of
+// the badge is in storetest.
+func TestBadgeLeavesOldThreads(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	db := testdb.New(t)
@@ -17,63 +22,42 @@ func TestBadge(t *testing.T) {
 		t.Fatal(err)
 	}
 	bob := u.ID
-	channel := func(kind string, lastSeq, read int64, muted bool) int64 {
-		var id int64
-		name := any(nil)
-		key := any(nil)
-		if kind == "dm" {
-			key = "k" + string(rune('a'+lastSeq))
-		} else {
-			name = kind + string(rune('a'+lastSeq))
+	ch, err := db.Channels().Create(ctx, ws, "public", "general", ada)
+	if err == nil {
+		err = db.Channels().AddMember(ctx, ch, bob, "all")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	clientID := func() string { n++; return fmt.Sprintf("00000000-0000-4000-8000-%012d", n) }
+	thread := func(lastReply time.Time) {
+		t.Helper()
+		root, err := db.Messages().InsertTop(ctx, ws, ch, ada, clientID(), "root")
+		if err != nil {
+			t.Fatal(err)
 		}
-		err := db.DB().QueryRow(`INSERT INTO channels (workspace_id, kind, name, dm_key, created_by, last_seq)
-			VALUES (?, ?, ?, ?, ?, ?) RETURNING id`, ws, kind, name, key, ada, lastSeq).Scan(&id)
+		reply, err := db.Messages().InsertReply(ctx, ws, ch, root.ID, ada, clientID(), "r")
 		if err == nil {
-			_, err = db.DB().Exec(`INSERT INTO channel_members (channel_id, user_id, last_read_seq, notify_level, muted)
-				VALUES (?, ?, ?, 'all', ?)`, id, bob, read, muted)
+			err = db.Messages().AddMentions(ctx, reply, []int64{bob}, false)
+		}
+		if err == nil {
+			err = db.Messages().Follow(ctx, root.ID, reply.ID, nil)
+		}
+		if err == nil {
+			err = db.Messages().BumpThread(ctx, reply)
 		}
 		if err != nil {
 			t.Fatal(err)
 		}
-		return id
+		db.DB().Exec("UPDATE threads SET last_reply_at = ? WHERE root_id = ?", lastReply, root.ID)
 	}
-	mention := func(ch, seq, root int64) {
-		var s, r any
-		if root == 0 {
-			s = seq
-		} else {
-			r = root
-		}
-		var id int64
-		err := db.DB().QueryRow(`INSERT INTO messages (workspace_id, channel_id, user_id, seq, parent_id, client_id, body)
-			VALUES (?, ?, ?, ?, ?, randomblob(16), 'x') RETURNING id`, ws, ch, ada, s, r).Scan(&id)
-		if err == nil {
-			_, err = db.DB().Exec("INSERT INTO mentions (message_id, user_id, channel_id, seq, root_id) VALUES (?, ?, ?, ?, ?)", id, bob, ch, s, r)
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
+	thread(time.Now())
+	thread(time.Now().Add(-40 * 24 * time.Hour))
+	if got, err := db.Notify().Badge(ctx, bob); err != nil || got != 1 {
+		t.Fatalf("badge %d, want the recent thread only: %v", got, err)
 	}
-
-	channel("dm", 5, 2, false) // 3 unread dm messages
-	channel("dm", 9, 1, true)  // muted: not counted
-	general := channel("public", 4, 1, false)
-	mention(general, 3, 0) // unread mention
-	mention(general, 1, 0) // already read
-	quiet := channel("public", 7, 0, true)
-	mention(quiet, 2, 0) // muted channel
-
-	var root int64
-	db.DB().QueryRow(`INSERT INTO messages (workspace_id, channel_id, user_id, seq, client_id, body)
-		VALUES (?, ?, ?, 5, randomblob(16), 'root') RETURNING id`, ws, general, ada).Scan(&root)
-	db.DB().Exec("INSERT INTO thread_follows (root_id, user_id, last_read_id) VALUES (?, ?, 0)", root, bob)
-	mention(general, 0, root) // unread mention in a followed thread
-
-	got, err := db.Notify().Badge(ctx, bob)
-	if err != nil || got != 5 {
-		t.Fatalf("badge %d, want 3 dm + 1 mention + 1 thread mention: %v", got, err)
-	}
-	if got, _ := db.Notify().Badge(ctx, ada); got != 0 {
-		t.Fatalf("ada's badge: %d", got)
+	if c, err := db.Channels().Get(ctx, bob, ch); err != nil || c.ThreadMentions != 1 {
+		t.Fatalf("thread_mention_count %d, want the recent thread only: %v", c.ThreadMentions, err)
 	}
 }

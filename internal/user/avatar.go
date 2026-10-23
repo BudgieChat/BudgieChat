@@ -6,8 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"image"
-	_ "image/jpeg" // DecodeConfig needs the decoders
-	_ "image/png"
+	"image/jpeg"
+	"image/png"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -19,31 +19,53 @@ import (
 	"github.com/budgiechat/budgiechat/store"
 )
 
-// checkAvatar returns the mime type of a JPEG or PNG no bigger than maxPx on
-// each side, or a message for the client. Only the header is decoded.
-func checkAvatar(data []byte, maxPx int) (string, string) {
+// checkAvatar takes a JPEG or PNG no bigger than maxPx on each side and returns
+// its mime type and the image encoded again, or a message for the client.
+// Encoding again drops EXIF (a phone photo's GPS) and anything after the pixels;
+// every device loads avatars without a click.
+func checkAvatar(data []byte, maxPx int) (string, []byte, string) {
 	typ := http.DetectContentType(data)
 	if typ != "image/png" && typ != "image/jpeg" {
-		return "", "avatar must be a JPEG or PNG"
+		return "", nil, "avatar must be a JPEG or PNG"
 	}
+	// the header first, so a huge image is turned away before its pixels are decoded
 	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil {
-		return "", "avatar is not a valid image"
+		return "", nil, "avatar is not a valid image"
 	}
 	if cfg.Width > maxPx || cfg.Height > maxPx {
-		return "", fmt.Sprintf("avatar must be at most %dx%d pixels", maxPx, maxPx)
+		return "", nil, fmt.Sprintf("avatar must be at most %dx%d pixels", maxPx, maxPx)
 	}
-	return typ, ""
+	img, _, err := image.Decode(bytes.NewReader(data))
+	if err != nil {
+		return "", nil, "avatar is not a valid image"
+	}
+	var b bytes.Buffer
+	if typ == "image/png" {
+		// the best level keeps a well packed upload near its size
+		err = (&png.Encoder{CompressionLevel: png.BestCompression}).Encode(&b, img)
+	} else {
+		err = jpeg.Encode(&b, img, &jpeg.Options{Quality: 90})
+	}
+	if err != nil {
+		return "", nil, "avatar is not a valid image"
+	}
+	return typ, b.Bytes(), ""
 }
 
 // PutAvatar is PUT /api/me/avatar with one multipart part named file.
 func (h *Handler) PutAvatar(w http.ResponseWriter, r *http.Request) {
 	s := auth.FromContext(r.Context())
 	maxBytes := int64(settings.Get[int](h.settings, s.WorkspaceID, "avatar.max_kb")) << 10
-	if r.ContentLength < 0 || r.ContentLength > maxBytes+64<<10 {
+	if r.ContentLength < 0 {
+		httpx.Error(w, http.StatusLengthRequired, "length_required", "send a Content-Length")
+		return
+	}
+	if r.ContentLength > maxBytes+64<<10 {
 		httpx.Error(w, http.StatusRequestEntityTooLarge, "avatar_too_large", "avatar is over avatar.max_kb")
 		return
 	}
+	file.SetBodyDeadline(w, r.ContentLength)
 	mr, err := r.MultipartReader()
 	var part *multipart.Part
 	if err == nil {
@@ -62,9 +84,19 @@ func (h *Handler) PutAvatar(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusRequestEntityTooLarge, "avatar_too_large", "avatar is over avatar.max_kb")
 		return
 	}
-	typ, msg := checkAvatar(data, settings.Get[int](h.settings, s.WorkspaceID, "avatar.max_px"))
+	if !h.decoding.acquire(r.Context()) {
+		httpx.Error(w, http.StatusServiceUnavailable, "busy", "the server is busy, try again")
+		return
+	}
+	typ, data, msg := checkAvatar(data, settings.Get[int](h.settings, s.WorkspaceID, "avatar.max_px"))
+	h.decoding.release()
 	if msg != "" {
 		httpx.Error(w, http.StatusBadRequest, "invalid_image", msg)
+		return
+	}
+	// encoded again it can come out bigger; the limit is on what is stored
+	if int64(len(data)) > maxBytes {
+		httpx.Error(w, http.StatusRequestEntityTooLarge, "avatar_too_large", "avatar is over avatar.max_kb")
 		return
 	}
 

@@ -9,17 +9,20 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 
 	"github.com/ncruces/go-sqlite3"
 	_ "github.com/ncruces/go-sqlite3/driver"
 	"github.com/ncruces/go-sqlite3/ext/fts5"
+	"github.com/ncruces/go-sqlite3/ext/hash"
 
 	"github.com/budgiechat/budgiechat/store"
 )
 
 func init() {
 	sqlite3.AutoExtension(fts5.Register)
+	sqlite3.AutoExtension(hash.Register) // sha256() for the relay uid, see 0010_relay_secret
 }
 
 // readers: more than a few made the lock cost grow faster than reads under load
@@ -28,6 +31,7 @@ const readers = 4
 // Store implements store.Store. Inside Tx, tx is set and every query uses it.
 type Store struct {
 	w, r *sql.DB
+	ck   *sql.DB // background checkpoints, so the writer's own ones find little to copy
 	tx   *sql.Tx
 	path string
 }
@@ -40,7 +44,9 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	dsn := "file:" + strings.NewReplacer("%", "%25", "?", "%3f", "#", "%23").Replace(path) +
 		"?_timefmt=unixepoch_milli&_pragma=busy_timeout(10000)&_pragma=journal_mode(wal)" +
 		"&_pragma=synchronous(normal)&_pragma=foreign_keys(on)" +
-		"&_pragma=journal_size_limit(67108864)" // after a checkpoint the wal shrinks back to 64 MB
+		"&_pragma=journal_size_limit(67108864)" + // after a checkpoint the wal shrinks back to 64 MB
+		// a deleted message's text is zeroed in the pages it touches anyway, at no extra io
+		"&_pragma=secure_delete(fast)"
 	w, err := sql.Open("sqlite3", dsn+"&_txlock=immediate")
 	if err != nil {
 		return nil, err
@@ -53,7 +59,14 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	}
 	r.SetMaxOpenConns(readers)
 	r.SetMaxIdleConns(readers) // a new connection is a new wasm instance; keep them
-	s := &Store{w: w, r: r, path: path}
+	ck, err := sql.Open("sqlite3", dsn)
+	if err != nil {
+		w.Close()
+		r.Close()
+		return nil, err
+	}
+	ck.SetMaxOpenConns(1)
+	s := &Store{w: w, r: r, ck: ck, path: path}
 	if err := s.migrate(ctx); err != nil {
 		s.Close()
 		return nil, err
@@ -62,14 +75,44 @@ func Open(ctx context.Context, path string) (*Store, error) {
 }
 
 func (s *Store) Close() error {
-	return errors.Join(s.r.Close(), s.w.Close())
+	return errors.Join(s.ck.Close(), s.r.Close(), s.w.Close())
+}
+
+// Checkpoint copies the wal into the database file beside the writer. The writer still
+// checkpoints at 1000 pages and holds every write meanwhile (300-700 ms on a Pi's SD card);
+// run this every few seconds so that one has little left to copy. It cannot replace it:
+// under steady writes only the writer's checkpoint completes and lets the wal start over.
+func (s *Store) Checkpoint(ctx context.Context) error {
+	_, err := s.ck.ExecContext(ctx, "PRAGMA wal_checkpoint(PASSIVE)")
+	return err
 }
 
 // Optimize lets SQLite refresh the planner statistics it needs and empties the
 // wal, which busy readers can keep from going back to the start. Run it daily.
+// The TRUNCATE checkpoint waits for readers; on the writer every write waited
+// with it (9.9 s behind one long read), so it runs beside it with a short busy
+// timeout, and a busy result is fine: tomorrow comes.
 func (s *Store) Optimize(ctx context.Context) error {
-	_, err := s.w.ExecContext(ctx, "PRAGMA optimize; PRAGMA wal_checkpoint(TRUNCATE)")
-	return err
+	if _, err := s.w.ExecContext(ctx, "PRAGMA optimize"); err != nil {
+		return err
+	}
+	c, err := s.ck.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	defer c.ExecContext(context.WithoutCancel(ctx), "PRAGMA busy_timeout = 10000")
+	if _, err := c.ExecContext(ctx, "PRAGMA busy_timeout = 100"); err != nil {
+		return err
+	}
+	var busy, logPages, done int
+	if err := c.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &logPages, &done); err != nil {
+		return err
+	}
+	if busy != 0 {
+		slog.Info("wal not truncated, a reader was busy")
+	}
+	return nil
 }
 
 // DB is the writer connection, for tests that check or set rows by hand.
@@ -125,6 +168,7 @@ func (s *Store) Channels() store.ChannelStore     { return channels{s} }
 func (s *Store) Messages() store.MessageStore     { return messages{s} }
 func (s *Store) Files() store.FileStore           { return files{s} }
 func (s *Store) Notify() store.NotifyStore        { return notify{s} }
+func (s *Store) Keys() store.KeyStore             { return keys{s} }
 
 // fail turns driver errors into store errors.
 func fail(err error) error {

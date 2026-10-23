@@ -22,6 +22,9 @@ type Recipient = model.Recipient
 type Job = model.Job
 
 // Eligible says if r should be notified about m. Unread counts change either way.
+// A followed thread notifies whatever the channel's level, even none: following
+// is its own choice. A mention in a reply makes you follow, so under none a
+// mention notifies in a thread but not at the top.
 func Eligible(m Message, r Recipient, now time.Time) bool {
 	switch {
 	case r.UserID == m.SenderID, r.Deactivated, r.Muted:

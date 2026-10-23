@@ -10,12 +10,13 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/budgiechat/budgiechat/internal/auth"
 	"github.com/budgiechat/budgiechat/internal/file"
 	"github.com/budgiechat/budgiechat/internal/httpx"
-	"github.com/budgiechat/budgiechat/internal/markdown"
+	"github.com/budgiechat/budgiechat/internal/license"
 	"github.com/budgiechat/budgiechat/internal/notify"
 	"github.com/budgiechat/budgiechat/internal/realtime"
 	"github.com/budgiechat/budgiechat/internal/settings"
@@ -25,20 +26,41 @@ import (
 type Handler struct {
 	st       store.Store
 	settings *settings.Store
-	cache    *markdown.Cache
 	hub      *realtime.Hub
 	disk     file.Disk
 	push     notify.Deliverer
+	license  *license.Store
+
+	// a message write and its events go together, one at a time, so events
+	// reach the sockets in rev order and a sync cursor never skips one.
+	// Markdown is parsed before it is taken.
+	// ponytail: one lock for the server; per workspace when hosted
+	pubMu sync.Mutex
+
+	// searches at a time: one can walk the whole FTS index, and with all 4 readers
+	// taken every read waits, the session lookup too
+	searching chan struct{}
 }
 
-func NewHandler(st store.Store, settings *settings.Store, hub *realtime.Hub, disk file.Disk, push notify.Deliverer) *Handler {
-	return &Handler{st: st, settings: settings, cache: markdown.NewCache(), hub: hub, disk: disk, push: push}
+func NewHandler(st store.Store, settings *settings.Store, hub *realtime.Hub, disk file.Disk, push notify.Deliverer, lic *license.Store) *Handler {
+	return &Handler{st: st, settings: settings, hub: hub, disk: disk, push: push, license: lic,
+		searching: make(chan struct{}, 2)}
+}
+
+// locked runs f under pubMu. The unlock is deferred: a panic in f, which
+// net/http recovers, must not leave every later write of the server waiting.
+func (h *Handler) locked(f func()) {
+	h.pubMu.Lock()
+	defer h.pubMu.Unlock()
+	f()
 }
 
 // publish sends message.new or message.updated to the channel members, after commit.
 // The message is read again so the event has its current state. notify says
 // which session of a user shows the notification.
 func (h *Handler) publish(ctx context.Context, ws int64, typ string, rev, messageID int64, notify map[int64]int64) {
+	// the write is committed: a client that hangs up now must not cost the others the event
+	ctx = context.WithoutCancel(ctx)
 	m, err := h.st.Messages().Get(ctx, messageID)
 	var members []int64
 	if err == nil {
@@ -48,21 +70,15 @@ func (h *Handler) publish(ctx context.Context, ws int64, typ string, rev, messag
 		slog.Warn("event not sent", "type", typ, "err", err)
 		return
 	}
-	msgs := []Message{m}
-	h.render(ws, msgs)
-	h.hub.Publish(members, map[string]any{"type": typ, "rev": rev, "message": msgs[0]}, notify)
+	h.hide(ws, &m)
+	h.hub.Publish(members, map[string]any{"type": typ, "rev": rev, "message": m}, notify)
 }
 
-// render fills Rendered. A deleted message keeps its cache key, so it skips the cache.
-func (h *Handler) render(ws int64, msgs []Message) {
-	maxBytes := settings.Get[int](h.settings, ws, "render.cache_mb") << 20
-	for i := range msgs {
-		m := &msgs[i]
-		if m.Deleted {
-			m.Rendered = json.RawMessage("[]")
-			continue
-		}
-		m.Rendered = h.cache.Render(m.ID, m.EditedAt, m.Body, maxBytes)
+// hide drops the envelope of an encrypted message while the workspace's Pro
+// is off: the data stays, clients show the message locked.
+func (h *Handler) hide(ws int64, m *Message) {
+	if m.E2E != nil && !h.license.On(ws, license.EncryptedDMs) {
+		m.E2E, m.Locked = nil, true
 	}
 }
 
@@ -73,10 +89,11 @@ func (h *Handler) Send(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		ClientID string     `json:"client_id"`
-		Body     string     `json:"body"`
-		ParentID *httpx.ID  `json:"parent_id"`
-		FileIDs  []httpx.ID `json:"file_ids"`
+		ClientID string          `json:"client_id"`
+		Body     string          `json:"body"`
+		ParentID *httpx.ID       `json:"parent_id"`
+		FileIDs  []httpx.ID      `json:"file_ids"`
+		E2E      json.RawMessage `json:"e2e"` // an encrypted dm message; the body is then ""
 	}
 	if !httpx.Decode(w, r, &req) {
 		return
@@ -91,7 +108,8 @@ func (h *Handler) Send(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// a message with files may have no text
-	if !h.checkBody(w, s.WorkspaceID, req.Body, len(req.FileIDs) > 0) {
+	env := envelope(req.E2E)
+	if !h.checkBody(w, s.WorkspaceID, req.Body, len(req.FileIDs) > 0 || env != nil) || !h.checkEnvelope(w, s.WorkspaceID, req.Body, env) {
 		return
 	}
 	fileIDs := make([]int64, len(req.FileIDs))
@@ -103,13 +121,16 @@ func (h *Handler) Send(w http.ResponseWriter, r *http.Request) {
 	if req.ParentID != nil {
 		rootID = int64(*req.ParentID)
 	}
-	m, rev, to, err := h.send(r.Context(), s, channelID, rootID, clientID, req.Body, fileIDs)
+	m, rev, _, err := h.send(r.Context(), s, channelID, rootID, clientID, req.Body, fileIDs, env, httpx.HTTPS(r))
 	if errors.Is(err, errCannotWrite) {
 		h.cannotWrite(w, r, s, channelID)
 		return
 	}
 	if errors.Is(err, errBadParent) || errors.Is(err, errBadFiles) {
 		httpx.Error(w, http.StatusBadRequest, "invalid_input", err.Error())
+		return
+	}
+	if sealFailed(w, err) {
 		return
 	}
 	if err != nil {
@@ -119,14 +140,9 @@ func (h *Handler) Send(w http.ResponseWriter, r *http.Request) {
 	status := http.StatusOK
 	if rev != 0 {
 		status = http.StatusCreated
-		h.publish(r.Context(), s.WorkspaceID, "message.new", rev, m.ID, to)
-		if rootID != 0 {
-			h.publish(r.Context(), s.WorkspaceID, "message.updated", rev, rootID, nil)
-		}
 	}
-	msgs := []Message{m}
-	h.render(s.WorkspaceID, msgs)
-	httpx.JSON(w, status, msgs[0])
+	h.hide(s.WorkspaceID, &m)
+	httpx.JSON(w, status, m)
 }
 
 // checkBody writes a 400 and returns false for an empty or too long body.
@@ -207,7 +223,9 @@ func (h *Handler) List(w http.ResponseWriter, r *http.Request) {
 		msgs = msgs[:limit]
 	}
 	slices.Reverse(msgs)
-	h.render(s.WorkspaceID, msgs)
+	for i := range msgs {
+		h.hide(s.WorkspaceID, &msgs[i])
+	}
 	httpx.JSON(w, http.StatusOK, map[string]any{"messages": msgs, "has_more": hasMore})
 }
 
@@ -257,8 +275,9 @@ func (h *Handler) Replies(w http.ResponseWriter, r *http.Request) {
 	if hasMore {
 		list = list[:limit]
 	}
-	roots := []Message{root}
-	h.render(s.WorkspaceID, roots)
-	h.render(s.WorkspaceID, list)
-	httpx.JSON(w, http.StatusOK, map[string]any{"root": roots[0], "replies": list, "has_more": hasMore})
+	h.hide(s.WorkspaceID, &root)
+	for i := range list {
+		h.hide(s.WorkspaceID, &list[i])
+	}
+	httpx.JSON(w, http.StatusOK, map[string]any{"root": root, "replies": list, "has_more": hasMore})
 }

@@ -28,21 +28,51 @@ type Session = model.Session
 
 type ctxKey struct{}
 
+// hashKey keeps the token hash next to the session, for Guard.
+type hashKey struct{}
+
 // FromContext returns the session that Require put in the context.
 func FromContext(ctx context.Context) Session {
 	s, _ := ctx.Value(ctxKey{}).(Session)
 	return s
 }
 
+// Guard wraps st so each write transaction of a logged in request looks at its
+// session again: Require looked before the body came, and a logout, reset or
+// deactivation may have committed since. Writes run one at a time, so nothing
+// commits between this check and the write.
+func Guard(st store.Store) store.Store { return guard{st} }
+
+type guard struct{ store.Store }
+
+func (g guard) Tx(ctx context.Context, f func(store.Store) error) error {
+	hash, _ := ctx.Value(hashKey{}).([]byte)
+	if hash == nil {
+		return g.Store.Tx(ctx, f)
+	}
+	want := FromContext(ctx)
+	return g.Store.Tx(ctx, func(tx store.Store) error {
+		s, _, err := tx.Sessions().Lookup(ctx, hash)
+		if errors.Is(err, store.ErrNotFound) || err == nil && s.Role != want.Role {
+			return httpx.ErrSessionEnded
+		}
+		if err != nil {
+			return err
+		}
+		return f(tx)
+	})
+}
+
 type Auth struct {
 	st       store.Store
 	idleDays func(ws int64) int // auth.session_idle_days; a func so auth does not import settings
+	every    time.Duration      // how often Run writes last_seen_at
 	mu       sync.Mutex
 	seen     map[int64]struct{} // session ids to write to last_seen_at
 }
 
 func New(st store.Store, idleDays func(ws int64) int) *Auth {
-	return &Auth{st: st, idleDays: idleDays, seen: map[int64]struct{}{}}
+	return &Auth{st: st, idleDays: idleDays, seen: map[int64]struct{}{}, every: time.Minute}
 }
 
 // NewToken returns a random token and the hash to store for it.
@@ -72,14 +102,15 @@ func SetCookie(w http.ResponseWriter, r *http.Request, token string) {
 		Path:     "/",
 		MaxAge:   400 * 24 * 3600, // browsers cap it here; idle sessions end on the server
 		HttpOnly: true,
-		Secure:   r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https",
+		Secure:   httpx.HTTPS(r),
 		SameSite: http.SameSiteLaxMode,
 	})
 }
 
 func tokenFrom(r *http.Request) string {
-	if h, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok {
-		return h
+	// the scheme is case insensitive (RFC 7235)
+	if h := r.Header.Get("Authorization"); len(h) >= 7 && strings.EqualFold(h[:7], "Bearer ") {
+		return h[7:]
 	}
 	if c, err := r.Cookie(cookieName); err == nil {
 		return c.Value
@@ -92,7 +123,8 @@ var errNoSession = errors.New("no session")
 // Require lets the request in only with a live session.
 func (a *Auth) Require(next http.HandlerFunc) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		s, err := a.lookup(r.Context(), tokenFrom(r))
+		token := tokenFrom(r)
+		s, err := a.lookup(r.Context(), token)
 		if errors.Is(err, errNoSession) {
 			httpx.Error(w, http.StatusUnauthorized, "unauthorized", "log in first")
 			return
@@ -101,8 +133,15 @@ func (a *Auth) Require(next http.HandlerFunc) http.Handler {
 			httpx.Internal(w, r, err)
 			return
 		}
-		next(w, r.WithContext(context.WithValue(r.Context(), ctxKey{}, s)))
+		ctx := context.WithValue(r.Context(), ctxKey{}, s)
+		next(w, r.WithContext(context.WithValue(ctx, hashKey{}, Hash(token))))
 	})
+}
+
+// Check says if the request's session still works, like Require would.
+func (a *Auth) Check(r *http.Request) bool {
+	_, err := a.lookup(r.Context(), tokenFrom(r))
+	return err == nil
 }
 
 // RequireAdmin is Require plus the admin role.
@@ -152,7 +191,7 @@ func ClearCookie(w http.ResponseWriter) {
 
 // Run writes last_seen_at every minute and drops idle sessions every hour, until ctx ends.
 func (a *Auth) Run(ctx context.Context) {
-	tick := time.NewTicker(time.Minute)
+	tick := time.NewTicker(a.every)
 	defer tick.Stop()
 	for n := 0; ; n++ {
 		if n%60 == 0 {

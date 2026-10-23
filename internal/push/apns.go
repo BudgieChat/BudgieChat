@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
@@ -14,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"sync"
 	"time"
 )
@@ -45,6 +47,10 @@ func ParseP8(b []byte) (*ecdsa.PrivateKey, error) {
 	ec, ok := k.(*ecdsa.PrivateKey)
 	if !ok {
 		return nil, errors.New("p8 key is not an ecdsa key")
+	}
+	// token writes r and s as 32 byte halves; another curve would panic on the first push
+	if ec.Curve != elliptic.P256() {
+		return nil, errors.New("p8 key is not a P-256 key")
 	}
 	return ec, nil
 }
@@ -97,7 +103,7 @@ func (a *APNs) Send(ctx context.Context, m Message) error {
 
 	req, err := http.NewRequestWithContext(ctx, "POST", a.Host+"/3/device/"+m.Token, bytes.NewReader(body))
 	if err != nil {
-		return err
+		return noURL(err)
 	}
 	req.Header.Set("authorization", "bearer "+jwt)
 	req.Header.Set("apns-topic", a.Topic)
@@ -108,7 +114,7 @@ func (a *APNs) Send(ctx context.Context, m Message) error {
 	}
 	resp, err := a.Client.Do(req)
 	if err != nil {
-		return err
+		return noURL(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusOK {
@@ -117,8 +123,28 @@ func (a *APNs) Send(ctx context.Context, m Message) error {
 	var reason struct{ Reason string }
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	json.Unmarshal(b, &reason)
-	if resp.StatusCode == http.StatusGone || reason.Reason == "BadDeviceToken" || reason.Reason == "Unregistered" {
+	switch {
+	case resp.StatusCode == http.StatusGone, reason.Reason == "BadDeviceToken", reason.Reason == "Unregistered",
+		reason.Reason == "DeviceTokenNotForTopic": // a token of another app
 		return ErrBadToken
+	case reason.Reason == "ExpiredProviderToken", reason.Reason == "InvalidProviderToken":
+		// the cached JWT is refused: make a new one, and the caller's second try uses it
+		a.mu.Lock()
+		a.jwt = ""
+		a.mu.Unlock()
+		return fmt.Errorf("apns: %d %s: %w", resp.StatusCode, reason.Reason, ErrUnavailable)
+	case unavailable(resp.StatusCode):
+		return fmt.Errorf("apns: %d %s: %w", resp.StatusCode, reason.Reason, ErrUnavailable)
 	}
 	return fmt.Errorf("apns: %d %s", resp.StatusCode, reason.Reason)
+}
+
+// noURL drops the request url from err: an APNs url ends in the device token,
+// and the error goes to the log.
+func noURL(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return fmt.Errorf("%s: %w", ue.Op, ue.Err)
+	}
+	return err
 }

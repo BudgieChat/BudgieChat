@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 )
 
 // Message is one push to one device. The json form goes to the relay.
@@ -19,6 +20,8 @@ type Message struct {
 	Collapse string            `json:"collapse,omitempty"` // c:<channel_id> or t:<root_id>; a newer push replaces the older one
 	Clear    bool              `json:"clear,omitempty"`    // remove the shown notifications of Collapse, show nothing new
 	Data     map[string]string `json:"data,omitempty"`
+	// RelaySecret goes to the relay in a header, with Data["workspace"] as the uid it proves
+	RelaySecret string `json:"-"`
 }
 
 // Sender delivers one push. ErrBadToken means the app is gone from that device
@@ -29,11 +32,21 @@ type Sender interface {
 
 var ErrBadToken = errors.New("push token is no longer valid")
 
-// Log writes pushes to the log instead of sending them.
+// ErrUnavailable wraps a failure worth one more try: the service is busy or down
+// for a moment (429, 5xx).
+var ErrUnavailable = errors.New("push service unavailable")
+
+// unavailable says if an http status is a moment's trouble rather than a bad push.
+func unavailable(status int) bool {
+	return status == http.StatusTooManyRequests || status >= 500
+}
+
+// Log writes pushes to the log instead of sending them. It is the default, so
+// it leaves the title out: that would fill the journal with who wrote where.
 type Log struct{}
 
 func (Log) Send(_ context.Context, m Message) error {
-	slog.Info("push", "platform", m.Platform, "collapse", m.Collapse, "clear", m.Clear, "title", m.Title, "badge", m.Badge)
+	slog.Info("push", "platform", m.Platform, "collapse", m.Collapse, "clear", m.Clear, "badge", m.Badge)
 	return nil
 }
 

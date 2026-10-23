@@ -11,7 +11,10 @@ import (
 	"strings"
 )
 
-//go:embed all:dist
+// dist is the web build. No all: prefix, so a stray dotfile in it (an .env, a
+// source map folder) is neither embedded nor served.
+//
+//go:embed dist
 var dist embed.FS
 
 // Handler serves the client's files. Any other path gets index.html, so the
@@ -24,9 +27,13 @@ func Handler() http.Handler {
 		if name == "" {
 			name = "."
 		}
-		if _, err := fs.Stat(files, name); err != nil {
+		// a folder gets index.html too, never a file listing
+		if info, err := fs.Stat(files, name); err != nil || info.IsDir() && name != "." {
 			r = r.Clone(r.Context())
 			r.URL.Path = "/"
+		} else if strings.HasPrefix(name, "assets/") {
+			// vite puts the content hash in these names, so a file never changes
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 		}
 		server.ServeHTTP(w, r)
 	})

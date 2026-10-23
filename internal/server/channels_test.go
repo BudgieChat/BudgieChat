@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 )
 
@@ -22,6 +23,16 @@ func channels(t *testing.T, srv *httptest.Server, token string) map[string]map[s
 		m[name] = c
 	}
 	return m
+}
+
+// memberIDs returns the member list of a channel, or nil when the call is not 200.
+func memberIDs(t *testing.T, srv *httptest.Server, token, id string) []any {
+	t.Helper()
+	code, out := call(t, srv, "GET", "/api/channels/"+id+"/members", token, nil)
+	if code != 200 {
+		return nil
+	}
+	return out["user_ids"].([]any)
 }
 
 func createChannel(t *testing.T, srv *httptest.Server, token, name, kind string) string {
@@ -98,6 +109,12 @@ func TestPrivateChannel(t *testing.T) {
 	if _, ok := channels(t, srv, bob)["secret"]; !ok {
 		t.Fatal("bob is not in the channel")
 	}
+	if ids := memberIDs(t, srv, bob, id); len(ids) != 2 || !slices.Contains(ids, any(bobID)) {
+		t.Fatalf("members: %v", ids)
+	}
+	if code, _ := call(t, srv, "GET", "/api/channels/"+id+"/members", carol, nil); code != 404 {
+		t.Fatalf("members from outside: %d", code)
+	}
 	if code, _ := call(t, srv, "POST", "/api/channels/"+id+"/members", admin, map[string]any{"user_id": "999999"}); code != 400 {
 		t.Fatalf("add unknown user: %d", code)
 	}
@@ -142,6 +159,15 @@ func TestJoinAndLeave(t *testing.T) {
 	}
 	if _, ok := channels(t, srv, bob)["random"]; ok {
 		t.Fatal("still a member after leave")
+	}
+	// a public channel's members are readable from outside
+	if ids := memberIDs(t, srv, bob, id); len(ids) != 1 || ids[0] != adminID {
+		t.Fatalf("members after leave: %v", ids)
+	}
+	for _, path := range []string{"/api/channels/999999/members", "/api/channels/abc/members"} {
+		if code, _ := call(t, srv, "GET", path, bob, nil); code != 404 {
+			t.Fatalf("%s: %d", path, code)
+		}
 	}
 	if code, _ := call(t, srv, "POST", "/api/channels/"+id+"/members", bob, map[string]any{"user_id": adminID}); code != 403 {
 		t.Fatalf("outsider adds someone: %d", code)
@@ -189,7 +215,7 @@ func TestDM(t *testing.T) {
 	}
 	var n int
 	db.DB().QueryRowContext(t.Context(), "SELECT count(*) FROM channel_members WHERE channel_id = ?1", group1).Scan(&n)
-	if n != 3 {
+	if n != 3 || len(memberIDs(t, srv, bob, group1)) != 3 {
 		t.Fatalf("members: %d", n)
 	}
 	if _, out := call(t, srv, "POST", "/api/dms", admin, map[string]any{"user_ids": []string{bobID}}); out["id"] == group1 {

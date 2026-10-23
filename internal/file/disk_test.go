@@ -49,3 +49,17 @@ func TestDisk(t *testing.T) {
 		t.Fatalf("missing dir: %d %v", n, err)
 	}
 }
+
+func TestRoom(t *testing.T) {
+	if keepFree(1<<40) != 1<<30 || keepFree(32<<30) != 1<<30 || keepFree(10<<30) != 512<<20 {
+		t.Fatalf("keepFree: %d %d %d", keepFree(1<<40), keepFree(32<<30), keepFree(10<<30))
+	}
+	d := Disk{Dir: filepath.Join(t.TempDir(), "files")} // not made yet: its parent is asked
+	free, total, ok := d.space()
+	if !ok || free <= 0 || total < free {
+		t.Fatalf("space: %d %d %v", free, total, ok)
+	}
+	if !d.room(0) || d.room(free) {
+		t.Fatalf("room: %v %v", d.room(0), d.room(free))
+	}
+}

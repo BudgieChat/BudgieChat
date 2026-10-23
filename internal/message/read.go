@@ -47,7 +47,7 @@ func (h *Handler) ReadChannel(w http.ResponseWriter, r *http.Request) {
 	// the user's other devices clear this channel
 	h.hub.ToUsers([]int64{s.UserID}, readEvent{Type: "read", ChannelID: channelID, LastReadSeq: &seq})
 	if pushed {
-		go h.push.Clear(context.WithoutCancel(ctx), s.UserID, channelID, 0)
+		go h.push.Clear(context.WithoutCancel(ctx), s.WorkspaceID, s.UserID, channelID, 0)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -75,7 +75,7 @@ func (h *Handler) ReadThread(w http.ResponseWriter, r *http.Request) {
 	if err == nil {
 		h.hub.ToUsers([]int64{s.UserID}, readEvent{Type: "read", RootID: rootID, LastReadID: last})
 		if pushed {
-			go h.push.Clear(context.WithoutCancel(ctx), s.UserID, 0, rootID)
+			go h.push.Clear(context.WithoutCancel(ctx), s.WorkspaceID, s.UserID, 0, rootID)
 		}
 	}
 	w.WriteHeader(http.StatusNoContent)

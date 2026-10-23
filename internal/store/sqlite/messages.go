@@ -3,11 +3,13 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/budgiechat/budgiechat/model"
+	"github.com/budgiechat/budgiechat/store"
 )
 
 type messages struct{ *Store }
@@ -19,19 +21,32 @@ const msgCols = `m.id, m.channel_id, m.user_id, m.parent_id, m.seq, m.client_id,
 		(SELECT emoji, json_group_array(CAST(user_id AS TEXT) ORDER BY created_at) AS ids, min(created_at) AS first
 			FROM reactions WHERE message_id = m.id GROUP BY emoji)), '[]'),
 	coalesce((SELECT json_group_array(json_object('id', CAST(id AS TEXT), 'name', name, 'mime', mime, 'size', size) ORDER BY id)
-		FROM files WHERE message_id = m.id), '[]')`
+		FROM files WHERE message_id = m.id), '[]'),
+	CASE WHEN m.e2e IS NOT NULL THEN json_set(m.e2e, '$.keys', json((SELECT json_group_array(json_object(
+		'user_id', CAST(k.user_id AS TEXT), 'kid', CAST(k.kid AS TEXT), 'enc', k.enc) ORDER BY k.user_id, k.kid)
+		FROM message_keys k WHERE k.message_id = m.id))) END`
 
 const msgFrom = " FROM messages m LEFT JOIN threads t ON t.root_id = m.id "
 
 func scanMessage(r *sql.Rows) (model.Message, error) {
 	var m model.Message
+	err := scanInto(r, &m)
+	return m, err
+}
+
+// scanInto reads msgCols into m, after the columns of before.
+func scanInto(r *sql.Rows, m *model.Message, before ...any) error {
 	var clientID []byte
 	var reactions, files string
-	err := r.Scan(&m.ID, &m.ChannelID, &m.UserID, &m.ParentID, &m.Seq, &clientID, &m.Body, &m.EditedAt,
-		&m.Deleted, &m.CreatedAt, &m.ReplyCount, &m.LastReplyAt, &reactions, &files)
+	var e2e *string
+	err := r.Scan(append(before, &m.ID, &m.ChannelID, &m.UserID, &m.ParentID, &m.Seq, &clientID, &m.Body, &m.EditedAt,
+		&m.Deleted, &m.CreatedAt, &m.ReplyCount, &m.LastReplyAt, &reactions, &files, &e2e)...)
 	m.ClientID = uuidText(clientID)
 	m.Reactions, m.Files = []byte(reactions), []byte(files)
-	return m, err
+	if e2e != nil {
+		m.E2E = []byte(*e2e)
+	}
+	return err
 }
 
 func (s messages) one(ctx context.Context, where string, args ...any) (model.Message, error) {
@@ -72,13 +87,18 @@ func (s messages) Replies(ctx context.Context, rootID, afterID int64, limit int)
 }
 
 // InsertTop takes the next seq inside the transaction; one writer at a time
-// means no gaps and no repeats.
+// means no gaps and no repeats. The writer has read the channel up to it.
+// ponytail: the writer's own pending pushes for the channel are left to the worker's read check
 func (s messages) InsertTop(ctx context.Context, ws, channelID, userID int64, clientID, body string) (model.Message, error) {
 	var id int64
 	err := s.atomic(ctx, func(s *Store) error {
 		var seq int64
 		err := s.wr().QueryRowContext(ctx, "UPDATE channels SET last_seq = last_seq + 1 WHERE id = ? RETURNING last_seq", channelID).Scan(&seq)
 		if err != nil {
+			return err
+		}
+		if _, err := s.wr().ExecContext(ctx, "UPDATE channel_members SET last_read_seq = ?3 WHERE channel_id = ?1 AND user_id = ?2",
+			channelID, userID, seq); err != nil {
 			return err
 		}
 		return s.wr().QueryRowContext(ctx, `INSERT INTO messages (workspace_id, channel_id, user_id, seq, client_id, body)
@@ -120,15 +140,21 @@ func (s messages) Mentioned(ctx context.Context, id int64) ([]int64, error) {
 }
 
 func (s messages) Follow(ctx context.Context, rootID, replyID int64, users []int64) error {
-	_, err := s.wr().ExecContext(ctx, `INSERT OR IGNORE INTO thread_follows (root_id, user_id)
-		SELECT ?1, value FROM json_each(?3) UNION SELECT ?1, user_id FROM mentions WHERE message_id = ?2`,
+	// a new follower has not read the reply that made them follow
+	// only members of the channel follow: a removed root author does not come back
+	_, err := s.wr().ExecContext(ctx, `INSERT OR IGNORE INTO thread_follows (root_id, user_id, unread)
+		SELECT ?1, value, 1 FROM json_each(?3) WHERE value IN (SELECT user_id FROM channel_members
+			WHERE channel_id = (SELECT channel_id FROM messages WHERE id = ?1))
+		UNION SELECT ?1, user_id, 1 FROM mentions WHERE message_id = ?2`,
 		rootID, replyID, list(users))
 	return err
 }
 
 func (s messages) FollowAndRead(ctx context.Context, rootID, userID, replyID int64) error {
-	_, err := s.wr().ExecContext(ctx, `INSERT INTO thread_follows (root_id, user_id, last_read_id) VALUES (?, ?, ?)
-		ON CONFLICT (root_id, user_id) DO UPDATE SET last_read_id = max(last_read_id, excluded.last_read_id)`,
+	_, err := s.wr().ExecContext(ctx, `INSERT INTO thread_follows (root_id, user_id, last_read_id, unread)
+		VALUES (?1, ?2, ?3, ?3 < coalesce((SELECT last_reply_id FROM threads WHERE root_id = ?1), 0))
+		ON CONFLICT (root_id, user_id) DO UPDATE SET last_read_id = max(last_read_id, excluded.last_read_id),
+			unread = max(last_read_id, excluded.last_read_id) < coalesce((SELECT last_reply_id FROM threads WHERE root_id = ?1), 0)`,
 		rootID, userID, replyID)
 	return err
 }
@@ -142,6 +168,12 @@ func (s messages) BumpThread(ctx context.Context, reply model.Message) error {
 			last_reply_id = max(last_reply_id, excluded.last_reply_id),
 			last_reply_at = max(last_reply_at, excluded.last_reply_at)`,
 		*reply.ParentID, reply.ChannelID, reply.ID, reply.CreatedAt)
+	if err != nil {
+		return err
+	}
+	// followers who have not read this far get the thread back as unread
+	_, err = s.wr().ExecContext(ctx, `UPDATE thread_follows SET unread = 1
+		WHERE root_id = ? AND last_read_id < ? AND NOT unread`, *reply.ParentID, reply.ID)
 	return err
 }
 
@@ -163,32 +195,123 @@ func (s messages) Edit(ctx context.Context, id int64, body string) (model.Messag
 	return s.Get(ctx, id)
 }
 
+func (s messages) SetE2E(ctx context.Context, id int64, env string, keys []model.MessageKey) error {
+	return s.atomic(ctx, func(s *Store) error {
+		var channelID, sender int64
+		if err := s.wr().QueryRowContext(ctx, "UPDATE messages SET e2e = ? WHERE id = ? RETURNING channel_id, user_id", env, id).
+			Scan(&channelID, &sender); err != nil {
+			return fail(err)
+		}
+		// copies given back sealed the old key: they open nothing after an edit
+		if _, err := s.wr().ExecContext(ctx, "DELETE FROM message_keys WHERE message_id = ?", id); err != nil {
+			return err
+		}
+		for _, k := range keys {
+			if _, err := s.wr().ExecContext(ctx, `INSERT INTO message_keys (message_id, user_id, kid, given_by, enc)
+				VALUES (?, ?, ?, ?, ?)`, id, k.UserID, k.Kid, sender, k.Enc); err != nil {
+				return err
+			}
+		}
+		_, err := s.wr().ExecContext(ctx, "UPDATE channels SET encrypted = 1 WHERE id = ? AND NOT encrypted", channelID)
+		return err
+	})
+}
+
 func (s messages) Delete(ctx context.Context, id int64) (bool, error) {
 	var done bool
 	err := s.atomic(ctx, func(s *Store) error {
-		var err error
-		done, err = changed(s.wr().ExecContext(ctx, "UPDATE messages SET deleted_at = ?, body = '' WHERE id = ? AND deleted_at IS NULL",
-			time.Now(), id))
-		if err != nil || !done {
+		var channelID int64
+		var parentID *int64
+		err := s.wr().QueryRowContext(ctx, `UPDATE messages SET deleted_at = ?, body = '', e2e = NULL WHERE id = ? AND deleted_at IS NULL
+			RETURNING channel_id, parent_id`, time.Now(), id).Scan(&channelID, &parentID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
 			return err
 		}
-		for _, q := range []string{
-			"DELETE FROM mentions WHERE message_id = ?",
-			"DELETE FROM reactions WHERE message_id = ?",
-			"DELETE FROM notify_jobs WHERE last_message_id = ?",
-		} {
+		done = true
+		for _, q := range []string{"DELETE FROM mentions WHERE message_id = ?", "DELETE FROM reactions WHERE message_id = ?",
+			"DELETE FROM message_keys WHERE message_id = ?"} {
 			if _, err := s.wr().ExecContext(ctx, q, id); err != nil {
 				return err
 			}
 		}
-		return nil
+		if parentID != nil {
+			// the thread counts live replies; with none left it is gone
+			for _, q := range []string{
+				`UPDATE threads SET reply_count = reply_count - 1,
+					last_reply_id = coalesce(l.id, last_reply_id), last_reply_at = coalesce(l.created_at, last_reply_at)
+					FROM (SELECT max(id) AS id, created_at FROM messages WHERE parent_id = ?1 AND deleted_at IS NULL) l
+					WHERE root_id = ?1`,
+				"DELETE FROM threads WHERE root_id = ?1 AND reply_count <= 0",
+				`UPDATE thread_follows SET unread = last_read_id < coalesce((SELECT last_reply_id FROM threads WHERE root_id = ?1), 0)
+					WHERE root_id = ?1 AND unread`,
+			} {
+				if _, err := s.wr().ExecContext(ctx, q, *parentID); err != nil {
+					return err
+				}
+			}
+		}
+		// a job that counted more messages moves to the one before in the same
+		// channel or thread, if that one would notify the job's user too: not
+		// their own, and for a mentions level channel one that mentions them.
+		// Otherwise the job ends. Only the last 100 are looked at, through the
+		// (channel_id, seq) or (parent_id, id) index: a whole channel scan under
+		// the writer took 80 ms at 300k messages.
+		recent := `SELECT id, user_id FROM messages WHERE channel_id = ?2 AND parent_id IS NULL AND deleted_at IS NULL
+			AND seq < (SELECT seq FROM messages WHERE id = ?1) ORDER BY seq DESC LIMIT 100`
+		if parentID != nil {
+			recent = `SELECT id, user_id FROM messages WHERE parent_id = ?3 AND id < ?1 AND deleted_at IS NULL
+				ORDER BY id DESC LIMIT 100`
+		}
+		if _, err := s.wr().ExecContext(ctx, `WITH recent AS (`+recent+`)
+			UPDATE notify_jobs SET last_message_id = p.prev, msg_count = msg_count - 1
+			FROM (SELECT j.user_id AS u, (SELECT max(r.id) FROM recent r WHERE r.user_id <> j.user_id
+					AND (?3 IS NOT NULL OR c.kind = 'dm' OR cm.notify_level = 'all'
+						OR EXISTS (SELECT 1 FROM mentions mn WHERE mn.message_id = r.id AND mn.user_id = j.user_id))) AS prev
+				FROM notify_jobs j JOIN channels c ON c.id = j.channel_id
+				LEFT JOIN channel_members cm ON cm.channel_id = j.channel_id AND cm.user_id = j.user_id
+				WHERE j.last_message_id = ?1 AND j.msg_count > 1) p
+			WHERE notify_jobs.last_message_id = ?1 AND notify_jobs.user_id = p.u AND p.prev IS NOT NULL`,
+			id, channelID, parentID); err != nil {
+			return err
+		}
+		_, err = s.wr().ExecContext(ctx, "DELETE FROM notify_jobs WHERE last_message_id = ?", id)
+		return err
 	})
 	return done, err
 }
 
+// React keeps created_at rising within a message: reactions sort by it, and two
+// in the same millisecond would otherwise fall back to the order of the emoji bytes.
 func (s messages) React(ctx context.Context, id, userID int64, emoji string) (bool, error) {
-	return changed(s.wr().ExecContext(ctx, "INSERT INTO reactions (message_id, user_id, emoji) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
-		id, userID, emoji))
+	var done bool
+	err := s.atomic(ctx, func(s *Store) error {
+		var own, emojis int
+		var mine, there bool
+		err := s.rd().QueryRowContext(ctx, `SELECT
+			(SELECT count(*) FROM reactions WHERE message_id = ?1 AND user_id = ?2),
+			(SELECT count(DISTINCT emoji) FROM reactions WHERE message_id = ?1),
+			EXISTS (SELECT 1 FROM reactions WHERE message_id = ?1 AND user_id = ?2 AND emoji = ?3),
+			EXISTS (SELECT 1 FROM reactions WHERE message_id = ?1 AND emoji = ?3)`,
+			id, userID, emoji).Scan(&own, &emojis, &mine, &there)
+		switch {
+		case err != nil:
+			return err
+		case mine:
+			return nil
+		// joining an emoji that is there passes the message limit
+		case own >= store.MaxOwnReactions || !there && emojis >= store.MaxEmojis:
+			return store.ErrQuota
+		}
+		done, err = changed(s.wr().ExecContext(ctx, `INSERT INTO reactions (message_id, user_id, emoji, created_at)
+			VALUES (?1, ?2, ?3, max(CAST(unixepoch('subsec') * 1000 AS INTEGER),
+				coalesce((SELECT max(created_at) + 1 FROM reactions WHERE message_id = ?1), 0)))
+			ON CONFLICT DO NOTHING`, id, userID, emoji))
+		return err
+	})
+	return done, err
 }
 
 func (s messages) Unreact(ctx context.Context, id, userID int64, emoji string) (bool, error) {
@@ -226,8 +349,13 @@ func (s messages) ReadThread(ctx context.Context, rootID, userID, messageID int6
 	var pushed bool
 	err := s.atomic(ctx, func(s *Store) error {
 		err := s.wr().QueryRowContext(ctx, `UPDATE thread_follows
-			SET last_read_id = max(last_read_id, min(?3, (SELECT last_reply_id FROM threads WHERE root_id = ?1)))
+			SET last_read_id = max(last_read_id, min(?3, (SELECT last_reply_id FROM threads WHERE root_id = ?1))),
+				unread = max(last_read_id, min(?3, (SELECT last_reply_id FROM threads WHERE root_id = ?1)))
+					< (SELECT last_reply_id FROM threads WHERE root_id = ?1)
 			WHERE root_id = ?1 AND user_id = ?2 AND EXISTS (SELECT 1 FROM threads WHERE root_id = ?1)
+			-- a follow row left over gives someone who left nothing
+			AND EXISTS (SELECT 1 FROM channel_members WHERE user_id = ?2
+				AND channel_id = (SELECT channel_id FROM messages WHERE id = ?1))
 			RETURNING last_read_id`, rootID, userID, messageID).Scan(&cursor)
 		if err != nil {
 			return fail(err)
@@ -241,28 +369,30 @@ func (s messages) ReadThread(ctx context.Context, rootID, userID, messageID int6
 
 func (s messages) ChangeRange(ctx context.Context, ws int64) (*int64, *int64, error) {
 	var oldest, newest *int64
-	err := s.rd().QueryRowContext(ctx, "SELECT min(rev), max(rev) FROM changes WHERE workspace_id = ?", ws).Scan(&oldest, &newest)
+	// two subqueries: min and max in one select scan the whole index, each alone reads one end
+	err := s.rd().QueryRowContext(ctx, `SELECT (SELECT min(rev) FROM changes WHERE workspace_id = ?1),
+		(SELECT max(rev) FROM changes WHERE workspace_id = ?1)`, ws).Scan(&oldest, &newest)
 	return oldest, newest, err
 }
 
 // Changes: a message changed many times comes once, with its last rev; paging on
 // that rev still shows every message, because its last change sorts after the others.
+// "No later change of the same message" walks the (message_id, rev) index per
+// row; grouping the whole tail of the log took 250 ms a page at 400k changes.
 func (s messages) Changes(ctx context.Context, ws, since, userID int64, limit int) ([]model.Change, error) {
 	return query(ctx, s.rd(), func(r *sql.Rows) (model.Change, error) {
 		var c model.Change
-		m := &c.Message
-		var clientID []byte
-		var reactions, files string
-		err := r.Scan(&c.Rev, &m.ID, &m.ChannelID, &m.UserID, &m.ParentID, &m.Seq, &clientID, &m.Body, &m.EditedAt,
-			&m.Deleted, &m.CreatedAt, &m.ReplyCount, &m.LastReplyAt, &reactions, &files)
-		m.ClientID = uuidText(clientID)
-		m.Reactions, m.Files = []byte(reactions), []byte(files)
+		err := scanInto(r, &c.Message, &c.Rev)
 		return c, err
 	}, `SELECT c.rev, `+msgCols+` FROM (
-			SELECT message_id, max(rev) AS rev FROM changes
-			WHERE workspace_id = ?1 AND rev > ?2
-			AND channel_id IN (SELECT channel_id FROM channel_members WHERE user_id = ?3)
-			GROUP BY message_id ORDER BY 2 LIMIT ?4
+			SELECT c.message_id, c.rev FROM channel_members cm CROSS JOIN changes c -- CROSS keeps memberships first, the planner may not reorder
+			ON c.rev IN (
+				-- at most limit per channel: the log of other channels is never read
+				SELECT x.rev FROM changes x WHERE x.channel_id = cm.channel_id AND x.rev > ?2
+				AND NOT EXISTS (SELECT 1 FROM changes l WHERE l.message_id = x.message_id AND l.rev > x.rev)
+				ORDER BY x.rev LIMIT ?4)
+			WHERE cm.user_id = ?3 AND c.workspace_id = ?1
+			ORDER BY c.rev LIMIT ?4
 		) c JOIN messages m ON m.id = c.message_id LEFT JOIN threads t ON t.root_id = m.id ORDER BY c.rev`,
 		ws, since, userID, limit)
 }

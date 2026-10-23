@@ -9,11 +9,10 @@ import (
 	"strings"
 	"time"
 
-	"golang.org/x/crypto/bcrypt"
-
 	"github.com/budgiechat/budgiechat/internal/auth"
 	"github.com/budgiechat/budgiechat/internal/file"
 	"github.com/budgiechat/budgiechat/internal/httpx"
+	"github.com/budgiechat/budgiechat/internal/license"
 	"github.com/budgiechat/budgiechat/internal/realtime"
 	"github.com/budgiechat/budgiechat/internal/settings"
 	"github.com/budgiechat/budgiechat/model"
@@ -27,12 +26,19 @@ type Handler struct {
 	st       store.Store
 	settings *settings.Store
 	limiter  *limiter
-	hub      *realtime.Hub
-	disk     file.Disk
+	// passwords counts wrong passwords of logged in users apart from logins, so
+	// a flood of login attempts cannot fill its buckets
+	passwords *limiter
+	decoding  sem // avatar decodes at once: one at the largest avatar.max_px takes about 250 MB
+	hub       *realtime.Hub
+	disk      file.Disk
+	license   *license.Store
+	setup     string // the code Setup asks for; empty refuses every setup
 }
 
-func NewHandler(st store.Store, settings *settings.Store, hub *realtime.Hub, disk file.Disk) *Handler {
-	return &Handler{st: st, settings: settings, limiter: newLimiter(), hub: hub, disk: disk}
+func NewHandler(st store.Store, settings *settings.Store, hub *realtime.Hub, disk file.Disk, lic *license.Store, setupCode string) *Handler {
+	return &Handler{st: st, settings: settings, limiter: newLimiter(loginBuckets), passwords: newLimiter(1 << 14), decoding: newSem(2), hub: hub, disk: disk,
+		license: lic, setup: setupCode}
 }
 
 // updated tells the workspace that a user changed: joined, came back or left.
@@ -54,6 +60,10 @@ func (h *Handler) Logout(w http.ResponseWriter, r *http.Request) {
 	}
 	h.hub.KickSession(s.UserID, s.ID)
 	auth.ClearCookie(w)
+	// private files are cached for a year and the web client keeps the user's
+	// keys in local storage; the next person on this browser must get neither.
+	// Forced logouts (reset, idle) keep the keys: they come back with the login.
+	w.Header().Set("Clear-Site-Data", `"cache", "storage"`)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -70,14 +80,22 @@ func (h *Handler) Me(w http.ResponseWriter, r *http.Request) {
 		httpx.Internal(w, r, err)
 		return
 	}
+	ws, err := h.st.Workspaces().Get(r.Context(), s.WorkspaceID)
+	if err != nil {
+		httpx.Internal(w, r, err)
+		return
+	}
 	limits := map[string]int{}
 	for _, key := range clientLimits {
 		limits[key] = settings.Get[int](h.settings, s.WorkspaceID, key)
 	}
 	httpx.JSON(w, http.StatusOK, struct {
 		User
-		Limits map[string]int `json:"limits"`
-	}{u, limits})
+		Workspace model.Workspace `json:"workspace"`
+		Limits    map[string]int  `json:"limits"`
+		License   *license.Info   `json:"license"`   // null without one
+		ProBuild  bool            `json:"pro_build"` // the binary has the Pro module
+	}{u, ws, limits, h.license.Info(s.WorkspaceID), h.license.Built()})
 }
 
 func (h *Handler) List(w http.ResponseWriter, r *http.Request) {
@@ -90,42 +108,6 @@ func (h *Handler) List(w http.ResponseWriter, r *http.Request) {
 }
 
 var errNotFound = store.ErrNotFound
-
-// ResetPassword is for admins. The user is logged out everywhere.
-func (h *Handler) ResetPassword(w http.ResponseWriter, r *http.Request) {
-	s := auth.FromContext(r.Context())
-	id, ok := httpx.PathID(w, r, "id")
-	if !ok {
-		return
-	}
-	var req struct {
-		Password string `json:"password"`
-	}
-	if !httpx.Decode(w, r, &req) {
-		return
-	}
-	if msg := checkPassword(req.Password); msg != "" {
-		httpx.Error(w, http.StatusBadRequest, "invalid_input", msg)
-		return
-	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
-	if err != nil {
-		httpx.Internal(w, r, err)
-		return
-	}
-	ctx := r.Context()
-	err = h.st.Tx(ctx, func(tx store.Store) error {
-		if err := tx.Users().SetPassword(ctx, s.WorkspaceID, id, string(hash)); err != nil {
-			return err
-		}
-		// keep the admin's own session when they reset their own password
-		return tx.Sessions().DeleteForUser(ctx, id, s.ID)
-	})
-	if err == nil {
-		h.hub.Kick(id, s.ID)
-	}
-	done(w, r, err)
-}
 
 // Deactivate is for admins. The user keeps their memberships but loses sessions and pending pushes.
 // An invite to the same email brings the account back.

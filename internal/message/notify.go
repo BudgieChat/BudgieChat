@@ -21,6 +21,21 @@ func (h *Handler) planNotify(ctx context.Context, tx store.Store, ws int64, m Me
 	if err != nil {
 		return nil, err
 	}
+	if dm && root != 0 {
+		// a dm notifies everyone of every reply, so everyone follows its threads:
+		// the push job, the read cursor and thread_unread all need a follow row
+		var ids []int64
+		for _, r := range recipients {
+			if !r.Follows && r.UserID != m.UserID {
+				ids = append(ids, r.UserID)
+			}
+		}
+		if len(ids) > 0 {
+			if err := tx.Messages().Follow(ctx, root, m.ID, ids); err != nil {
+				return nil, err
+			}
+		}
+	}
 	sec := func(key string) time.Duration {
 		return time.Duration(settings.Get[int](h.settings, ws, key)) * time.Second
 	}

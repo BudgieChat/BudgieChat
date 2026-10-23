@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -34,6 +35,15 @@ func Run(t *testing.T, open func(t *testing.T) store.Store) {
 		"Sessions": testSessions,
 		"Settings": testSettings,
 		"Drops":    testDrops,
+		"Deletes":  testDeletes,
+		"ReadJobs": testReadJobs,
+		"Isolated": testIsolation,
+		"Badge":    testBadge,
+		"SyncPage": testSyncPaging,
+		"Keys":     testKeys,
+		"Resets":   testResets,
+		"E2E":      testE2E,
+		"Recovery": testRecovery,
 	}
 	for name, f := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -107,6 +117,24 @@ func testTx(t *testing.T, st store.Store) {
 
 func testUsers(t *testing.T, st store.Store) {
 	ws, admin, _ := seed(t, st)
+	w, err := st.Workspaces().Get(ctx, ws)
+	other, _, _ := seed(t, st)
+	w2, _ := st.Workspaces().Get(ctx, other)
+	if err != nil || w.ID != ws || w.Name != "w" || len(w.UID) != 32 || w2.UID == w.UID ||
+		len(w.RelaySecret) != 64 || w2.RelaySecret == w.RelaySecret || w.UID != model.RelayUID(w.RelaySecret) ||
+		len(w.Secret) != 64 || w.Secret == w.RelaySecret || w2.Secret == w.Secret {
+		t.Fatalf("workspace: %+v %+v %v", w, w2, err)
+	}
+	if _, err := st.Workspaces().Get(ctx, 1<<40); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("unknown workspace: %v", err)
+	}
+	must(t, st.Workspaces().SetLicense(ctx, ws, "file"))
+	if w, _ := st.Workspaces().Get(ctx, ws); w.License != "file" || w2.License != "" {
+		t.Fatalf("license %q", w.License)
+	}
+	if err := st.Workspaces().SetLicense(ctx, 1<<40, "x"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("license of an unknown workspace: %v", err)
+	}
 	if _, err := st.Users().Create(ctx, ws, "ADMIN@x.co", "A", "x", "member"); !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("same email in other case: %v", err)
 	}
@@ -135,9 +163,14 @@ func testUsers(t *testing.T, st store.Store) {
 	if _, err := st.Users().Get(ctx, 999); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("get unknown: %v", err)
 	}
+	// a session left by a login racing the deactivation does not come back
+	must(t, st.Sessions().Create(ctx, bob, []byte("left over"), "macos", "mac"))
 	u, err := st.Users().Reactivate(ctx, bob, "Bob 2", "h", "admin")
 	if err != nil || u.Deactivated || u.DisplayName != "Bob 2" || u.Role != "admin" {
 		t.Fatalf("reactivate: %+v %v", u, err)
+	}
+	if _, _, err := st.Sessions().Lookup(ctx, []byte("left over")); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("old session after reactivate: %v", err)
 	}
 
 	must(t, st.Users().SetPassword(ctx, ws, admin, "new hash"))
@@ -174,11 +207,341 @@ func testUsers(t *testing.T, st store.Store) {
 	}
 }
 
+func testKeys(t *testing.T, st store.Store) {
+	ws, admin, _ := seed(t, st)
+	bob := user(t, st, ws, "bob@x.co")
+	k1, err := st.Keys().Add(ctx, admin, "box1", "sign1", "locked1")
+	must(t, err)
+	k2, err := st.Keys().Add(ctx, admin, "box2", "sign2", "locked2")
+	must(t, err)
+	kb, err := st.Keys().Add(ctx, bob, "boxb", "signb", "lockedb")
+	must(t, err)
+	list, err := st.Keys().List(ctx, admin)
+	if err != nil || len(list) != 2 || list[0].ID != k1 || list[1].ID != k2 || list[1].Box != "box2" ||
+		list[1].Sign != "sign2" || *list[1].Locked != "locked2" || list[0].CreatedAt.IsZero() {
+		t.Fatalf("list: %+v %v", list, err)
+	}
+	// relock sets the given kids and clears the others; another user's kid is left alone
+	must(t, st.Keys().Relock(ctx, admin, map[int64]string{k2: "new2", kb: "stolen"}))
+	list, _ = st.Keys().List(ctx, admin)
+	if list[0].Locked != nil || *list[1].Locked != "new2" {
+		t.Fatalf("relock: %+v", list)
+	}
+	if b, _ := st.Keys().List(ctx, bob); len(b) != 1 || *b[0].Locked != "lockedb" {
+		t.Fatalf("bob's key: %+v", b)
+	}
+	must(t, st.Keys().Relock(ctx, admin, nil))
+	if list, _ = st.Keys().List(ctx, admin); list[1].Locked != nil {
+		t.Fatalf("relock nil: %+v", list)
+	}
+}
+
+func testE2E(t *testing.T, st store.Store) {
+	ws, admin, _ := seed(t, st)
+	bob := user(t, st, ws, "bob@x.co")
+	if u, _ := st.Users().Get(ctx, bob); u.Key != nil {
+		t.Fatalf("key before any: %s", u.Key)
+	}
+	ka, _ := st.Keys().Add(ctx, admin, "boxa", "signa", "l")
+	st.Keys().Add(ctx, bob, "boxb0", "signb0", "l")
+	kb, _ := st.Keys().Add(ctx, bob, "boxb", "signb", "l")
+	if kids, err := st.Keys().Current(ctx, []int64{admin, bob, 999}); err != nil || len(kids) != 2 || kids[admin] != ka || kids[bob] != kb {
+		t.Fatalf("current: %v %v", kids, err)
+	}
+	// nothing is sealed to a deactivated account
+	carol := user(t, st, ws, "carol@x.co")
+	st.Keys().Add(ctx, carol, "boxc", "signc", "l")
+	must(t, st.Users().Deactivate(ctx, ws, carol))
+	if kids, _ := st.Keys().Current(ctx, []int64{admin, carol}); len(kids) != 1 {
+		t.Fatalf("current of a deactivated account: %v", kids)
+	}
+	// the user object carries the newest key
+	if u, _ := st.Users().Get(ctx, bob); string(u.Key) != fmt.Sprintf(`{"kid":"%d","box":"boxb","sign":"signb"}`, kb) {
+		t.Fatalf("user key: %s", u.Key)
+	}
+	if list, _ := st.Users().List(ctx, ws); list[0].Key == nil || list[1].Key == nil {
+		t.Fatal("list without keys")
+	}
+
+	dm, _, err := st.Channels().OpenDM(ctx, ws, fmt.Sprintf("%d:%d", admin, bob), admin, []int64{admin, bob})
+	must(t, err)
+	m, err := st.Messages().InsertTop(ctx, ws, dm, admin, clientID(), "")
+	must(t, err)
+	if m.E2E != nil {
+		t.Fatalf("plain message: %s", m.E2E)
+	}
+	if a, _ := st.Channels().Access(ctx, ws, dm, admin); a.Encrypted {
+		t.Fatal("dm encrypted before any encrypted message")
+	}
+	keys := []model.MessageKey{{UserID: admin, Kid: ka, Enc: "ea"}, {UserID: bob, Kid: kb, Enc: "eb"}}
+	must(t, st.Messages().SetE2E(ctx, m.ID, `{"v":1,"ct":"x"}`, keys))
+	got, _ := st.Messages().Get(ctx, m.ID)
+	want := fmt.Sprintf(`{"v":1,"ct":"x","keys":[{"user_id":"%d","kid":"%d","enc":"ea"},{"user_id":"%d","kid":"%d","enc":"eb"}]}`, admin, ka, bob, kb)
+	if string(got.E2E) != want {
+		t.Fatalf("e2e:\n got %s\nwant %s", got.E2E, want)
+	}
+	if a, _ := st.Channels().Access(ctx, ws, dm, admin); !a.Encrypted {
+		t.Fatal("dm not encrypted")
+	}
+	if c, _ := st.Channels().Get(ctx, bob, dm); !c.Encrypted {
+		t.Fatal("channel list does not say encrypted")
+	}
+	// the sync log carries it too
+	if ch, _ := st.Messages().Changes(ctx, ws, 0, bob, 10); len(ch) != 0 && ch[len(ch)-1].Message.E2E == nil {
+		t.Fatal("change without e2e")
+	}
+	// an edit replaces the keys
+	must(t, st.Messages().SetE2E(ctx, m.ID, `{"v":1,"ct":"y"}`, keys[:1]))
+	if got, _ := st.Messages().Get(ctx, m.ID); !strings.Contains(string(got.E2E), `"ct":"y"`) || strings.Contains(string(got.E2E), `"eb"`) {
+		t.Fatalf("after edit: %s", got.E2E)
+	}
+	if err := st.Messages().SetE2E(ctx, 1<<40, "{}", nil); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("unknown message: %v", err)
+	}
+	if _, err := st.Messages().Delete(ctx, m.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := st.Messages().Get(ctx, m.ID); got.E2E != nil {
+		t.Fatalf("deleted: %s", got.E2E)
+	}
+
+	if p, err := st.Users().Pins(ctx, bob); p != "" || err != nil {
+		t.Fatalf("no pins: %q %v", p, err)
+	}
+	must(t, st.Users().SetPins(ctx, bob, "sealed"))
+	if p, _ := st.Users().Pins(ctx, bob); p != "sealed" {
+		t.Fatalf("pins %q", p)
+	}
+	if err := st.Users().SetPins(ctx, 1<<40, "x"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("pins of nobody: %v", err)
+	}
+}
+
+// After a reset, the other member of a dm seals the old message keys to the new kid.
+func testRecovery(t *testing.T, st store.Store) {
+	ws, ada, _ := seed(t, st)
+	bob := user(t, st, ws, "bob@x.co")
+	adaOld, _ := st.Keys().Add(ctx, ada, "a1", "s1", "l")
+	bk, _ := st.Keys().Add(ctx, bob, "b1", "s1", "l")
+	dm, _, err := st.Channels().OpenDM(ctx, ws, fmt.Sprintf("%d:%d", ada, bob), ada, []int64{ada, bob})
+	must(t, err)
+	other, _, _ := st.Channels().OpenDM(ctx, ws, fmt.Sprint(bob), bob, []int64{bob})
+	var ids []int64
+	for range 3 {
+		m, err := st.Messages().InsertTop(ctx, ws, dm, ada, clientID(), "")
+		must(t, err)
+		must(t, st.Messages().SetE2E(ctx, m.ID, "{}", []model.MessageKey{{UserID: ada, Kid: adaOld, Enc: "a"}, {UserID: bob, Kid: bk, Enc: "b"}}))
+		ids = append(ids, m.ID)
+	}
+	plain, _ := st.Messages().InsertTop(ctx, ws, dm, ada, clientID(), "plain")
+	elsewhere, _ := st.Messages().InsertTop(ctx, ws, other, bob, clientID(), "")
+	must(t, st.Messages().SetE2E(ctx, elsewhere.ID, "{}", []model.MessageKey{{UserID: bob, Kid: bk, Enc: "x"}}))
+
+	// a device that still has the old key seals it again, only where nothing opens it
+	must(t, st.Keys().Relock(ctx, ada, nil))
+	adaNew, _ := st.Keys().Add(ctx, ada, "a2", "s2", "l2")
+	must(t, st.Keys().Lock(ctx, ada, adaOld, "again"))
+	if err := st.Keys().Lock(ctx, ada, adaOld, "twice"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("lock a locked key: %v", err)
+	}
+	if err := st.Keys().Lock(ctx, bob, adaOld, "x"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("lock someone else's key: %v", err)
+	}
+
+	if _, err := st.Keys().KeyRequest(ctx, dm, ada); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("no request: %v", err)
+	}
+	opened := func(kid int64, again, want bool) {
+		t.Helper()
+		if ok, err := st.Keys().RequestKeys(ctx, dm, ada, kid, again); err != nil || ok != want {
+			t.Fatalf("request %d again=%v: %v %v", kid, again, ok, err)
+		}
+	}
+	opened(adaOld, false, true)
+	opened(adaNew, false, true)
+	opened(adaNew, false, false) // already open
+	if kid, err := st.Keys().KeyRequest(ctx, dm, ada); err != nil || kid != adaNew {
+		t.Fatalf("request: %d %v", kid, err)
+	}
+	if list, _ := st.Keys().KeyRequests(ctx, bob); len(list) != 1 || list[0].UserID != ada || list[0].Kid != adaNew {
+		t.Fatalf("bob's requests: %+v", list)
+	}
+	if list, _ := st.Keys().KeyRequests(ctx, ada); len(list) != 1 {
+		t.Fatalf("ada's own request: %+v", list)
+	}
+
+	// bob's keys of the dm's encrypted messages, in pages
+	held, err := st.Keys().Held(ctx, dm, bob, ada, adaNew, 0, 2)
+	if err != nil || len(held) != 2 || held[0].ID != ids[0] || !strings.Contains(string(held[0].E2E), `"enc":"b"`) {
+		t.Fatalf("held: %+v %v", held, err)
+	}
+	if held, _ = st.Keys().Held(ctx, dm, bob, ada, adaNew, held[1].ID, 2); len(held) != 1 || held[0].ID != ids[2] {
+		t.Fatalf("second page: %+v", held)
+	}
+	if gave, err := st.Keys().Gave(ctx, dm, bob, ada, adaNew); gave || err != nil {
+		t.Fatalf("gave before: %v %v", gave, err)
+	}
+	n, err := st.Keys().AddMessageKeys(ctx, dm, ada, adaNew, bob, map[int64]string{ids[0]: "n0", ids[1]: "n1", plain.ID: "p", elsewhere.ID: "e"})
+	if err != nil || n != 2 {
+		t.Fatalf("added %d, %v", n, err)
+	}
+	if gave, _ := st.Keys().Gave(ctx, dm, bob, ada, adaNew); !gave {
+		t.Fatal("bob gave")
+	}
+	// added ones are no longer missing for bob, and a second upload adds nothing
+	if held, _ = st.Keys().Held(ctx, dm, bob, ada, adaNew, 0, 10); len(held) != 1 || held[0].ID != ids[2] {
+		t.Fatalf("still missing: %+v", held)
+	}
+	if n, _ := st.Keys().AddMessageKeys(ctx, dm, ada, adaNew, bob, map[int64]string{ids[0]: "again"}); n != 0 {
+		t.Fatalf("added again: %d", n)
+	}
+	// another member's copy sits beside bob's: junk from one cannot block the other
+	carol := user(t, st, ws, "carol@x.co")
+	if n, _ := st.Keys().AddMessageKeys(ctx, dm, ada, adaNew, carol, map[int64]string{ids[0]: "junk"}); n != 1 {
+		t.Fatalf("carol's copy: %d", n)
+	}
+	if m, _ := st.Messages().Get(ctx, ids[0]); !strings.Contains(string(m.E2E), `"enc":"n0"`) || !strings.Contains(string(m.E2E), `"enc":"junk"`) {
+		t.Fatalf("message keys: %s", m.E2E)
+	}
+	must(t, st.Keys().CloseKeyRequest(ctx, dm, ada))
+	if list, _ := st.Keys().KeyRequests(ctx, bob); len(list) != 0 {
+		t.Fatalf("closed: %+v", list)
+	}
+	// the next login does not ask for the same kid again; asking again does
+	opened(adaNew, false, false)
+	opened(adaNew, true, true)
+	if _, err := st.Keys().KeyRequest(ctx, dm, ada); err != nil {
+		t.Fatalf("asked again: %v", err)
+	}
+	// in a group, another member only hides the request from themselves; it
+	// closes once every other member did, and asking again shows it to all
+	group, _, err := st.Channels().OpenDM(ctx, ws, fmt.Sprintf("%d:%d:%d", ada, bob, carol), ada, []int64{ada, bob, carol})
+	must(t, err)
+	if _, err := st.Keys().RequestKeys(ctx, group, ada, adaNew, false); err != nil {
+		t.Fatal(err)
+	}
+	dismiss := func(member int64, want bool) {
+		t.Helper()
+		if closed, err := st.Keys().DismissKeyRequest(ctx, group, ada, member); err != nil || closed != want {
+			t.Fatalf("dismiss by %d: %v %v", member, closed, err)
+		}
+	}
+	sees := func(member int64, want int) {
+		t.Helper()
+		if list, _ := st.Keys().KeyRequests(ctx, member); len(list) != want {
+			t.Fatalf("requests of %d: %+v", member, list)
+		}
+	}
+	dismiss(bob, false)
+	dismiss(bob, false) // twice is once
+	sees(bob, 1)        // only the 1:1 request, asked again above
+	sees(carol, 1)
+	dismiss(carol, true)
+	sees(carol, 0)
+	// a deactivated member is not waited for; a deactivated requester's ends
+	if _, err := st.Keys().RequestKeys(ctx, group, ada, adaNew, true); err != nil {
+		t.Fatal(err)
+	}
+	dismiss(bob, false)
+	must(t, st.Users().Deactivate(ctx, ws, carol))
+	dismiss(bob, true)
+	if _, err := st.Keys().RequestKeys(ctx, group, bob, bk, false); err != nil {
+		t.Fatal(err)
+	}
+	sees(ada, 2) // her own 1:1 request, and bob's
+	must(t, st.Users().Deactivate(ctx, ws, bob))
+	sees(ada, 1)
+	for _, id := range []int64{bob, carol} {
+		if _, err := st.Users().Reactivate(ctx, id, "x", "", "member"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if again, _ := st.Keys().RequestKeys(ctx, group, ada, adaNew, true); !again {
+		t.Fatal("asked again in the group")
+	}
+	sees(bob, 2)
+
+	// an edit seals a new message key: copies given back go with the old one
+	must(t, st.Messages().SetE2E(ctx, ids[0], "{}", []model.MessageKey{{UserID: ada, Kid: adaNew, Enc: "e"}}))
+	if m, _ := st.Messages().Get(ctx, ids[0]); strings.Contains(string(m.E2E), `"enc":"n0"`) {
+		t.Fatalf("given copies left after an edit: %s", m.E2E)
+	}
+}
+
+func testResets(t *testing.T, st store.Store) {
+	ws, admin, _ := seed(t, st)
+	bob := user(t, st, ws, "bob@x.co")
+	now := time.Now()
+	if err := st.Users().SetReset(ctx, ws+1, admin, []byte("x"), now.Add(time.Hour), admin); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("other workspace: %v", err)
+	}
+	must(t, st.Users().SetReset(ctx, ws, admin, []byte("old"), now.Add(time.Hour), admin))
+	must(t, st.Users().SetReset(ctx, ws, admin, []byte("new"), now.Add(time.Hour), admin))
+	if _, _, err := st.Users().UseReset(ctx, []byte("old"), now); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("replaced token: %v", err)
+	}
+	valid := func(token string, want bool) {
+		t.Helper()
+		if ok, err := st.Users().ResetValid(ctx, []byte(token), now); err != nil || ok != want {
+			t.Fatalf("valid %q: %v %v", token, ok, err)
+		}
+	}
+	valid("old", false)
+	valid("new", true)
+	if id, w, err := st.Users().UseReset(ctx, []byte("new"), now); err != nil || id != admin || w != ws {
+		t.Fatalf("use: %d %d %v", id, w, err)
+	}
+	valid("new", false)
+	if _, _, err := st.Users().UseReset(ctx, []byte("new"), now); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("second use: %v", err)
+	}
+	must(t, st.Users().SetReset(ctx, ws, bob, []byte("late"), now.Add(time.Minute), admin))
+	if _, _, err := st.Users().UseReset(ctx, []byte("late"), now.Add(time.Hour)); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expired: %v", err)
+	}
+	must(t, st.Users().SetReset(ctx, ws, bob, []byte("gone"), now.Add(time.Hour), admin))
+	must(t, st.Users().Deactivate(ctx, ws, bob))
+	if _, _, err := st.Users().UseReset(ctx, []byte("gone"), now); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("deactivated: %v", err)
+	}
+	if err := st.Users().SetReset(ctx, ws, bob, []byte("x"), now.Add(time.Hour), admin); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("set for deactivated: %v", err)
+	}
+
+	// a link stops working when its admin is no longer an active admin; the shell's
+	// links have no admin
+	carol, dave := user(t, st, ws, "carol@x.co"), user(t, st, ws, "dave@x.co")
+	must(t, st.Users().SetReset(ctx, ws, carol, []byte("by bob"), now.Add(time.Hour), bob))
+	valid("by bob", false)
+	if _, _, err := st.Users().UseReset(ctx, []byte("by bob"), now); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("link of a deactivated admin: %v", err)
+	}
+	must(t, st.Users().SetReset(ctx, ws, carol, []byte("by dave"), now.Add(time.Hour), dave))
+	if _, _, err := st.Users().UseReset(ctx, []byte("by dave"), now); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("link of a member: %v", err)
+	}
+	must(t, st.Users().SetReset(ctx, ws, carol, []byte("shell"), now.Add(time.Hour), 0))
+	if id, _, err := st.Users().UseReset(ctx, []byte("shell"), now); err != nil || id != carol {
+		t.Fatalf("shell link: %d %v", id, err)
+	}
+	// a new password drops the link
+	must(t, st.Users().SetReset(ctx, ws, carol, []byte("stale"), now.Add(time.Hour), admin))
+	must(t, st.Users().SetPassword(ctx, ws, carol, "h"))
+	if _, _, err := st.Users().UseReset(ctx, []byte("stale"), now); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("link after a password change: %v", err)
+	}
+}
+
 func testInvites(t *testing.T, st store.Store) {
 	ws, admin, _ := seed(t, st)
 	now := time.Now()
 	must(t, st.Invites().Create(ctx, ws, []byte("live"), "member", nil, admin, now.Add(time.Hour)))
 	must(t, st.Invites().Create(ctx, ws, []byte("old"), "member", nil, admin, now.Add(-time.Second)))
+	for hash, want := range map[string]bool{"live": true, "old": false, "nope": false} {
+		if ok, err := st.Invites().Valid(ctx, []byte(hash), now); err != nil || ok != want {
+			t.Fatalf("valid %s: %v %v", hash, ok, err)
+		}
+	}
 
 	// accepts at the same time: one gets it
 	var wg sync.WaitGroup
@@ -204,8 +567,56 @@ func testInvites(t *testing.T, st store.Store) {
 	if won != 1 {
 		t.Fatalf("used %d times", won)
 	}
+	if ok, _ := st.Invites().Valid(ctx, []byte("live"), now); ok {
+		t.Fatal("used invite is still valid")
+	}
 	if _, err := st.Invites().Use(ctx, []byte("old"), now); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("expired: %v", err)
+	}
+
+	// a member's invite (no endpoint makes one) and a deactivated admin's do not work
+	other, err := st.Users().Create(ctx, ws, "admin2@x.co", "Admin 2", "x", "admin")
+	must(t, err)
+	member := user(t, st, ws, "member@x.co")
+	must(t, st.Invites().Create(ctx, ws, []byte("by-member"), "admin", nil, member, now.Add(time.Hour)))
+	must(t, st.Invites().Create(ctx, ws, []byte("by-other"), "admin", nil, other.ID, now.Add(time.Hour)))
+	must(t, st.Invites().Create(ctx, ws, []byte("mine"), "member", nil, admin, now.Add(time.Hour)))
+	list, err := st.Invites().List(ctx, ws, now)
+	must(t, err)
+	if len(list) != 2 || list[0].CreatedBy != other.ID || list[1].CreatedBy != admin || list[1].ExpiresAt.Before(now) {
+		t.Fatalf("list: %+v", list)
+	}
+	must(t, st.Users().Deactivate(ctx, ws, other.ID))
+	for _, hash := range []string{"by-member", "by-other"} {
+		if ok, _ := st.Invites().Valid(ctx, []byte(hash), now); ok {
+			t.Fatalf("%s is valid", hash)
+		}
+		if _, err := st.Invites().Use(ctx, []byte(hash), now); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("use %s: %v", hash, err)
+		}
+	}
+	if list, _ = st.Invites().List(ctx, ws, now); len(list) != 1 {
+		t.Fatalf("list after deactivate: %+v", list)
+	}
+	// an admin who comes back does not bring back their old links
+	if _, err := st.Users().Reactivate(ctx, other.ID, "Admin 2", "x", "admin"); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := st.Invites().Valid(ctx, []byte("by-other"), now); ok {
+		t.Fatal("invite came back with its admin")
+	}
+
+	// delete: only in its workspace, only unused
+	ws2, _, _ := seed(t, st)
+	if err := st.Invites().Delete(ctx, ws2, list[0].ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("delete from another workspace: %v", err)
+	}
+	must(t, st.Invites().Delete(ctx, ws, list[0].ID))
+	if ok, _ := st.Invites().Valid(ctx, []byte("mine"), now); ok {
+		t.Fatal("deleted invite is valid")
+	}
+	if err := st.Invites().Delete(ctx, ws, list[0].ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("second delete: %v", err)
 	}
 }
 
@@ -218,10 +629,14 @@ func testChannels(t *testing.T, st store.Store) {
 	must(t, err)
 	must(t, st.Channels().AddMember(ctx, priv, admin, "all"))
 	bob := user(t, st, ws, "bob@x.co")
+	carol := user(t, st, ws, "carol@x.co") // in no channel
 
-	// a member who joins late starts with nothing unread
+	// the writer has read up to their own message; a member who joins late starts with nothing unread
 	_, err = st.Messages().InsertTop(ctx, ws, general, admin, clientID(), "before bob")
 	must(t, err)
+	if c, err := st.Channels().Get(ctx, admin, general); err != nil || c.LastReadSeq != c.LastSeq {
+		t.Fatalf("writer's cursor: %+v %v", c, err)
+	}
 	must(t, st.Channels().AddMember(ctx, general, bob, "mentions"))
 	must(t, st.Channels().AddMember(ctx, general, bob, "all")) // twice is fine, and changes nothing
 	c, err := st.Channels().Get(ctx, bob, general)
@@ -237,6 +652,7 @@ func testChannels(t *testing.T, st store.Store) {
 		canRead, canWrt bool
 	}{
 		{general, bob, ws, true, true},
+		{general, carol, ws, true, false}, // public: anyone reads, members write
 		{priv, bob, ws, false, false},
 		{priv, admin, ws, true, true},
 		{general, admin, ws + 1, false, false},
@@ -644,6 +1060,15 @@ func testFiles(t *testing.T, st store.Store) {
 	if gone, _ := st.Files().Free(ctx, ready); !slices.Equal(gone, []int64{ready}) || used() != 0 {
 		t.Fatalf("free one: %v, used %d", gone, used())
 	}
+	// Known: any state counts, a freed id does not
+	again, err := st.Files().Reserve(ctx, ws, admin, "attachment", "f", "text/plain", 1, 0)
+	must(t, err)
+	if known, err := st.Files().Known(ctx, []int64{ready, again}); err != nil || !slices.Equal(known, []int64{again}) {
+		t.Fatalf("known: %v %v", known, err)
+	}
+	if known, err := st.Files().Known(ctx, nil); err != nil || len(known) != 0 {
+		t.Fatalf("known of none: %v %v", known, err)
+	}
 }
 
 func testJobs(t *testing.T, st store.Store) {
@@ -688,6 +1113,32 @@ func testJobs(t *testing.T, st store.Store) {
 	list, dm, err := st.Notify().Recipients(ctx, ch, m.ID, 0, []int64{bob})
 	if err != nil || dm || len(list) != 1 || list[0].UserID != bob || list[0].NotifyLevel != "all" {
 		t.Fatalf("recipients: %+v %v %v", list, dm, err)
+	}
+
+	// bob follows a thread with an unread reply; removing him from the channel
+	// drops his job and his follow, so the reply never reaches his phone
+	reply, err := st.Messages().InsertReply(ctx, ws, ch, m.ID, admin, clientID(), "secret")
+	must(t, err)
+	must(t, st.Messages().Follow(ctx, m.ID, reply.ID, []int64{bob}))
+	thread := []model.Job{{UserID: bob, ChannelID: ch, RootID: m.ID, MessageID: reply.ID, RunAt: now}}
+	must(t, st.Notify().UpsertJobs(ctx, thread))
+	if due, _ := st.Notify().Due(ctx, now, 10); len(due) != 1 || due[0].Read {
+		t.Fatalf("thread job: %+v", due)
+	}
+	must(t, st.Channels().RemoveMember(ctx, ch, bob))
+	if due, _ := st.Notify().Due(ctx, now, 10); len(due) != 0 {
+		t.Fatalf("job after remove: %+v", due)
+	}
+	must(t, st.Channels().AddMember(ctx, ch, bob, "all"))
+	if list, _, _ := st.Notify().Recipients(ctx, ch, reply.ID, m.ID, []int64{bob}); len(list) != 1 || list[0].Follows {
+		t.Fatalf("follow kept after remove: %+v", list)
+	}
+	// a follow and a job made while he was being removed: the job counts as read
+	must(t, st.Channels().RemoveMember(ctx, ch, bob))
+	must(t, st.Messages().Follow(ctx, m.ID, reply.ID, []int64{bob}))
+	must(t, st.Notify().UpsertJobs(ctx, thread))
+	if due, _ := st.Notify().Due(ctx, now, 10); len(due) != 1 || !due[0].Read {
+		t.Fatalf("job of a non member: %+v", due)
 	}
 }
 
@@ -753,6 +1204,47 @@ func testThreads(t *testing.T, st store.Store) {
 	}
 	if due, _ := st.Notify().Due(ctx, time.Now().Add(time.Hour), 10); len(due) != 0 {
 		t.Fatalf("thread job left: %+v", due)
+	}
+
+	// a new reply makes the thread unread again for everyone but its writer
+	reply2, err := st.Messages().InsertReply(ctx, ws, ch, root.ID, admin, clientID(), "reply 2")
+	must(t, err)
+	must(t, st.Messages().Follow(ctx, root.ID, reply2.ID, []int64{admin}))
+	must(t, st.Messages().FollowAndRead(ctx, root.ID, admin, reply2.ID))
+	must(t, st.Messages().BumpThread(ctx, reply2))
+	for u, want := range map[int64]int{admin: 0, bob: 1, carol: 1} {
+		if c, _ := st.Channels().Get(ctx, u, ch); c.ThreadUnread != want {
+			t.Fatalf("user %d after reply 2: %+v", u, c)
+		}
+	}
+	// read up to the first reply only: still unread
+	if _, _, err := st.Messages().ReadThread(ctx, root.ID, carol, reply.ID); err != nil {
+		t.Fatal(err)
+	}
+	if c, _ := st.Channels().Get(ctx, carol, ch); c.ThreadUnread != 1 {
+		t.Fatalf("carol read half: %+v", c)
+	}
+	if _, _, err := st.Messages().ReadThread(ctx, root.ID, carol, reply2.ID); err != nil {
+		t.Fatal(err)
+	}
+	if c, _ := st.Channels().Get(ctx, carol, ch); c.ThreadUnread != 0 {
+		t.Fatalf("carol read all: %+v", c)
+	}
+
+	// a thread quiet for 30 days is not counted, even unread
+	old, err := st.Messages().InsertTop(ctx, ws, ch, bob, clientID(), "old root")
+	must(t, err)
+	oldReply, err := st.Messages().InsertReply(ctx, ws, ch, old.ID, bob, clientID(), "old reply")
+	must(t, err)
+	must(t, st.Messages().Follow(ctx, old.ID, oldReply.ID, []int64{carol}))
+	must(t, st.Messages().FollowAndRead(ctx, old.ID, bob, oldReply.ID))
+	oldReply.CreatedAt = time.Now().Add(-31 * 24 * time.Hour)
+	must(t, st.Messages().BumpThread(ctx, oldReply))
+	if c, _ := st.Channels().Get(ctx, carol, ch); c.ThreadUnread != 0 {
+		t.Fatalf("quiet thread counted: %+v", c)
+	}
+	if list, _ := st.Channels().List(ctx, carol); len(list) != 1 || list[0].ThreadUnread != 0 {
+		t.Fatalf("quiet thread in the list: %+v", list)
 	}
 }
 
@@ -901,15 +1393,309 @@ func testDrops(t *testing.T, st store.Store) {
 		t.Fatal("old pushed job kept")
 	}
 
-	// a deleted message takes its jobs; so does a deactivated user
-	m := send()
+	// a deleted message hands its job to the message before it while the job
+	// counted more; the job of one message alone goes. So does a deactivated user's
+	first, m := send(), send()
+	jobs(first, carol)
 	jobs(m, carol)
-	if _, err := st.Messages().Delete(ctx, m.ID); err != nil || due() != 0 {
-		t.Fatalf("delete: %v, %d due", err, due())
+	if _, err := st.Messages().Delete(ctx, m.ID); err != nil || due() != 1 {
+		t.Fatalf("delete the last of two: %v, %d due", err, due())
+	}
+	if list, _ := st.Notify().Due(ctx, now.Add(time.Second), 100); list[0].MessageID != first.ID || list[0].Count != 1 || list[0].Deleted {
+		t.Fatalf("job after the delete: %+v", list[0])
+	}
+	if _, err := st.Messages().Delete(ctx, first.ID); err != nil || due() != 0 {
+		t.Fatalf("delete the only one: %v, %d due", err, due())
 	}
 	jobs(send(), bob)
 	must(t, st.Notify().DropForUser(ctx, bob))
 	if due() != 0 {
 		t.Fatal("user's job left")
+	}
+}
+
+func testDeletes(t *testing.T, st store.Store) {
+	ws, admin, _ := seed(t, st)
+	ch, err := st.Channels().Create(ctx, ws, "public", "quiet", admin)
+	must(t, err)
+	carol := user(t, st, ws, "carol@x.co") // all
+	dave := user(t, st, ws, "dave@x.co")   // mentions
+	must(t, st.Channels().AddMember(ctx, ch, admin, "all"))
+	must(t, st.Channels().AddMember(ctx, ch, carol, "all"))
+	must(t, st.Channels().AddMember(ctx, ch, dave, "mentions"))
+	send := func(by int64, mention ...int64) model.Message {
+		t.Helper()
+		m, err := st.Messages().InsertTop(ctx, ws, ch, by, clientID(), "x")
+		must(t, err)
+		must(t, st.Messages().AddMentions(ctx, m, mention, false))
+		return m
+	}
+	now := time.Now()
+	job := func(u int64, m model.Message) {
+		t.Helper()
+		must(t, st.Notify().UpsertJobs(ctx, []model.Job{{UserID: u, ChannelID: ch, MessageID: m.ID, RunAt: now}}))
+	}
+	jobOf := func(u int64) *model.DueJob {
+		t.Helper()
+		list, err := st.Notify().Due(ctx, now.Add(time.Second), 100)
+		must(t, err)
+		for _, j := range list {
+			if j.UserID == u {
+				return &j
+			}
+		}
+		return nil
+	}
+
+	// a deleted message hands its job only to a message that notifies the user:
+	// not carol's own, and for dave one that mentions him
+	send(carol)
+	mentionsDave := send(admin, dave)
+	plain := send(admin)
+	last := send(admin, dave)
+	job(dave, mentionsDave)
+	job(dave, last)
+	job(carol, plain)
+	job(carol, last)
+	if _, err := st.Messages().Delete(ctx, last.ID); err != nil {
+		t.Fatal(err)
+	}
+	if j := jobOf(dave); j == nil || j.MessageID != mentionsDave.ID || j.Count != 1 {
+		t.Fatalf("dave's job: %+v", j)
+	}
+	if j := jobOf(carol); j == nil || j.MessageID != plain.ID {
+		t.Fatalf("carol's job: %+v", j)
+	}
+	must(t, st.Notify().Drop(ctx, model.JobKey{UserID: carol, ChannelID: ch}))
+	job(carol, send(carol))
+	tail := send(admin)
+	job(carol, tail)
+	if _, err := st.Messages().Delete(ctx, tail.ID); err != nil {
+		t.Fatal(err)
+	}
+	if j := jobOf(carol); j == nil || j.MessageID != plain.ID {
+		t.Fatalf("carol's job skips her own message: %+v", j)
+	}
+
+	// deleting replies: the count and the follower's unread flag follow, and
+	// the last one takes the thread with it
+	root := send(admin)
+	var replies []model.Message
+	for range 2 {
+		r, err := st.Messages().InsertReply(ctx, ws, ch, root.ID, admin, clientID(), "r")
+		must(t, err)
+		must(t, st.Messages().BumpThread(ctx, r))
+		replies = append(replies, r)
+	}
+	must(t, st.Messages().Follow(ctx, root.ID, replies[0].ID, []int64{carol}))
+	must(t, st.Messages().FollowAndRead(ctx, root.ID, dave, replies[0].ID))
+	unread := func(u int64) int {
+		t.Helper()
+		c, err := st.Channels().Get(ctx, u, ch)
+		must(t, err)
+		return c.ThreadUnread
+	}
+	if unread(carol) != 1 || unread(dave) != 1 {
+		t.Fatalf("before: %d %d", unread(carol), unread(dave))
+	}
+	if _, err := st.Messages().Delete(ctx, replies[1].ID); err != nil {
+		t.Fatal(err)
+	}
+	if m, _ := st.Messages().Get(ctx, root.ID); m.ReplyCount != 1 || m.LastReplyAt == nil || !m.LastReplyAt.Equal(replies[0].CreatedAt) {
+		t.Fatalf("root after one delete: %+v", m)
+	}
+	if unread(carol) != 1 || unread(dave) != 0 {
+		t.Fatalf("after one delete: %d %d", unread(carol), unread(dave))
+	}
+	if _, err := st.Messages().Delete(ctx, replies[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if m, _ := st.Messages().Get(ctx, root.ID); m.ReplyCount != 0 || m.LastReplyAt != nil {
+		t.Fatalf("root after both: %+v", m)
+	}
+	if unread(carol) != 0 {
+		t.Fatalf("carol after both: %d", unread(carol))
+	}
+}
+
+// Reading a channel ends its channel jobs and leaves its threads' jobs; reading a
+// thread ends only the jobs its cursor covers.
+func testReadJobs(t *testing.T, st store.Store) {
+	ws, admin, ch := seed(t, st)
+	bob := user(t, st, ws, "bob@x.co")
+	must(t, st.Channels().AddMember(ctx, ch, bob, "all"))
+	top, err := st.Messages().InsertTop(ctx, ws, ch, admin, clientID(), "top")
+	must(t, err)
+	root, err := st.Messages().InsertTop(ctx, ws, ch, admin, clientID(), "root")
+	must(t, err)
+	var replies []model.Message
+	for range 2 {
+		r, err := st.Messages().InsertReply(ctx, ws, ch, root.ID, admin, clientID(), "r")
+		must(t, err)
+		must(t, st.Messages().BumpThread(ctx, r))
+		replies = append(replies, r)
+	}
+	must(t, st.Messages().Follow(ctx, root.ID, replies[0].ID, []int64{bob}))
+	now := time.Now()
+	must(t, st.Notify().UpsertJobs(ctx, []model.Job{
+		{UserID: bob, ChannelID: ch, MessageID: top.ID, RunAt: now},
+		{UserID: bob, ChannelID: ch, RootID: root.ID, MessageID: replies[1].ID, RunAt: now},
+	}))
+	jobs := func() (channel, thread bool) {
+		t.Helper()
+		list, err := st.Notify().Due(ctx, now.Add(time.Second), 10)
+		must(t, err)
+		for _, j := range list {
+			channel = channel || j.RootID == 0
+			thread = thread || j.RootID == root.ID
+		}
+		return
+	}
+	_, _, err = st.Messages().ReadThread(ctx, root.ID, bob, replies[0].ID)
+	must(t, err)
+	if c, th := jobs(); !c || !th {
+		t.Fatalf("after reading the thread up to the first reply: channel job %v, thread job %v", c, th)
+	}
+	_, _, err = st.Messages().ReadChannel(ctx, ch, bob, 1<<40)
+	must(t, err)
+	if c, th := jobs(); c || !th {
+		t.Fatalf("after reading the channel: channel job %v, thread job %v", c, th)
+	}
+	_, _, err = st.Messages().ReadThread(ctx, root.ID, bob, replies[1].ID)
+	must(t, err)
+	if _, th := jobs(); th {
+		t.Fatal("thread job left after reading it all")
+	}
+}
+
+// Every method that takes a workspace keeps to it: another implementation of the
+// store passes or fails here, not in production.
+func testIsolation(t *testing.T, st store.Store) {
+	wsA, adminA, chA := seed(t, st)
+	wsB, adminB, chB := seed(t, st) // same names and emails, another workspace
+	now := time.Now()
+	if list, _ := st.Users().List(ctx, wsA); len(list) != 1 || list[0].ID != adminA {
+		t.Fatalf("users of A: %+v", list)
+	}
+	if id, _, err := st.Users().ByEmail(ctx, wsA, "admin@x.co"); err != nil || id != adminA {
+		t.Fatalf("by email in A: %d %v", id, err)
+	}
+	if n, _ := st.Users().CountActive(ctx, wsA, []int64{adminA, adminB}); n != 1 {
+		t.Fatalf("active in A: %d", n)
+	}
+	if list, _ := st.Channels().Public(ctx, wsA, adminA); len(list) != 1 || list[0].ID != chA {
+		t.Fatalf("public channels of A: %+v", list)
+	}
+	for _, check := range []func(context.Context, int64, int64, int64) (bool, error){st.Channels().CanRead, st.Channels().CanWrite} {
+		if ok, _ := check(ctx, wsA, chB, adminB); ok {
+			t.Fatal("B's channel is open through workspace A")
+		}
+	}
+	id, err := st.Files().Reserve(ctx, wsB, adminB, "avatar", "a", "image/png", 1, 0)
+	must(t, err)
+	must(t, st.Files().Ready(ctx, wsB, id, 1, 1, "k"))
+	if _, err := st.Files().Meta(ctx, wsA, id); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("B's file through A: %v", err)
+	}
+	m, err := st.Messages().InsertTop(ctx, wsB, chB, adminB, clientID(), "b")
+	must(t, err)
+	_, err = st.Messages().RecordChange(ctx, wsB, chB, m.ID)
+	must(t, err)
+	if list, _ := st.Messages().Changes(ctx, wsA, 0, adminB, 10); len(list) != 0 {
+		t.Fatalf("B's changes through A: %+v", list)
+	}
+	// B's pushed job and idle session survive A's cleanups
+	must(t, st.Notify().UpsertJobs(ctx, []model.Job{{UserID: adminB, ChannelID: chB, MessageID: m.ID, RunAt: now}}))
+	must(t, st.Notify().Pushed(ctx, model.JobKey{UserID: adminB, ChannelID: chB}, now))
+	must(t, st.Notify().DropOld(ctx, wsA, now.Add(time.Hour)))
+	if _, pushed, _ := st.Messages().ReadChannel(ctx, chB, adminB, 1<<40); !pushed {
+		t.Fatal("A's DropOld took B's job")
+	}
+	must(t, st.Sessions().Create(ctx, adminB, []byte("b-token"), "ios", "phone"))
+	must(t, st.Sessions().DropIdle(ctx, wsA, now.Add(time.Hour)))
+	if _, _, err := st.Sessions().Lookup(ctx, []byte("b-token")); err != nil {
+		t.Fatalf("A's DropIdle took B's session: %v", err)
+	}
+}
+
+// The badge is unread dm messages plus unread mentions, muted channels left out.
+func testBadge(t *testing.T, st store.Store) {
+	ws, admin, ch := seed(t, st)
+	bob := user(t, st, ws, "bob@x.co")
+	carol := user(t, st, ws, "carol@x.co")
+	must(t, st.Channels().AddMember(ctx, ch, bob, "mentions"))
+	send := func(ch, by int64, mention ...int64) model.Message {
+		t.Helper()
+		m, err := st.Messages().InsertTop(ctx, ws, ch, by, clientID(), "x")
+		must(t, err)
+		must(t, st.Messages().AddMentions(ctx, m, mention, false))
+		return m
+	}
+	muted := true
+	dm, _, err := st.Channels().OpenDM(ctx, ws, fmt.Sprintf("%d:%d", admin, bob), admin, []int64{admin, bob})
+	must(t, err)
+	for range 3 {
+		send(dm, admin) // 3 unread dm messages
+	}
+	quietDM, _, err := st.Channels().OpenDM(ctx, ws, fmt.Sprintf("%d:%d", bob, carol), carol, []int64{bob, carol})
+	must(t, err)
+	send(quietDM, carol)
+	must(t, st.Channels().SetPrefs(ctx, quietDM, bob, nil, &muted)) // muted: not counted
+
+	read := send(ch, admin, bob)
+	_, _, err = st.Messages().ReadChannel(ctx, ch, bob, *read.Seq) // read: not counted
+	must(t, err)
+	send(ch, admin, bob) // 1 unread mention
+	quiet, err := st.Channels().Create(ctx, ws, "public", "quiet", admin)
+	must(t, err)
+	must(t, st.Channels().AddMember(ctx, quiet, bob, "all"))
+	send(quiet, admin, bob)
+	must(t, st.Channels().SetPrefs(ctx, quiet, bob, nil, &muted))
+
+	root := send(ch, admin)
+	reply, err := st.Messages().InsertReply(ctx, ws, ch, root.ID, admin, clientID(), "r")
+	must(t, err)
+	must(t, st.Messages().AddMentions(ctx, reply, []int64{bob}, false))
+	must(t, st.Messages().Follow(ctx, root.ID, reply.ID, nil))
+	must(t, st.Messages().BumpThread(ctx, reply)) // 1 unread thread mention
+
+	if got, err := st.Notify().Badge(ctx, bob); err != nil || got != 5 {
+		t.Fatalf("badge %d, want 3 dm + 1 mention + 1 thread mention: %v", got, err)
+	}
+	if got, _ := st.Notify().Badge(ctx, carol); got != 0 {
+		t.Fatalf("carol's badge: %d", got)
+	}
+}
+
+// An old message edited after a newer one comes after it in sync, with its last
+// rev: a page that ends on the newer one must not skip the old one.
+func testSyncPaging(t *testing.T, st store.Store) {
+	ws, admin, ch := seed(t, st)
+	old, err := st.Messages().InsertTop(ctx, ws, ch, admin, clientID(), "old")
+	must(t, err)
+	_, err = st.Messages().RecordChange(ctx, ws, ch, old.ID)
+	must(t, err)
+	newer, err := st.Messages().InsertTop(ctx, ws, ch, admin, clientID(), "newer")
+	must(t, err)
+	_, err = st.Messages().RecordChange(ctx, ws, ch, newer.ID)
+	must(t, err)
+	_, err = st.Messages().Edit(ctx, old.ID, "old, edited")
+	must(t, err)
+	_, err = st.Messages().RecordChange(ctx, ws, ch, old.ID)
+	must(t, err)
+
+	var got []int64
+	var since int64
+	for range 5 {
+		page, err := st.Messages().Changes(ctx, ws, since, admin, 1)
+		must(t, err)
+		if len(page) == 0 {
+			break
+		}
+		got = append(got, page[0].Message.ID)
+		since = page[0].Rev
+	}
+	if !slices.Equal(got, []int64{newer.ID, old.ID}) {
+		t.Fatalf("pages of one: %v, want %d then %d", got, newer.ID, old.ID)
 	}
 }

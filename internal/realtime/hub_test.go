@@ -4,6 +4,8 @@ import (
 	"context"
 	"testing"
 	"time"
+
+	"github.com/coder/websocket"
 )
 
 func newHub() *Hub {
@@ -126,5 +128,111 @@ func TestDevices(t *testing.T) {
 	}
 	if len(h.Devices(99)) != 0 {
 		t.Fatal("devices of a user without sockets")
+	}
+}
+
+func TestSessionCap(t *testing.T) {
+	h := newHub()
+	_, first := fake(h, 1, 10, 100, 1)
+	_, other := fake(h, 1, 10, 101, 1) // another session of the same user
+	for range maxPerSession - 1 {
+		fake(h, 1, 10, 100, 1)
+	}
+	if first.Err() != nil {
+		t.Fatal("closed below the cap")
+	}
+	fake(h, 1, 10, 100, 1)
+	if first.Err() == nil || other.Err() != nil {
+		t.Fatalf("over the cap: first closed %v, other session closed %v", first.Err() != nil, other.Err() != nil)
+	}
+	// fakes never run remove: the cap holds by itself
+	for range 10 {
+		fake(h, 1, 10, 100, 1)
+	}
+	if n := len(h.users[10]); n != maxPerSession+1 {
+		t.Fatalf("sockets of user 10: %d", n)
+	}
+}
+
+func TestFrameBucket(t *testing.T) {
+	var b bucket
+	now := time.Now()
+	for i := range frameBurst {
+		if !b.take(now) {
+			t.Fatalf("frame %d of the burst refused", i)
+		}
+	}
+	if b.take(now) {
+		t.Fatal("frame over the burst taken")
+	}
+	// a second later frameRate more fit
+	now = now.Add(time.Second)
+	for i := range frameRate {
+		if !b.take(now) {
+			t.Fatalf("frame %d after a second refused", i)
+		}
+	}
+	if b.take(now) {
+		t.Fatal("frame over the rate taken")
+	}
+}
+
+// Each way the server ends a socket says why, so clients know whether to come back.
+func TestCloseCodes(t *testing.T) {
+	h := newHub()
+	slow, _ := fake(h, 1, 10, 100, 0)
+	kicked, _ := fake(h, 1, 11, 200, 1)
+	stopped, _ := fake(h, 1, 12, 300, 1)
+	h.ToUsers([]int64{10}, 1)
+	h.Kick(11, 0)
+	h.Kick(10, 0) // a later reason does not replace the first
+	h.CloseAll()
+	for name, tt := range map[string]struct {
+		cn   *conn
+		want websocket.StatusCode
+	}{"slow": {slow, closeBehind}, "kicked": {kicked, closeEnded}, "stopped": {stopped, websocket.StatusGoingAway}} {
+		if code, _ := tt.cn.closedWith(); code != tt.want {
+			t.Errorf("%s: %d", name, code)
+		}
+	}
+}
+
+// A frame read after the socket left the hub does not put it back in a list;
+// leaving a channel drops what the user's sockets show of it.
+func TestLateFramesAndLeaving(t *testing.T) {
+	ctx := context.Background()
+	h := newHub()
+	h.Access = func(context.Context, int64, int64, int64, bool) bool { return true }
+	gone, _ := fake(h, 1, 10, 100, 4)
+	h.remove(gone)
+	h.handle(ctx, gone, []byte(`{"type":"view","channel_id":"5"}`))
+	h.handle(ctx, gone, []byte(`{"type":"presence_sub","user_ids":["11"]}`))
+	if len(h.views) != 0 || len(h.watchers) != 0 {
+		t.Fatalf("closed socket came back: views %v, watchers %v", h.views, h.watchers)
+	}
+
+	phone, _ := fake(h, 1, 10, 101, 4)
+	other, _ := fake(h, 1, 11, 200, 4)
+	h.handle(ctx, phone, []byte(`{"type":"view","channel_id":"5","root_id":"70"}`))
+	h.handle(ctx, other, []byte(`{"type":"view","channel_id":"5"}`))
+	h.LeftChannel(10, 5)
+	if phone.view != (viewKey{}) || len(h.views) != 1 || other.view.channel != 5 {
+		t.Fatalf("after leaving: phone %v, views %v", phone.view, h.views)
+	}
+}
+
+// A user with many sessions still keeps maxPerUser sockets at most.
+func TestUserCap(t *testing.T) {
+	h := newHub()
+	_, first := fake(h, 1, 10, 0, 1)
+	for i := 1; i < maxPerUser; i++ {
+		fake(h, 1, 10, int64(i), 1) // a session per socket
+	}
+	if first.Err() != nil {
+		t.Fatal("closed below the cap")
+	}
+	fake(h, 1, 10, maxPerUser, 1)
+	if first.Err() == nil || len(h.users[10]) != maxPerUser {
+		t.Fatalf("over the cap: first closed %v, sockets %d", first.Err() != nil, len(h.users[10]))
 	}
 }

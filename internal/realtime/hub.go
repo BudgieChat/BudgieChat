@@ -22,17 +22,42 @@ const (
 	pongWithin = 45 * time.Second // with pingEvery, 70 seconds without a frame ends the connection
 	writeLimit = 10 * time.Second
 	sendBuffer = 64 // a client this far behind is closed; it reconnects and syncs
+
+	// a client may send frameBurst frames at once and frameRate a second after
+	// that; more closes the socket
+	frameBurst = 50
+	frameRate  = 10
+	// typing from one socket more often than this is dropped
+	typingEvery = 2 * time.Second
+	// sockets per session; a new one closes the oldest, which is most likely dead
+	maxPerSession = 16
+	// sockets per user over all sessions: logins are not limited, and each socket holds presence state
+	maxPerUser = 64
+)
+
+// Close codes the server ends a socket with; PROTOCOL lists what clients do.
+const (
+	closeBehind   websocket.StatusCode = 4000 // fell sendBuffer events behind: reconnect and sync
+	closeEnded    websocket.StatusCode = 4001 // logout, deactivation or a password reset: do not reconnect
+	closeReplaced websocket.StatusCode = 4002 // a newer socket of the session took its place
 )
 
 type conn struct {
 	ws, user, session int64
 	send              chan []byte
 	cancel            context.CancelFunc
+	closeMu           sync.Mutex
+	closeCode         websocket.StatusCode // 0 closes without a close frame
+	closeReason       string
+	opened            uint64    // order of add, guarded by Hub.mu
+	lastTyping        time.Time // read loop only
+	frames            bucket    // read loop only
 
 	// guarded by Hub.mu
 	device  device
 	watches map[int64]struct{} // users whose presence this socket gets
 	view    viewKey            // the channel or thread on screen; zero for none
+	left    uint64             // counts LeftChannel calls, for setView
 }
 
 type Hub struct {
@@ -41,6 +66,7 @@ type Hub struct {
 	watchers map[int64]map[*conn]struct{} // user -> sockets that get their presence
 	status   map[int64]string             // last status sent per user; missing means offline
 	views    map[viewKey]map[*conn]struct{}
+	opened   uint64
 
 	seen      func(sessionID int64)
 	awayAfter func(ws int64) time.Duration
@@ -48,6 +74,26 @@ type Hub struct {
 	// Access says if a user may read (or write) a channel. The hub does not know
 	// channels, so the server sets it before serving.
 	Access func(ctx context.Context, ws, channelID, userID int64, write bool) bool
+	// Recheck says if the request's session still works. A socket asks it once
+	// it is registered: a Kick that ran between auth and then has missed it. Nil skips.
+	Recheck func(r *http.Request) bool
+}
+
+// close ends the socket with a close code the client can act on. The first
+// code given wins.
+func (cn *conn) close(code websocket.StatusCode, reason string) {
+	cn.closeMu.Lock()
+	if cn.closeCode == 0 {
+		cn.closeCode, cn.closeReason = code, reason
+	}
+	cn.closeMu.Unlock()
+	cn.cancel()
+}
+
+func (cn *conn) closedWith() (websocket.StatusCode, string) {
+	cn.closeMu.Lock()
+	defer cn.closeMu.Unlock()
+	return cn.closeCode, cn.closeReason
 }
 
 // NewHub takes seen to keep the sessions of open sockets alive and
@@ -76,17 +122,36 @@ func (h *Hub) Serve(w http.ResponseWriter, r *http.Request) {
 		// an app connects in the foreground; a desktop counts as used until it says more
 		device: device{mobile: s.Platform == "ios" || s.Platform == "android", act: activity{Foreground: true, at: time.Now()}},
 	}
-	h.write(ctx, c, map[string]any{"type": "hello", "user_id": strconv.FormatInt(s.UserID, 10)})
+	// registered before hello goes out: a client that acts right after hello misses nothing
 	h.add(cn)
 	defer h.remove(cn)
+	if h.Recheck != nil && !h.Recheck(r) {
+		c.Close(closeEnded, "session ended")
+		return
+	}
+	h.write(ctx, c, map[string]any{"type": "hello", "user_id": strconv.FormatInt(s.UserID, 10)})
 	h.seen(s.ID)
 
+	// reads have their own ctx: a canceled one makes Read drop the socket at once,
+	// and the server must get its close frame out first
+	rctx, rcancel := context.WithCancel(context.Background())
+	defer rcancel()
 	go func() {
 		defer cancel()
+		// a panic on one client's frame closes that socket, not the server
+		defer func() {
+			if r := recover(); r != nil {
+				slog.Error("socket read panicked", "user", cn.user, "err", r)
+			}
+		}()
 		for {
-			// reading also handles pongs; a canceled ctx makes Read close the socket
-			_, b, err := c.Read(ctx)
+			// reading also handles pongs
+			_, b, err := c.Read(rctx)
 			if err != nil {
+				return
+			}
+			if !cn.frames.take(time.Now()) {
+				cn.close(websocket.StatusPolicyViolation, "too many frames")
 				return
 			}
 			h.handle(ctx, cn, b)
@@ -115,7 +180,11 @@ func (h *Hub) Serve(w http.ResponseWriter, r *http.Request) {
 	for {
 		select {
 		case <-ctx.Done():
-			c.CloseNow()
+			if code, reason := cn.closedWith(); code != 0 {
+				c.Close(code, reason) // waits a little for the client's answer
+			} else {
+				c.CloseNow()
+			}
 			return
 		case msg := <-cn.send:
 			wctx, wcancel := context.WithTimeout(ctx, writeLimit)
@@ -160,7 +229,10 @@ func (h *Hub) handle(ctx context.Context, cn *conn, b []byte) {
 	case "view":
 		h.setView(ctx, cn, viewKey{int64(e.ChannelID), int64(e.RootID)})
 	case "typing":
-		h.typing(ctx, cn, viewKey{int64(e.ChannelID), int64(e.RootID)})
+		if now := time.Now(); now.Sub(cn.lastTyping) >= typingEvery {
+			cn.lastTyping = now
+			h.typing(ctx, cn, viewKey{int64(e.ChannelID), int64(e.RootID)})
+		}
 	}
 }
 
@@ -169,6 +241,35 @@ func (h *Hub) add(cn *conn) {
 	if h.users[cn.user] == nil {
 		h.users[cn.user] = map[*conn]struct{}{}
 	}
+	var oldest, oldestOfUser *conn
+	n := 0
+	for c := range h.users[cn.user] {
+		if oldestOfUser == nil || c.opened < oldestOfUser.opened {
+			oldestOfUser = c
+		}
+		if c.session == cn.session {
+			n++
+			if oldest == nil || c.opened < oldest.opened {
+				oldest = c
+			}
+		}
+	}
+	// out of the lists now, so a burst of new sockets cannot pass the cap
+	// before the old ones finish closing; its Serve's remove finds nothing left
+	evict := func(c *conn, reason string) {
+		delete(h.users[cn.user], c)
+		h.unwatch(c)
+		h.unview(c)
+		c.close(closeReplaced, reason)
+	}
+	switch {
+	case n >= maxPerSession:
+		evict(oldest, "too many sockets for this session")
+	case len(h.users[cn.user]) >= maxPerUser:
+		evict(oldestOfUser, "too many sockets for this user")
+	}
+	h.opened++
+	cn.opened = h.opened
 	h.users[cn.user][cn] = struct{}{}
 	h.mu.Unlock()
 	h.refresh(cn.ws, cn.user)
@@ -252,8 +353,15 @@ func deliver(cn *conn, b []byte) {
 	select {
 	case cn.send <- b:
 	default:
-		cn.cancel()
+		cn.close(closeBehind, "too far behind, sync")
 	}
+}
+
+// live says if the socket is still registered; a frame read after remove must
+// not put it back in a list. The caller holds h.mu.
+func (h *Hub) live(cn *conn) bool {
+	_, ok := h.users[cn.user][cn]
+	return ok
 }
 
 // Kick closes the sockets of a user, all but keepSession (0 keeps none).
@@ -263,7 +371,7 @@ func (h *Hub) Kick(userID, keepSession int64) {
 	defer h.mu.RUnlock()
 	for cn := range h.users[userID] {
 		if cn.session != keepSession {
-			cn.cancel()
+			cn.close(closeEnded, "session ended")
 		}
 	}
 }
@@ -274,7 +382,7 @@ func (h *Hub) KickSession(userID, sessionID int64) {
 	defer h.mu.RUnlock()
 	for cn := range h.users[userID] {
 		if cn.session == sessionID {
-			cn.cancel()
+			cn.close(closeEnded, "session ended")
 		}
 	}
 }
@@ -285,7 +393,27 @@ func (h *Hub) CloseAll() {
 	defer h.mu.RUnlock()
 	for _, conns := range h.users {
 		for cn := range conns {
-			cn.cancel()
+			cn.close(websocket.StatusGoingAway, "server is stopping")
 		}
 	}
+}
+
+// bucket is a token bucket for the frames of one socket.
+type bucket struct {
+	tokens float64
+	last   time.Time
+}
+
+func (b *bucket) take(now time.Time) bool {
+	if b.last.IsZero() {
+		b.tokens = frameBurst
+	} else {
+		b.tokens = min(frameBurst, b.tokens+now.Sub(b.last).Seconds()*frameRate)
+	}
+	b.last = now
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens--
+	return true
 }

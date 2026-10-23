@@ -2,7 +2,6 @@ package server
 
 import (
 	"bytes"
-	"encoding/json"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -40,9 +39,7 @@ func upload(t *testing.T, srv *httptest.Server, token, name, typ string, data []
 		t.Fatal(err)
 	}
 	defer resp.Body.Close()
-	var out map[string]any
-	json.NewDecoder(resp.Body).Decode(&out)
-	return resp.StatusCode, out
+	return resp.StatusCode, decode(t, resp)
 }
 
 func download(t *testing.T, srv *httptest.Server, token, id string, header ...string) (*http.Response, string) {
@@ -200,5 +197,89 @@ func TestUploadLimits(t *testing.T) {
 		"client_id": clientID(), "body": "two", "file_ids": []string{a["id"].(string), b["id"].(string)},
 	}); code != 400 || out["error"] != "too_many_files" {
 		t.Fatalf("too many files: %d %v", code, out)
+	}
+}
+
+// A disk that fails is a 500 in the log, not the client's 400; the reservation
+// goes back. A stored file that cannot be opened is a 500 too, only a missing one is 404.
+func TestUploadDiskErrors(t *testing.T) {
+	t.Parallel()
+	srv, db := newServer(t)
+	admin := setup(t, srv)
+	v, _ := dataDirs.Load(srv.URL)
+	dir := v.(string)
+
+	code, out := upload(t, srv, admin, "a.txt", "text/plain", []byte("hello"))
+	if code != 201 {
+		t.Fatalf("upload: %d %v", code, out)
+	}
+	id := out["id"].(string)
+	n, _ := strconv.ParseInt(id, 10, 64)
+	stored := filepath.Join(dir, filepath.FromSlash(file.Key(n)))
+	os.Chmod(stored, 0)
+	t.Cleanup(func() { os.Chmod(stored, 0o600) })
+	if resp, _ := download(t, srv, admin, id); resp.StatusCode != 500 {
+		t.Fatalf("unreadable file: %d", resp.StatusCode)
+	}
+	os.Remove(stored)
+	if resp, _ := download(t, srv, admin, id); resp.StatusCode != 404 {
+		t.Fatalf("missing file: %d", resp.StatusCode)
+	}
+
+	// tmp is a file, so nothing can be written
+	os.RemoveAll(filepath.Join(dir, "tmp"))
+	os.WriteFile(filepath.Join(dir, "tmp"), nil, 0o600)
+	var before int64
+	db.DB().QueryRow("SELECT storage_used FROM workspaces").Scan(&before)
+	if code, out := upload(t, srv, admin, "b.txt", "text/plain", []byte("world")); code != 500 || out["error"] != "internal" {
+		t.Fatalf("broken disk: %d %v", code, out)
+	}
+	var after, uploading int64
+	db.DB().QueryRow("SELECT storage_used FROM workspaces").Scan(&after)
+	db.DB().QueryRow("SELECT count(*) FROM files WHERE state = 'uploading'").Scan(&uploading)
+	if after != before || uploading != 0 {
+		t.Fatalf("reservation kept: used %d -> %d, uploading %d", before, after, uploading)
+	}
+}
+
+func TestAvatarNeedsLength(t *testing.T) {
+	t.Parallel()
+	srv, _ := newServer(t)
+	admin := setup(t, srv)
+	req, _ := http.NewRequest("PUT", srv.URL+"/api/me/avatar", io.MultiReader(strings.NewReader("x")))
+	req.ContentLength = -1 // chunked
+	req.Header.Set("Authorization", "Bearer "+admin)
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 411 {
+		t.Fatalf("chunked avatar: %d", resp.StatusCode)
+	}
+}
+
+// Two guards keep an uploaded page from running as this site: sandbox CSP on
+// every download and attachment for anything but plain images. Either alone
+// hides the other being gone, so both are checked.
+func TestDownloadGuards(t *testing.T) {
+	t.Parallel()
+	srv, _ := newServer(t)
+	admin := setup(t, srv)
+	for _, f := range []struct{ name, typ, data, disposition string }{
+		{"x.svg", "image/svg+xml", `<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"/>`, "attachment"},
+		{"x.html", "text/html", "<script>alert(1)</script>", "attachment"},
+		{"x.png", "image/png", string(pngOf(t, 2, 2)), "inline"},
+	} {
+		code, out := upload(t, srv, admin, f.name, f.typ, []byte(f.data))
+		if code != 201 {
+			t.Fatalf("%s: %d %v", f.name, code, out)
+		}
+		resp, _ := download(t, srv, admin, out["id"].(string))
+		h := resp.Header
+		if h.Get("Content-Security-Policy") != "sandbox" || h.Get("X-Content-Type-Options") != "nosniff" ||
+			!strings.HasPrefix(h.Get("Content-Disposition"), f.disposition) {
+			t.Errorf("%s: %v", f.name, h)
+		}
 	}
 }

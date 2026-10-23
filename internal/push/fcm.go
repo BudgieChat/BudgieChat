@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
@@ -24,12 +25,17 @@ type FCM struct {
 }
 
 // FCMFromJSON reads a service account file of the Firebase project.
+// Sends and token refreshes give up after 10 seconds: the worker sends one push
+// at a time, so a stuck request would hold every push behind it.
 func FCMFromJSON(ctx context.Context, b []byte) (*FCM, error) {
+	client := &http.Client{Timeout: 10 * time.Second}
+	// the token source keeps this ctx and refreshes with its client
+	ctx = context.WithValue(ctx, oauth2.HTTPClient, client)
 	creds, err := google.CredentialsFromJSONWithType(ctx, b, google.ServiceAccount, "https://www.googleapis.com/auth/firebase.messaging")
 	if err != nil {
 		return nil, err
 	}
-	return &FCM{Host: "https://fcm.googleapis.com", ProjectID: creds.ProjectID, Tokens: creds.TokenSource, Client: http.DefaultClient}, nil
+	return &FCM{Host: "https://fcm.googleapis.com", ProjectID: creds.ProjectID, Tokens: creds.TokenSource, Client: client}, nil
 }
 
 func (f *FCM) Send(ctx context.Context, m Message) error {
@@ -69,8 +75,13 @@ func (f *FCM) Send(ctx context.Context, m Message) error {
 		return nil
 	}
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	if resp.StatusCode == http.StatusNotFound || strings.Contains(string(b), "UNREGISTERED") {
+	// only the error code says the token is dead; a bare 404 is also what a wrong
+	// project id gets, and that must not drop every Android token
+	if strings.Contains(string(b), "UNREGISTERED") || strings.Contains(string(b), "SENDER_ID_MISMATCH") {
 		return ErrBadToken
+	}
+	if unavailable(resp.StatusCode) {
+		return fmt.Errorf("fcm: %d %s: %w", resp.StatusCode, b, ErrUnavailable)
 	}
 	return fmt.Errorf("fcm: %d %s", resp.StatusCode, b)
 }

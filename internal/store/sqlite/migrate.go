@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"context"
+	"database/sql"
 	"embed"
 	"errors"
 	"fmt"
@@ -11,8 +12,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-
-	"github.com/budgiechat/budgiechat/store"
 )
 
 //go:embed migrations/*.sql
@@ -66,15 +65,7 @@ func migrateFS(ctx context.Context, s *Store, fsys fs.FS) error {
 		if err != nil {
 			return err
 		}
-		err = s.Tx(ctx, func(tx store.Store) error {
-			q := tx.(*Store).tx
-			if _, err := q.ExecContext(ctx, string(body)); err != nil {
-				return err
-			}
-			_, err := q.ExecContext(ctx, "INSERT INTO schema_migrations (version) VALUES (?)", v)
-			return err
-		})
-		if err != nil {
+		if err := apply(ctx, s.w, v, string(body)); err != nil {
 			return fmt.Errorf("migration %s: %w", v, err)
 		}
 		slog.Info("migration applied", "version", v)
@@ -83,6 +74,69 @@ func migrateFS(ctx context.Context, s *Store, fsys fs.FS) error {
 		s.dropOldSnapshots(pending[0])
 	}
 	return nil
+}
+
+// apply runs one migration in its own transaction with foreign keys off, as
+// SQLite's 12 step table rebuild needs: the pragma does nothing inside a
+// transaction, and with keys on, dropping the old table runs its ON DELETE
+// CASCADEs (rebuilding users would delete every session). The keys are checked
+// before commit, so a migration cannot leave a new broken reference behind.
+func apply(ctx context.Context, db *sql.DB, version, body string) error {
+	c, err := db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	if _, err := c.ExecContext(ctx, "PRAGMA foreign_keys = OFF"); err != nil {
+		return err
+	}
+	// the writer connection is shared: keys go back on whatever happens
+	defer c.ExecContext(context.WithoutCancel(ctx), "PRAGMA foreign_keys = ON")
+	tx, err := c.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	// only what this migration breaks counts: an old broken row must not stop every upgrade.
+	// The check reads every table with a key, twice, so it runs only for a body that
+	// writes or drops rows; creating an index or adding a column breaks nothing.
+	check := writesRows(body)
+	broken := func() (n int, err error) {
+		if !check {
+			return 0, nil
+		}
+		return n, tx.QueryRowContext(ctx, "SELECT count(*) FROM pragma_foreign_key_check").Scan(&n)
+	}
+	before, err := broken()
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, body); err != nil {
+		return err
+	}
+	after, err := broken()
+	if err != nil {
+		return err
+	}
+	if after > before {
+		return fmt.Errorf("%d more rows point at rows that are not there", after-before)
+	}
+	if _, err := tx.ExecContext(ctx, "INSERT INTO schema_migrations (version) VALUES (?)", version); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// writesRows says if a migration has a statement that can leave a reference
+// broken. A false yes only costs a check.
+func writesRows(body string) bool {
+	b := strings.ToUpper(body)
+	for _, w := range []string{"INSERT", "UPDATE", "DELETE", "DROP", "REPLACE"} {
+		if strings.Contains(b, w) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Store) backups() string { return filepath.Join(filepath.Dir(s.path), "backups") }

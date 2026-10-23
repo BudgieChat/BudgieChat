@@ -2,8 +2,9 @@ package server
 
 import (
 	"bytes"
-	"encoding/json"
+	"crypto/rand"
 	"image"
+	"image/jpeg"
 	"image/png"
 	"mime/multipart"
 	"net/http"
@@ -35,9 +36,7 @@ func putAvatar(t *testing.T, srv *httptest.Server, token string, data []byte) (i
 		t.Fatal(err)
 	}
 	defer resp.Body.Close()
-	var out map[string]any
-	json.NewDecoder(resp.Body).Decode(&out)
-	return resp.StatusCode, out
+	return resp.StatusCode, decode(t, resp)
 }
 
 func TestAvatar(t *testing.T) {
@@ -110,5 +109,26 @@ func TestAvatar(t *testing.T) {
 	}
 	if code, _ := call(t, srv, "PUT", "/api/me/avatar", admin, map[string]any{}); code != 400 {
 		t.Fatalf("not multipart: %d", code)
+	}
+}
+
+// The limit is on what is stored: a small, low quality JPEG can come out of the
+// encoder over avatar.max_kb.
+func TestAvatarLimitAfterEncode(t *testing.T) {
+	t.Parallel()
+	srv, _ := newServer(t)
+	admin := setup(t, srv)
+	if code, _ := call(t, srv, "PATCH", "/api/admin/settings", admin, map[string]any{"avatar.max_kb": 64}); code != 200 {
+		t.Fatalf("settings: %d", code)
+	}
+	img := image.NewRGBA(image.Rect(0, 0, 320, 320))
+	rand.Read(img.Pix) // noise: quality 30 in, quality 90 out roughly doubles it
+	var b bytes.Buffer
+	jpeg.Encode(&b, img, &jpeg.Options{Quality: 30})
+	if b.Len() > 64<<10 {
+		t.Fatalf("input is %d bytes, over the limit already", b.Len())
+	}
+	if code, out := putAvatar(t, srv, admin, b.Bytes()); code != 413 || out["error"] != "avatar_too_large" {
+		t.Fatalf("%d byte input: %d %v", b.Len(), code, out)
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"time"
 )
 
 // Disk keeps files under Dir (DATA_DIR/files) as ab/cd/<id>; uploads land in tmp/ first.
@@ -23,6 +24,18 @@ func (d Disk) path(key string) string { return filepath.Join(d.Dir, filepath.Fro
 
 func (d Disk) tmp(id int64) string { return filepath.Join(d.Dir, "tmp", strconv.FormatInt(id, 10)) }
 
+// lost is where a stored file goes when no row knows it; see sweep.
+func (d Disk) lost(id int64) string { return filepath.Join(d.Dir, "lost", strconv.FormatInt(id, 10)) }
+
+// room says if n more bytes leave enough free space for the database and the
+// admin's cleanup: 1 GB, or 5% on a disk smaller than 20 GB.
+func (d Disk) room(n int64) bool {
+	free, total, ok := d.space()
+	return !ok || free-n >= keepFree(total)
+}
+
+func keepFree(total int64) int64 { return min(1<<30, total/20) }
+
 // writeTmp copies r into the tmp file of id and returns the byte count.
 func (d Disk) writeTmp(id int64, r io.Reader) (int64, error) {
 	if err := os.MkdirAll(filepath.Join(d.Dir, "tmp"), 0o750); err != nil {
@@ -33,19 +46,75 @@ func (d Disk) writeTmp(id int64, r io.Reader) (int64, error) {
 		return 0, err
 	}
 	n, err := io.Copy(f, r)
+	if err == nil {
+		// before the row says ready: after a power cut ext4 can leave a 0 byte file
+		err = f.Sync()
+	}
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
 	return n, err
 }
 
-// move puts a finished upload in its place.
+// move puts a finished upload in its place. It never replaces a file there: that
+// id may belong to another copy of the database.
 func (d Disk) move(id int64) error {
-	p := d.path(Key(id))
-	if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
+	return rename(d.tmp(id), d.path(Key(id)))
+}
+
+// syncDir makes the rename of a moved file stick. It runs after the commit, off
+// the writer: with synchronous=NORMAL the commit is not on disk before the next
+// checkpoint either.
+func (d Disk) syncDir(id int64) {
+	f, err := os.Open(filepath.Dir(d.path(Key(id))))
+	if err == nil {
+		err = f.Sync()
+		f.Close()
+	}
+	if err != nil {
+		slog.Warn("folder not synced", "id", id, "err", err)
+	}
+}
+
+// list returns the stored, tmp and lost files by id, with their mtimes.
+// Names that are not ids are left alone.
+func (d Disk) list() (stored, tmp, lost map[int64]time.Time, err error) {
+	stored, tmp, lost = map[int64]time.Time{}, map[int64]time.Time{}, map[int64]time.Time{}
+	tmpDir, lostDir := filepath.Join(d.Dir, "tmp"), filepath.Join(d.Dir, "lost")
+	err = filepath.WalkDir(d.Dir, func(p string, e fs.DirEntry, err error) error {
+		if err != nil || !e.Type().IsRegular() {
+			return err
+		}
+		id, perr := strconv.ParseInt(e.Name(), 10, 64)
+		info, ierr := e.Info()
+		if perr != nil || ierr != nil {
+			return nil
+		}
+		switch {
+		case filepath.Dir(p) == tmpDir:
+			tmp[id] = info.ModTime()
+		case filepath.Dir(p) == lostDir:
+			lost[id] = info.ModTime()
+		case p == d.path(Key(id)):
+			stored[id] = info.ModTime()
+		}
+		return nil
+	})
+	if errors.Is(err, fs.ErrNotExist) {
+		err = nil
+	}
+	return stored, tmp, lost, err
+}
+
+// rename moves a file, making the folder it goes to. A file already there wins.
+func rename(from, to string) error {
+	if _, err := os.Stat(to); err == nil {
+		return fs.ErrExist
+	}
+	if err := os.MkdirAll(filepath.Dir(to), 0o750); err != nil {
 		return err
 	}
-	return os.Rename(d.tmp(id), p)
+	return os.Rename(from, to)
 }
 
 // Remove deletes stored files and the tmp files of these ids. Missing files are fine.
@@ -59,14 +128,14 @@ func (d Disk) Remove(ids ...int64) {
 	}
 }
 
-// size is the total of the stored files, tmp left out.
+// size is the total of the stored files, tmp and lost left out.
 func (d Disk) size() (int64, error) {
 	var total int64
 	err := filepath.WalkDir(d.Dir, func(p string, e fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if e.IsDir() && p == filepath.Join(d.Dir, "tmp") {
+		if e.IsDir() && (p == filepath.Join(d.Dir, "tmp") || p == filepath.Join(d.Dir, "lost")) {
 			return filepath.SkipDir
 		}
 		if e.Type().IsRegular() {

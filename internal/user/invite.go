@@ -3,10 +3,9 @@ package user
 import (
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
-
-	"golang.org/x/crypto/bcrypt"
 
 	"github.com/budgiechat/budgiechat/internal/auth"
 	"github.com/budgiechat/budgiechat/internal/httpx"
@@ -42,11 +41,44 @@ func (h *Handler) CreateInvite(w http.ResponseWriter, r *http.Request) {
 	}
 	token, hash := auth.NewToken()
 	expires := time.Now().Add(inviteTTL).UTC().Truncate(time.Second)
-	if err := h.st.Invites().Create(r.Context(), s.WorkspaceID, hash, req.Role, req.Email, s.UserID, expires); err != nil {
+	// in a transaction, so an admin removed while this waited makes no invite (see auth.Guard)
+	err := h.st.Tx(r.Context(), func(tx store.Store) error {
+		return tx.Invites().Create(r.Context(), s.WorkspaceID, hash, req.Role, req.Email, s.UserID, expires)
+	})
+	if err != nil {
 		httpx.Internal(w, r, err)
 		return
 	}
 	httpx.JSON(w, http.StatusCreated, map[string]any{"token": token, "role": req.Role, "email": req.Email, "expires_at": expires})
+}
+
+// ListInvites is for admins: the links that still work. Tokens are not kept, so
+// they are not here.
+func (h *Handler) ListInvites(w http.ResponseWriter, r *http.Request) {
+	s := auth.FromContext(r.Context())
+	list, err := h.st.Invites().List(r.Context(), s.WorkspaceID, time.Now())
+	if err != nil {
+		httpx.Internal(w, r, err)
+		return
+	}
+	out := make([]map[string]any, len(list))
+	for i, in := range list {
+		out[i] = map[string]any{"id": strconv.FormatInt(in.ID, 10), "role": in.Role, "email": in.Email,
+			"created_by": strconv.FormatInt(in.CreatedBy, 10), "expires_at": in.ExpiresAt.UTC()}
+	}
+	httpx.JSON(w, http.StatusOK, map[string]any{"invites": out})
+}
+
+// DeleteInvite is for admins; a leaked link stops working.
+func (h *Handler) DeleteInvite(w http.ResponseWriter, r *http.Request) {
+	s := auth.FromContext(r.Context())
+	id, ok := httpx.PathID(w, r, "id")
+	if !ok {
+		return
+	}
+	done(w, r, h.st.Tx(r.Context(), func(tx store.Store) error {
+		return tx.Invites().Delete(r.Context(), s.WorkspaceID, id)
+	}))
 }
 
 var (
@@ -57,50 +89,59 @@ var (
 
 // AcceptInvite creates the account and logs in. A deactivated account comes back
 // with the new name, password and role, but only through an invite made for its email:
-// otherwise anyone with a link could take over its private channels and dms.
+// otherwise anyone with a link could take over its private channels and dms. Its
+// old keys stay locked with the old password; the new key pair starts from here.
 func (h *Handler) AcceptInvite(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Email       string `json:"email"`
 		DisplayName string `json:"display_name"`
-		Password    string `json:"password"`
-		Device      device `json:"device"`
+		creds
+		Device device `json:"device"`
 	}
 	if !httpx.Decode(w, r, &req) {
 		return
 	}
 	req.Email = strings.TrimSpace(req.Email)
 	req.DisplayName = strings.TrimSpace(req.DisplayName)
-	msg := firstProblem(checkEmail(req.Email), checkName(req.DisplayName), checkPassword(req.Password), req.Device.check())
+	msg := firstProblem(checkEmail(req.Email), checkName(req.DisplayName), req.creds.check(), req.Device.check())
 	if msg != "" {
 		httpx.Error(w, http.StatusBadRequest, "invalid_input", msg)
 		return
 	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
+	// cheap check first, so a bad link gets its own error before the transaction;
+	// Use inside it is still the single-use guard
+	ctx := r.Context()
+	tokenHash := auth.Hash(r.PathValue("token"))
+	ok, err := h.st.Invites().Valid(ctx, tokenHash, time.Now())
 	if err != nil {
 		httpx.Internal(w, r, err)
 		return
 	}
-
-	ctx := r.Context()
+	if !ok {
+		inviteInvalid(w)
+		return
+	}
 	var u User
 	var token string
 	err = h.st.Tx(ctx, func(tx store.Store) error {
 		// a second accept of the same link waits for this transaction, then finds it used
-		in, err := tx.Invites().Use(ctx, auth.Hash(r.PathValue("token")), time.Now())
+		in, err := tx.Invites().Use(ctx, tokenHash, time.Now())
 		if errors.Is(err, store.ErrNotFound) {
 			return errBadInvite
 		}
 		if err != nil {
 			return err
 		}
-		if in.Email != nil && !strings.EqualFold(*in.Email, req.Email) {
+		// ASCII case only, the same fold the store's lower() uses: a Unicode fold
+		// could pass here and miss the account ByEmail looks for
+		if in.Email != nil && asciiLower(*in.Email) != asciiLower(req.Email) {
 			return errOtherEmail
 		}
 
 		id, deactivated, err := tx.Users().ByEmail(ctx, in.WorkspaceID, req.Email)
 		switch {
 		case errors.Is(err, store.ErrNotFound):
-			u, err = tx.Users().Create(ctx, in.WorkspaceID, req.Email, req.DisplayName, string(hash), in.Role)
+			u, err = tx.Users().Create(ctx, in.WorkspaceID, req.Email, req.DisplayName, req.cred(), in.Role)
 			if err == nil {
 				err = tx.Channels().JoinGeneral(ctx, in.WorkspaceID, u.ID)
 			}
@@ -108,7 +149,13 @@ func (h *Handler) AcceptInvite(w http.ResponseWriter, r *http.Request) {
 		case !deactivated || in.Email == nil:
 			err = errEmailTaken
 		default:
-			u, err = tx.Users().Reactivate(ctx, id, req.DisplayName, string(hash), in.Role)
+			u, err = tx.Users().Reactivate(ctx, id, req.DisplayName, req.cred(), in.Role)
+			if err == nil {
+				err = tx.Keys().Relock(ctx, id, nil)
+			}
+		}
+		if err == nil {
+			err = addKey(ctx, tx, u.ID, req.Key)
 		}
 		if err != nil {
 			return err
@@ -119,7 +166,7 @@ func (h *Handler) AcceptInvite(w http.ResponseWriter, r *http.Request) {
 
 	switch {
 	case errors.Is(err, errBadInvite):
-		httpx.Error(w, http.StatusNotFound, "invite_invalid", "this invite link is used, expired or wrong")
+		inviteInvalid(w)
 	case errors.Is(err, errOtherEmail):
 		httpx.Error(w, http.StatusForbidden, "invite_email_mismatch", "this invite is for another email")
 	case errors.Is(err, errEmailTaken), errors.Is(err, store.ErrConflict):
@@ -130,4 +177,18 @@ func (h *Handler) AcceptInvite(w http.ResponseWriter, r *http.Request) {
 		h.updated(ctx, u.WorkspaceID, u.ID)
 		loggedIn(w, r, http.StatusCreated, token, u, req.Device.Platform)
 	}
+}
+
+func inviteInvalid(w http.ResponseWriter) {
+	httpx.Error(w, http.StatusNotFound, "invite_invalid", "this invite link is used, expired or wrong")
+}
+
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if 'A' <= c && c <= 'Z' {
+			b[i] = c + 'a' - 'A'
+		}
+	}
+	return string(b)
 }

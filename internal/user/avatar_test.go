@@ -43,9 +43,27 @@ func TestCheckAvatar(t *testing.T) {
 		{"broken png", append([]byte("\x89PNG\r\n\x1a\n"), make([]byte, 20)...), ""},
 	}
 	for _, tt := range tests {
-		got, msg := checkAvatar(tt.data, 1024)
+		got, _, msg := checkAvatar(tt.data, 1024)
 		if got != tt.mime || (tt.mime == "") == (msg == "") {
 			t.Errorf("%s: got %q %q", tt.name, got, msg)
+		}
+	}
+}
+
+// What rides along with the pixels does not reach the workspace.
+func TestAvatarDropsMetadata(t *testing.T) {
+	plain := encode(t, "jpeg", 8, 8)
+	// an APP1 Exif segment right after SOI, like a phone writes it
+	exif := append([]byte{0xff, 0xe1, 0x00, 0x16}, "Exif\x00\x00GPS-41.0N29.0E"...)
+	withExif := append(append(append([]byte{}, plain[:2]...), exif...), plain[2:]...)
+	withTail := append(encode(t, "png", 8, 8), "secret tail"...)
+	for name, data := range map[string][]byte{"jpeg exif": withExif, "png tail": withTail} {
+		typ, out, msg := checkAvatar(data, 1024)
+		if msg != "" || bytes.Contains(out, []byte("GPS")) || bytes.Contains(out, []byte("secret")) {
+			t.Fatalf("%s: %q %q", name, typ, msg)
+		}
+		if cfg, _, err := image.DecodeConfig(bytes.NewReader(out)); err != nil || cfg.Width != 8 {
+			t.Fatalf("%s: output does not decode: %v", name, err)
 		}
 	}
 }

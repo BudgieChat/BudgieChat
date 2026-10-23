@@ -121,6 +121,24 @@ func (s files) Reconcile(ctx context.Context) (int64, error) {
 	return ready, err
 }
 
+func (s files) Known(ctx context.Context, ids []int64) ([]int64, error) {
+	return query(ctx, s.rd(), scanInt, "SELECT id FROM files WHERE id IN (SELECT value FROM json_each(?))", list(ids))
+}
+
+func (s files) SkipIDs(ctx context.Context, top int64) error {
+	return s.atomic(ctx, func(s *Store) error {
+		res, err := s.wr().ExecContext(ctx, "UPDATE sqlite_sequence SET seq = max(seq, ?) WHERE name = 'files'", top)
+		if err != nil {
+			return err
+		}
+		// no sequence row before the first file
+		if n, _ := res.RowsAffected(); n == 0 {
+			_, err = s.wr().ExecContext(ctx, "INSERT INTO sqlite_sequence (name, seq) VALUES ('files', ?)", top)
+		}
+		return err
+	})
+}
+
 func (s files) Meta(ctx context.Context, ws, id int64) (model.FileMeta, error) {
 	var f model.FileMeta
 	err := s.rd().QueryRowContext(ctx, `SELECT f.name, f.mime, f.kind, f.uploader_id, m.channel_id, f.created_at

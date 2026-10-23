@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -123,8 +124,8 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 }
 
 // lookup finds a channel the user may see. Private channels and dms of others are errNotFound.
-func (h *Handler) lookup(ctx context.Context, s auth.Session, id int64) (model.ChannelAccess, error) {
-	in, err := h.st.Channels().Access(ctx, s.WorkspaceID, id, s.UserID)
+func lookup(ctx context.Context, st store.Store, s auth.Session, id int64) (model.ChannelAccess, error) {
+	in, err := st.Channels().Access(ctx, s.WorkspaceID, id, s.UserID)
 	if err == nil && in.Kind != "public" && !in.Member {
 		err = errNotFound
 	}
@@ -138,7 +139,7 @@ func (h *Handler) Join(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	in, err := h.lookup(r.Context(), s, id)
+	in, err := lookup(r.Context(), h.st, s, id)
 	if err == nil && in.Kind != "public" {
 		err = errNotFound
 	}
@@ -159,13 +160,20 @@ func (h *Handler) Join(w http.ResponseWriter, r *http.Request) {
 
 const dmFixed = "dm members are fixed; mute the dm instead"
 
+// errors a transaction returns to pick the answer
+var (
+	errDMFixed   = errors.New(dmFixed)
+	errNotMember = errors.New("not a member")
+	errNoUser    = errors.New("no such user")
+)
+
 func (h *Handler) Leave(w http.ResponseWriter, r *http.Request) {
 	s := auth.FromContext(r.Context())
 	id, ok := httpx.PathID(w, r, "id")
 	if !ok {
 		return
 	}
-	in, err := h.lookup(r.Context(), s, id)
+	in, err := lookup(r.Context(), h.st, s, id)
 	if err != nil {
 		fail(w, r, err)
 		return
@@ -178,8 +186,32 @@ func (h *Handler) Leave(w http.ResponseWriter, r *http.Request) {
 		fail(w, r, err)
 		return
 	}
+	h.hub.LeftChannel(s.UserID, id)
 	h.toMembers(r.Context(), event{Type: "member.left", ChannelID: id, UserID: s.UserID}, s.UserID)
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// Members lists who is in a channel, for anyone who can read it.
+func (h *Handler) Members(w http.ResponseWriter, r *http.Request) {
+	s := auth.FromContext(r.Context())
+	id, ok := httpx.PathID(w, r, "id")
+	if !ok {
+		return
+	}
+	_, err := lookup(r.Context(), h.st, s, id)
+	var ids []int64
+	if err == nil {
+		ids, err = h.st.Channels().MemberIDs(r.Context(), id)
+	}
+	if err != nil {
+		fail(w, r, err)
+		return
+	}
+	out := make([]string, len(ids)) // [] and not null when empty
+	for i, id := range ids {
+		out[i] = strconv.FormatInt(id, 10)
+	}
+	httpx.JSON(w, http.StatusOK, map[string]any{"user_ids": out})
 }
 
 // AddMember lets a member bring someone into the channel.
@@ -196,28 +228,37 @@ func (h *Handler) AddMember(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	in, err := h.lookup(ctx, s, id)
-	if err != nil {
-		fail(w, r, err)
-		return
-	}
+	// check and insert in one transaction, so a removal cannot land in between
+	err := h.st.Tx(ctx, func(tx store.Store) error {
+		in, err := lookup(ctx, tx, s, id)
+		switch {
+		case err != nil:
+			return err
+		case in.Kind == "dm":
+			return errDMFixed
+		case !in.Member:
+			return errNotMember
+		}
+		n, err := tx.Users().CountActive(ctx, s.WorkspaceID, []int64{int64(req.UserID)})
+		if err == nil && n == 0 {
+			err = errNoUser
+		}
+		if err != nil {
+			return err
+		}
+		return tx.Channels().AddMember(ctx, id, int64(req.UserID), "mentions")
+	})
 	switch {
-	case in.Kind == "dm":
+	case errors.Is(err, errDMFixed):
 		httpx.Error(w, http.StatusBadRequest, "dm_members_fixed", dmFixed)
 		return
-	case !in.Member:
+	case errors.Is(err, errNotMember):
 		httpx.Error(w, http.StatusForbidden, "not_a_member", "join the channel first")
 		return
-	}
-	n, err := h.st.Users().CountActive(ctx, s.WorkspaceID, []int64{int64(req.UserID)})
-	if err == nil && n == 0 {
+	case errors.Is(err, errNoUser):
 		httpx.Error(w, http.StatusBadRequest, "invalid_input", "no such user")
 		return
-	}
-	if err == nil {
-		err = h.st.Channels().AddMember(ctx, id, int64(req.UserID), "mentions")
-	}
-	if err != nil {
+	case err != nil:
 		fail(w, r, err)
 		return
 	}
@@ -236,7 +277,7 @@ func (h *Handler) RemoveMember(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	in, err := h.lookup(r.Context(), s, id)
+	in, err := lookup(r.Context(), h.st, s, id)
 	if err != nil {
 		fail(w, r, err)
 		return
@@ -253,6 +294,7 @@ func (h *Handler) RemoveMember(w http.ResponseWriter, r *http.Request) {
 		fail(w, r, err)
 		return
 	}
+	h.hub.LeftChannel(target, id)
 	h.toMembers(r.Context(), event{Type: "member.left", ChannelID: id, UserID: target}, target)
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -281,15 +323,22 @@ func (h *Handler) OpenDM(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
-	n, err := h.st.Users().CountActive(ctx, s.WorkspaceID, ids)
-	if err == nil && n != len(ids) {
-		httpx.Error(w, http.StatusBadRequest, "invalid_input", "some users do not exist or are deactivated")
-		return
-	}
 	var id int64
 	created := false
-	if err == nil {
-		id, created, err = h.st.Channels().OpenDM(ctx, s.WorkspaceID, key, s.UserID, ids)
+	// one transaction: someone deactivated meanwhile does not end up in the dm
+	err = h.st.Tx(ctx, func(tx store.Store) error {
+		n, err := tx.Users().CountActive(ctx, s.WorkspaceID, ids)
+		if err == nil && n != len(ids) {
+			err = errNoUser
+		}
+		if err == nil {
+			id, created, err = tx.Channels().OpenDM(ctx, s.WorkspaceID, key, s.UserID, ids)
+		}
+		return err
+	})
+	if errors.Is(err, errNoUser) {
+		httpx.Error(w, http.StatusBadRequest, "invalid_input", "some users do not exist or are deactivated")
+		return
 	}
 	var c model.Channel
 	if err == nil {

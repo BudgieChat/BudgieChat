@@ -4,9 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"os"
 	"slices"
 
+	"github.com/budgiechat/budgiechat/model"
 	"github.com/budgiechat/budgiechat/store"
 )
 
@@ -17,52 +17,53 @@ var (
 	ErrBadFiles = errors.New("file_ids must be your own uploads that are not used yet")
 )
 
-// An upload is two short transactions. Reserve takes the bytes from the quota
-// and opens an uploading row; confirm makes it ready with its real size, gives
-// the rest of the reservation back and moves the file in place.
-func confirm(ctx context.Context, st store.Store, d Disk, ws, id, reserved, size int64) error {
-	moved := false
-	err := st.Tx(ctx, func(tx store.Store) error {
-		if err := tx.Files().Ready(ctx, ws, id, reserved, size, Key(id)); err != nil {
-			return err
-		}
-		if err := d.move(id); err != nil {
-			return err
-		}
-		moved = true
-		return nil
-	})
-	// the stored file is ours only if move worked; when move refused a taken id,
-	// the file there belongs to another copy of the database
-	if err != nil && moved {
-		os.Remove(d.path(Key(id)))
+// An upload is two short transactions around the bytes. Reserve takes them
+// from the quota and opens an uploading row that says where they will be; the
+// tmp file goes to its storage; Ready makes the row ready with its real size
+// and gives the rest of the reservation back. A crash in between leaves an
+// uploading row, and cleanup frees it and its bytes.
+func reserve(ctx context.Context, st store.Store, stores Stores, ws, user int64, kind, name, mime string, size, quota int64) (model.StoredFile, Storage, error) {
+	where, to, err := stores.New(ws)
+	if err != nil {
+		return model.StoredFile{}, nil, err
+	}
+	f, err := st.Files().Reserve(ctx, ws, user, kind, name, mime, size, quota, where, to.NewKey)
+	return f, to, err
+}
+
+func confirm(ctx context.Context, st store.Store, to Storage, tmp string, f model.StoredFile, reserved, size int64) error {
+	// a failed Put stored nothing of ours: on disk a taken id belongs to
+	// another copy of the database
+	if err := to.Put(ctx, f.Key, tmp, size); err != nil {
+		return err
+	}
+	err := st.Files().Ready(ctx, f.WS, f.ID, reserved, size)
+	if err != nil {
+		to.Delete(context.WithoutCancel(ctx), f.Key)
 	}
 	if errors.Is(err, store.ErrNotFound) {
 		return errGone
-	}
-	if err == nil {
-		d.syncDir(id)
 	}
 	return err
 }
 
 // Save stores small data that is already in memory, like an avatar, as a ready
 // file, inside the quota.
-func Save(ctx context.Context, st store.Store, d Disk, ws, user int64, kind, name, mime string, data []byte, quota int64) (int64, error) {
+func Save(ctx context.Context, st store.Store, stores Stores, ws, user int64, kind, name, mime string, data []byte, quota int64) (int64, error) {
 	size := int64(len(data))
-	id, err := st.Files().Reserve(ctx, ws, user, kind, name, mime, size, quota)
+	f, to, err := reserve(ctx, st, stores, ws, user, kind, name, mime, size, quota)
 	if err != nil {
 		return 0, err
 	}
-	if _, err = d.writeTmp(id, bytes.NewReader(data)); err == nil {
-		err = confirm(ctx, st, d, ws, id, size, size)
+	if _, err = stores.Disk.writeTmp(f.ID, bytes.NewReader(data)); err == nil {
+		err = confirm(ctx, st, to, stores.Disk.tmp(f.ID), f, size, size)
 	}
+	stores.Disk.removeTmp(f.ID)
 	if err != nil {
-		os.Remove(d.tmp(id))                                        // confirm removed the stored file if it was ours
-		st.Files().Cancel(context.WithoutCancel(ctx), ws, id, size) // if this fails too, cleanup does it
+		st.Files().Cancel(context.WithoutCancel(ctx), ws, f.ID, size) // if this fails too, cleanup does it
 		return 0, err
 	}
-	return id, nil
+	return f.ID, nil
 }
 
 // Attach links uploads to a message inside its transaction: all of them or none.

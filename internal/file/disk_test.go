@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/budgiechat/budgiechat/model"
 )
 
 func TestKey(t *testing.T) {
@@ -28,7 +30,7 @@ func TestDisk(t *testing.T) {
 	if n, _ := d.size(); n != 0 {
 		t.Fatalf("size with only tmp: %d", n)
 	}
-	if err := d.move(7); err != nil {
+	if err := d.Put(t.Context(), Key(7), d.tmp(7), 5); err != nil {
 		t.Fatal(err)
 	}
 	b, err := os.ReadFile(filepath.Join(d.Dir, "07", "00", "7"))
@@ -39,11 +41,18 @@ func TestDisk(t *testing.T) {
 		t.Fatalf("size: %d", n)
 	}
 	d.writeTmp(8, strings.NewReader("x"))
-	d.Remove(7, 8, 9) // 9 never existed
+	on := func(id int64) model.StoredFile { return model.StoredFile{ID: id, Storage: "disk", Key: Key(id)} }
+	Stores{Disk: d}.Remove(t.Context(), on(7), on(8), on(9)) // 9 never existed
 	for _, p := range []string{d.path(Key(7)), d.tmp(8)} {
 		if _, err := os.Stat(p); !os.IsNotExist(err) {
 			t.Fatalf("%s still there", p)
 		}
+	}
+	if err := d.Delete(t.Context(), ""); err != nil {
+		t.Fatalf("empty key: %v", err)
+	}
+	if _, err := os.Stat(d.Dir); err != nil {
+		t.Fatalf("an empty key took the folder: %v", err)
 	}
 	if n, err := (Disk{Dir: filepath.Join(d.Dir, "missing")}).size(); err != nil || n != 0 {
 		t.Fatalf("missing dir: %d %v", n, err)

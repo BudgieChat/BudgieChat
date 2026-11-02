@@ -1,13 +1,8 @@
 package notify
 
-import (
-	"testing"
-	"time"
-)
+import "testing"
 
 func TestEligible(t *testing.T) {
-	now := time.Now()
-	later, earlier := now.Add(time.Hour), now.Add(-time.Hour)
 	channelMsg := Message{SenderID: 1}
 	dm := Message{SenderID: 1, DM: true}
 	reply := Message{SenderID: 1, Reply: true}
@@ -25,8 +20,6 @@ func TestEligible(t *testing.T) {
 		{"deactivated", dm, with(r("all"), func(x *Recipient) { x.Deactivated = true }), false},
 		{"muted channel, even with a mention", channelMsg, with(r("all"), func(x *Recipient) { x.Muted, x.Mentioned = true, true }), false},
 		{"muted dm", dm, with(r("all"), func(x *Recipient) { x.Muted = true }), false},
-		{"dnd now", dm, with(r("all"), func(x *Recipient) { x.DNDUntil = &later }), false},
-		{"dnd ended", dm, with(r("all"), func(x *Recipient) { x.DNDUntil = &earlier }), true},
 
 		{"dm, level all", dm, r("all"), true},
 		{"dm, level mentions", dm, r("mentions"), true},
@@ -44,7 +37,7 @@ func TestEligible(t *testing.T) {
 		{"channel, unknown level", channelMsg, r("loud"), false},
 	}
 	for _, tt := range tests {
-		if got := Eligible(tt.m, tt.r, now); got != tt.want {
+		if got := Eligible(tt.m, tt.r); got != tt.want {
 			t.Errorf("%s: got %v, want %v", tt.name, got, tt.want)
 		}
 	}

@@ -7,7 +7,6 @@ import (
 
 func TestDecide(t *testing.T) {
 	now := time.Now()
-	later, earlier := now.Add(time.Hour), now.Add(-time.Hour)
 	fresh := JobState{CreatedAt: now.Add(-time.Minute)}
 	with := func(f func(*JobState)) JobState { j := fresh; f(&j); return j }
 	ttl := 24 * time.Hour
@@ -22,8 +21,15 @@ func TestDecide(t *testing.T) {
 		{"read while still at the desk", with(func(j *JobState) { j.Read = true }), true, Drop},
 		{"message deleted", with(func(j *JobState) { j.Deleted = true }), false, Drop},
 		{"user deactivated", with(func(j *JobState) { j.Deactivated = true }), false, Drop},
-		{"dnd started", with(func(j *JobState) { j.DNDUntil = &later }), false, Drop},
-		{"dnd ended", with(func(j *JobState) { j.DNDUntil = &earlier }), false, Send},
+		{"plain dnd", with(func(j *JobState) { j.Quiet = Mute }), false, Drop},
+		{"quiet focus phase", with(func(j *JobState) { j.Quiet = Hush }), false, Hold},
+		{"quiet focus phase, at the desk", with(func(j *JobState) { j.Quiet = Hush }), true, Hold},
+		{"held, now a break", with(func(j *JobState) { j.Held = true }), false, Digest},
+		{"held, now a break, at the desk", with(func(j *JobState) { j.Held = true }), true, Digest},
+		{"held, focus turned into plain dnd", with(func(j *JobState) { j.Held, j.Quiet = true, Mute }), false, Digest},
+		{"urgent through plain dnd", with(func(j *JobState) { j.Urgent, j.Quiet = true, Mute }), false, Send},
+		{"urgent through focus, at the desk", with(func(j *JobState) { j.Urgent, j.Quiet = true, Hush }), true, Wait},
+		{"urgent but read", with(func(j *JobState) { j.Urgent, j.Read = true, true }), false, Drop},
 		{"older than the ttl", with(func(j *JobState) { j.CreatedAt = now.Add(-25 * time.Hour) }), false, Drop},
 		{"at the desk, not read", fresh, true, Wait},
 		{"away, not read", fresh, false, Send},

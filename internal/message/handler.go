@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	"github.com/budgiechat/budgiechat/internal/auth"
@@ -20,6 +21,7 @@ import (
 	"github.com/budgiechat/budgiechat/internal/notify"
 	"github.com/budgiechat/budgiechat/internal/realtime"
 	"github.com/budgiechat/budgiechat/internal/settings"
+	"github.com/budgiechat/budgiechat/model"
 	"github.com/budgiechat/budgiechat/store"
 )
 
@@ -27,7 +29,7 @@ type Handler struct {
 	st       store.Store
 	settings *settings.Store
 	hub      *realtime.Hub
-	disk     file.Disk
+	files    file.Stores
 	push     notify.Deliverer
 	license  *license.Store
 
@@ -37,13 +39,15 @@ type Handler struct {
 	// ponytail: one lock for the server; per workspace when hosted
 	pubMu sync.Mutex
 
+	urgent urgentLimit
+
 	// searches at a time: one can walk the whole FTS index, and with all 4 readers
 	// taken every read waits, the session lookup too
 	searching chan struct{}
 }
 
-func NewHandler(st store.Store, settings *settings.Store, hub *realtime.Hub, disk file.Disk, push notify.Deliverer, lic *license.Store) *Handler {
-	return &Handler{st: st, settings: settings, hub: hub, disk: disk, push: push, license: lic,
+func NewHandler(st store.Store, settings *settings.Store, hub *realtime.Hub, files file.Stores, push notify.Deliverer, lic *license.Store) *Handler {
+	return &Handler{st: st, settings: settings, hub: hub, files: files, push: push, license: lic,
 		searching: make(chan struct{}, 2)}
 }
 
@@ -94,6 +98,7 @@ func (h *Handler) Send(w http.ResponseWriter, r *http.Request) {
 		ParentID *httpx.ID       `json:"parent_id"`
 		FileIDs  []httpx.ID      `json:"file_ids"`
 		E2E      json.RawMessage `json:"e2e"` // an encrypted dm message; the body is then ""
+		Urgent   bool            `json:"urgent"`
 	}
 	if !httpx.Decode(w, r, &req) {
 		return
@@ -121,12 +126,24 @@ func (h *Handler) Send(w http.ResponseWriter, r *http.Request) {
 	if req.ParentID != nil {
 		rootID = int64(*req.ParentID)
 	}
-	m, rev, _, err := h.send(r.Context(), s, channelID, rootID, clientID, req.Body, fileIDs, env, httpx.HTTPS(r))
+	var booked time.Time // a retry of a sent message books nothing
+	if _, err := h.st.Messages().ByClientID(r.Context(), s.UserID, clientID); req.Urgent && err != nil {
+		booked = time.Now()
+		if wait := h.urgent.take(s.UserID, channelID, booked); wait > 0 {
+			w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(wait.Seconds()))))
+			httpx.Error(w, http.StatusTooManyRequests, "urgent_too_soon", "one urgent message every 5 minutes in a dm")
+			return
+		}
+	}
+	m, rev, _, err := h.send(r.Context(), s, channelID, rootID, clientID, req.Body, fileIDs, env, httpx.HTTPS(r), req.Urgent)
+	if !booked.IsZero() && (err != nil || rev == 0) {
+		h.urgent.undo(s.UserID, channelID, booked)
+	}
 	if errors.Is(err, errCannotWrite) {
 		h.cannotWrite(w, r, s, channelID)
 		return
 	}
-	if errors.Is(err, errBadParent) || errors.Is(err, errBadFiles) {
+	if errors.Is(err, errBadParent) || errors.Is(err, errBadFiles) || errors.Is(err, errUrgentNotDM) {
 		httpx.Error(w, http.StatusBadRequest, "invalid_input", err.Error())
 		return
 	}
@@ -231,6 +248,50 @@ func (h *Handler) List(w http.ResponseWriter, r *http.Request) {
 
 // Replies is GET /api/messages/{id}/replies?after=<message_id>&limit=100: the root and a page
 // of its replies, oldest first.
+// Get is GET /api/messages/{id}: one message with the names a notification
+// needs, for an app that got a push with only ids. channel is null when the
+// user can read the channel without being in it.
+func (h *Handler) Get(w http.ResponseWriter, r *http.Request) {
+	s := auth.FromContext(r.Context())
+	id, ok := httpx.PathID(w, r, "id")
+	if !ok {
+		return
+	}
+	ctx := r.Context()
+	m, err := h.st.Messages().Get(ctx, id)
+	if errors.Is(err, store.ErrNotFound) {
+		httpx.NotFound(w)
+		return
+	}
+	if err != nil {
+		httpx.Internal(w, r, err)
+		return
+	}
+	canRead, err := h.st.Channels().CanRead(ctx, s.WorkspaceID, m.ChannelID, s.UserID)
+	if err != nil {
+		httpx.Internal(w, r, err)
+		return
+	}
+	if !canRead {
+		httpx.NotFound(w)
+		return
+	}
+	var channel *model.Channel
+	if c, err := h.st.Channels().Get(ctx, s.UserID, m.ChannelID); err == nil {
+		channel = &c
+	} else if !errors.Is(err, store.ErrNotFound) {
+		httpx.Internal(w, r, err)
+		return
+	}
+	names, err := h.st.Users().Names(ctx, []int64{m.UserID})
+	if err != nil {
+		httpx.Internal(w, r, err)
+		return
+	}
+	h.hide(s.WorkspaceID, &m)
+	httpx.JSON(w, http.StatusOK, map[string]any{"message": m, "channel": channel, "sender_name": names[m.UserID]})
+}
+
 func (h *Handler) Replies(w http.ResponseWriter, r *http.Request) {
 	s := auth.FromContext(r.Context())
 	rootID, ok := httpx.PathID(w, r, "id")

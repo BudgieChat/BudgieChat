@@ -22,6 +22,9 @@ import (
 // EncryptedDMs is the feature of encrypted direct messages.
 const EncryptedDMs = "encrypted_dms"
 
+// FocusMode is the feature of do not disturb's focus cycle.
+const FocusMode = "focus_mode"
+
 // Grace is how long Pro stays on after a license ends, so a late payment does
 // not lock people out of their messages overnight.
 const Grace = 10 * 24 * time.Hour
@@ -79,6 +82,14 @@ func (s *Store) On(ws int64, feature string) bool {
 	l, ok := s.by[ws]
 	s.mu.RUnlock()
 	return ok && slices.Contains(l.Features, feature) && s.now().Before(l.ExpiresAt.Add(Grace))
+}
+
+// Focus is the Pro module's focus rule while the workspace has focus mode, nil otherwise.
+func (s *Store) Focus(ws int64) func(since, now time.Time) (quiet bool, until time.Time) {
+	if !s.On(ws, FocusMode) || s.pro == nil {
+		return nil
+	}
+	return s.pro.Focus
 }
 
 // Built says if this binary has the Pro module in it.

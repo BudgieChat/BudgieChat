@@ -3,6 +3,7 @@ package settings
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"sync"
 
@@ -47,7 +48,11 @@ func Load(ctx context.Context, st store.Store) (*Store, error) {
 
 // Get returns the value of key for the workspace. It panics on an unknown key or wrong type.
 func Get[T int | string](s *Store, ws int64, key string) T {
-	return s.value(ws, key).(T)
+	v, ok := s.value(ws, key).(T)
+	if !ok {
+		panic(fmt.Sprintf("settings: %q is not a %T setting", key, v))
+	}
+	return v
 }
 
 func (s *Store) value(ws int64, key string) any {

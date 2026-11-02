@@ -11,16 +11,33 @@ import (
 
 // User is what clients see.
 type User struct {
-	ID          int64      `json:"id,string"`
-	WorkspaceID int64      `json:"-"`
-	Email       string     `json:"email"`
-	DisplayName string     `json:"display_name"`
-	Role        string     `json:"role"`
-	DNDUntil    *time.Time `json:"dnd_until"`
-	Deactivated bool       `json:"deactivated"`
-	AvatarURL   *string    `json:"avatar_url"` // null: draw the initials. The url has the file id, so it never changes.
+	ID          int64   `json:"id,string"`
+	WorkspaceID int64   `json:"-"`
+	Email       string  `json:"email"`
+	DisplayName string  `json:"display_name"`
+	Role        string  `json:"role"`
+	DND         *DND    `json:"dnd"` // null: off
+	Deactivated bool    `json:"deactivated"`
+	AvatarURL   *string `json:"avatar_url"` // null: draw the initials. The url has the file id, so it never changes.
 	// Key is the current key pair, {"kid","box","sign"}; null for someone who never set a password since the upgrade
 	Key json.RawMessage `json:"key"`
+	Bot bool            `json:"bot,omitempty"` // budgie, which posts reminders
+}
+
+// DND is a user's do not disturb. Until nil means until they turn it off; a
+// past Until means it is over. Focus is the Pro cycle of quiet and open phases.
+type DND struct {
+	Since time.Time  `json:"since"`
+	Until *time.Time `json:"until"`
+	Focus bool       `json:"focus"`
+}
+
+// NewDND is the DND of the users columns; nil when since is null.
+func NewDND(since, until *time.Time, focus bool) *DND {
+	if since == nil {
+		return nil
+	}
+	return &DND{Since: *since, Until: until, Focus: focus}
 }
 
 // Login is what a login checks.
@@ -117,6 +134,7 @@ type PublicChannel struct {
 // ChannelAccess is what the channel endpoints check before they act.
 type ChannelAccess struct {
 	Kind      string
+	Name      string // "" for dms
 	CreatedBy int64
 	Member    bool
 	Encrypted bool
@@ -148,6 +166,22 @@ type Message struct {
 	// Null for plain ones. Locked: encrypted, but the workspace's Pro is off.
 	E2E    json.RawMessage `json:"e2e"`
 	Locked bool            `json:"locked,omitempty"`
+
+	// RefID is the message a budgie reminder is about
+	RefID *int64 `json:"ref_id,omitempty,string"`
+
+	// Call is a line the server writes about a call, see CallLine. Its body is empty
+	// and clients write the text.
+	Call json.RawMessage `json:"call,omitempty"`
+}
+
+// CallLine is what a message says about a call.
+type CallLine struct {
+	Event   string `json:"event"` // started or ended
+	By      int64  `json:"by,string"`
+	Seconds *int   `json:"seconds,omitempty"` // ended only
+	People  *int   `json:"people,omitempty"`  // ended only: how many different people joined
+	Missed  bool   `json:"missed,omitempty"`  // ended only: a dm of two that only the caller joined
 }
 
 // MessageKey is one member's copy of a message's key, sealed to their box key kid.
@@ -179,6 +213,23 @@ type FileMeta struct {
 	UploaderID       int64
 	ChannelID        *int64 // the channel of its message; nil until attached and for avatars
 	CreatedAt        time.Time
+	StoredFile
+}
+
+// StoredFile is where the bytes of a file are: Storage is disk or s3, Key the
+// path inside it (for s3 the bucket, then the object key).
+type StoredFile struct {
+	ID           int64
+	WS           int64
+	Storage, Key string
+	Size         int64
+}
+
+// StorageUse is how many ready files of a workspace one storage holds.
+type StorageUse struct {
+	Storage string `json:"storage"`
+	Files   int64  `json:"files"`
+	Bytes   int64  `json:"bytes"`
 }
 
 // Recipient is one member of the channel, as the message finds them.
@@ -186,7 +237,7 @@ type Recipient struct {
 	UserID      int64
 	Deactivated bool
 	Muted       bool
-	DNDUntil    *time.Time
+	DND         *DND
 	NotifyLevel string // all, mentions or none
 	Follows     bool   // follows the thread of a reply
 	Mentioned   bool   // has a mention row: @them, @channel, or @here while online
@@ -195,10 +246,30 @@ type Recipient struct {
 // JobKey is one push job: a user and a channel, or a thread when RootID is set.
 type JobKey struct{ UserID, ChannelID, RootID int64 }
 
+// Reminder is one a user set for themselves on a message. The message's
+// channel is not in it: the client asks GET /api/messages/{id}, which checks access.
+type Reminder struct {
+	ID        int64      `json:"id,string"`
+	MessageID int64      `json:"message_id,string"`
+	RemindAt  time.Time  `json:"remind_at"`
+	State     string     `json:"state"` // pending, sent or done
+	SentAt    *time.Time `json:"sent_at"`
+	DoneAt    *time.Time `json:"done_at"`
+	CreatedAt time.Time  `json:"created_at"`
+}
+
+// DueReminder is a pending reminder whose time came.
+type DueReminder struct {
+	ID, UserID, MessageID, WS int64
+	Deactivated               bool
+}
+
 // Job is a pending notification to add or bump.
 type Job struct {
 	UserID, ChannelID, RootID, MessageID int64
 	RunAt                                time.Time
+	Urgent                               bool // a "notify anyway" dm
+	Held                                 bool // focus mode keeps it for the next break
 }
 
 // DueJob is a job whose time came, with what the worker needs to decide and push.
@@ -208,9 +279,8 @@ type DueJob struct {
 	CreatedAt                            time.Time
 	WS                                   int64
 	Read, Deleted, Deactivated           bool
-	DNDUntil                             *time.Time
-	DM, Encrypted                        bool
-	ChannelName, SenderName, Body        string
+	Urgent, Held                         bool
+	DND                                  *DND
 }
 
 // Token is the push token of one mobile session.

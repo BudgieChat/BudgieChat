@@ -16,6 +16,7 @@ import (
 	"github.com/budgiechat/budgiechat/internal/file"
 	"github.com/budgiechat/budgiechat/internal/httpx"
 	"github.com/budgiechat/budgiechat/internal/settings"
+	"github.com/budgiechat/budgiechat/model"
 	"github.com/budgiechat/budgiechat/store"
 )
 
@@ -102,7 +103,7 @@ func (h *Handler) PutAvatar(w http.ResponseWriter, r *http.Request) {
 
 	ctx := r.Context()
 	quota := int64(settings.Get[int](h.settings, s.WorkspaceID, "storage.quota_gb")) << 30
-	id, err := file.Save(ctx, h.st, h.disk, s.WorkspaceID, s.UserID, "avatar", "avatar", typ, data, quota)
+	id, err := file.Save(ctx, h.st, h.files, s.WorkspaceID, s.UserID, "avatar", "avatar", typ, data, quota)
 	if errors.Is(err, file.ErrQuota) {
 		httpx.Error(w, http.StatusRequestEntityTooLarge, "quota_exceeded", "the workspace has no room for this file")
 		return
@@ -113,8 +114,8 @@ func (h *Handler) PutAvatar(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := h.setAvatar(ctx, s, &id); err != nil {
 		// the new file is not used; drop it
-		h.st.Files().Free(context.WithoutCancel(ctx), id)
-		h.disk.Remove(id)
+		freed, _ := h.st.Files().Free(context.WithoutCancel(ctx), id)
+		h.files.Remove(ctx, freed...)
 		httpx.Internal(w, r, err)
 		return
 	}
@@ -133,7 +134,7 @@ func (h *Handler) DeleteAvatar(w http.ResponseWriter, r *http.Request) {
 // setAvatar points the user at a new avatar (nil for none), deletes the old file
 // and tells the workspace. Two changes at once wait on the user row.
 func (h *Handler) setAvatar(ctx context.Context, s auth.Session, id *int64) error {
-	var old []int64
+	var old []model.StoredFile
 	err := h.st.Tx(ctx, func(tx store.Store) error {
 		prev, err := tx.Users().AvatarID(ctx, s.UserID)
 		if err != nil {
@@ -151,7 +152,7 @@ func (h *Handler) setAvatar(ctx context.Context, s auth.Session, id *int64) erro
 	if err != nil {
 		return err
 	}
-	h.disk.Remove(old...)
+	h.files.Remove(ctx, old...)
 	h.updated(ctx, s.WorkspaceID, s.UserID)
 	return nil
 }

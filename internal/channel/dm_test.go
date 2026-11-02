@@ -21,7 +21,7 @@ func TestDMKey(t *testing.T) {
 		{5, []int64{1, 2, 3}, 3, "", nil}, // four people with me
 	}
 	for _, tt := range tests {
-		key, ids, err := dmKey(tt.me, tt.others, tt.max)
+		key, ids, err := DMKey(tt.me, tt.others, tt.max)
 		if tt.key == "" {
 			if err == nil {
 				t.Errorf("%v: want error, got %q", tt.others, key)

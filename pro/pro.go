@@ -37,6 +37,10 @@ type Pro interface {
 	// check the signature: clients do, it cannot forge one anyway.
 	Check(env []byte, sender int64, kids map[int64]int64) (stored string, keys []model.MessageKey, err error)
 
+	// Focus is focus mode's rule for a do not disturb that began at since:
+	// quiet says notifications wait at now, until is when this phase ends.
+	Focus(since, now time.Time) (quiet bool, until time.Time)
+
 	// Routes are the module's endpoints by mux pattern, like "POST /api/x/{id}".
 	// The server puts each behind its login check.
 	Routes(h Host) map[string]http.HandlerFunc

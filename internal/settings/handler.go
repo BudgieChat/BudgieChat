@@ -12,12 +12,13 @@ import (
 )
 
 type item struct {
-	Key     string   `json:"key"`
-	Value   any      `json:"value"`
-	Default any      `json:"default"`
-	Min     *int     `json:"min,omitempty"`
-	Max     *int     `json:"max,omitempty"`
-	Enum    []string `json:"enum,omitempty"`
+	Key     string `json:"key"`
+	Value   any    `json:"value"`
+	Default any    `json:"default"`
+	Min     *int   `json:"min,omitempty"`
+	Max     *int   `json:"max,omitempty"`
+	Secret  bool   `json:"secret,omitempty"` // value is "" and set says whether there is one
+	Set     bool   `json:"set,omitempty"`
 }
 
 // HandleList is GET /api/admin/settings: every key with its value, default and bounds.
@@ -26,9 +27,9 @@ func (s *Store) HandleList(w http.ResponseWriter, r *http.Request) {
 	var items []item
 	for _, key := range slices.Sorted(maps.Keys(Registry)) {
 		d := Registry[key]
-		it := item{Key: key, Value: s.value(ws, key), Default: d.Default, Enum: d.Enum}
-		if _, ok := d.Default.(int); ok {
-			it.Min, it.Max = &d.Min, &d.Max
+		it := item{Key: key, Value: s.value(ws, key), Default: d.Default, Min: &d.Min, Max: &d.Max, Secret: d.Secret}
+		if d.Secret {
+			it.Set, it.Value = it.Value != d.Default, d.Default
 		}
 		items = append(items, it)
 	}

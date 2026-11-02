@@ -157,10 +157,48 @@ func TestEncryptedDM(t *testing.T) {
 			t.Fatal("no update of the root")
 		}
 	}
-	// read only means no reactions either
+	// an encrypted message stays shut: no reactions, and no plain text over it
 	locked := page["messages"].([]any)[1].(map[string]any)["id"].(string)
 	if code, out := call(t, srv, "PUT", "/api/messages/"+locked+"/reactions/x", bob, nil); code != 403 || out["error"] != "license_required" {
 		t.Fatalf("react without license: %d %v", code, out)
+	}
+	if code, out := call(t, srv, "PATCH", "/api/messages/"+locked, admin, map[string]any{"body": "over it"}); code != 403 || out["error"] != "license_required" {
+		t.Fatalf("plain edit of a locked message: %d %v", code, out)
+	}
+	// the dm goes on in plain text, reactions and edits too
+	code, plain := call(t, srv, "POST", path, bob, map[string]any{"client_id": clientID(), "body": "still here"})
+	if code != 201 || plain["body"] != "still here" || plain["e2e"] != nil {
+		t.Fatalf("plain without license: %d %v", code, plain)
+	}
+	plainID := plain["id"].(string)
+	if code, out := call(t, srv, "PUT", "/api/messages/"+plainID+"/reactions/x", admin, nil); code != 200 && code != 204 {
+		t.Fatalf("react to plain: %d %v", code, out)
+	}
+	if code, out := call(t, srv, "PATCH", "/api/messages/"+plainID, bob, map[string]any{"body": "still"}); code != 200 {
+		t.Fatalf("edit plain: %d %v", code, out)
+	}
+
+	// the license back: old messages open, plain stops, the plain one stays plain
+	_, me := call(t, srv, "GET", "/api/me", admin, nil)
+	uid := me["workspace"].(map[string]any)["uid"].(string)
+	if code, _ := call(t, srv, "PUT", "/api/admin/license", admin, map[string]any{"license": "ok|" + uid + "|2099-01-01T00:00:00Z"}); code != 200 {
+		t.Fatalf("license back: %d", code)
+	}
+	if code, out := call(t, srv, "POST", path, bob, map[string]any{"client_id": clientID(), "body": "plain again"}); code != 409 || out["error"] != "dm_encrypted" {
+		t.Fatalf("plain with license back: %d %v", code, out)
+	}
+	if code, out := call(t, srv, "POST", path, admin, map[string]any{"client_id": clientID(), "e2e": env(ak, members)}); code != 201 || out["e2e"] == nil {
+		t.Fatalf("encrypted with license back: %d %v", code, out)
+	}
+	_, page = call(t, srv, "GET", path, bob, nil)
+	for _, v := range page["messages"].([]any) {
+		m := v.(map[string]any)
+		switch {
+		case m["id"] == locked && (m["e2e"] == nil || m["locked"] != nil):
+			t.Fatalf("not open again: %v", m)
+		case m["id"] == plainID && (m["e2e"] != nil || m["body"] != "still"):
+			t.Fatalf("plain one changed: %v", m)
+		}
 	}
 }
 

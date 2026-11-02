@@ -194,32 +194,3 @@ func (tooManyMarks) Transform(p *ast.Paragraph, r text.Reader, _ parser.Context)
 	n.SetLines(p.Lines())
 	p.Parent().ReplaceChild(p.Parent(), p, n)
 }
-
-// PlainText is the text of a tree without marks, for push notifications.
-// names maps user ids to display names; blocks end with a new line.
-func PlainText(nodes []Node, names map[string]string) string {
-	var b strings.Builder
-	var walk func([]Node)
-	walk = func(nodes []Node) {
-		for _, n := range nodes {
-			switch n.T {
-			case "mention":
-				if name, ok := names[n.V]; ok {
-					b.WriteString("@" + name)
-				} else {
-					b.WriteString("@" + n.V)
-				}
-			case "br":
-				b.WriteString("\n")
-			default:
-				b.WriteString(n.V)
-				walk(n.C)
-			}
-			if (n.T == "p" || n.T == "pre" || n.T == "li") && !strings.HasSuffix(b.String(), "\n") {
-				b.WriteString("\n")
-			}
-		}
-	}
-	walk(nodes)
-	return strings.TrimSpace(b.String())
-}

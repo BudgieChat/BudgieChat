@@ -33,7 +33,7 @@ func TestDecode(t *testing.T) {
 	}
 	rec = httptest.NewRecorder()
 	big := `{"A":1,"pad":"` + strings.Repeat("x", maxBody) + `"}`
-	if Decode(rec, httptest.NewRequest("POST", "/", strings.NewReader(big)), &v) || rec.Code != 400 {
+	if Decode(rec, httptest.NewRequest("POST", "/", strings.NewReader(big)), &v) || rec.Code != 413 {
 		t.Fatal("a body over 1 MB passed")
 	}
 }
@@ -149,5 +149,19 @@ func TestHTTPS(t *testing.T) {
 		if got := HTTPS(r); got != want {
 			t.Errorf("%s: %v", remote, got)
 		}
+	}
+}
+
+func TestHidden(t *testing.T) {
+	for s, hidden := range map[string]bool{
+		"Ada": false, "Ada 👩‍💻": false, "🏴󠁧󠁢󠁳󠁣󠁴󠁿": false, "ş": false,
+		"a\u202eb": true, "a\u200bb": true, "a\u2066b": true, "\ufeff": true, "a\x00": true, "a\tb": true,
+	} {
+		if got := strings.ContainsFunc(s, Hidden); got != hidden {
+			t.Errorf("%q: hidden %v", s, got)
+		}
+	}
+	if !Blank(" \u200d ") || Blank("a") {
+		t.Error("blank")
 	}
 }

@@ -123,7 +123,10 @@ func (s *RelayServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var m Message
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&m); err != nil || !relayable(m) {
+	// unknown fields too: a server that still sends title or body is told so
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&m); err != nil || !relayable(m) {
 		http.Error(w, "bad push", http.StatusBadRequest)
 		return
 	}
@@ -221,9 +224,17 @@ func relayable(m Message) bool {
 	if uid := m.Data["workspace"]; len(uid) != 32 || strings.Trim(uid, "0123456789abcdef") != "" {
 		return false
 	}
-	for k := range m.Data {
+	for k, v := range m.Data {
 		switch k {
 		case "workspace", "channel_id", "message_id", "root_id":
+		case "kind":
+			if v != "digest" {
+				return false
+			}
+		case "count":
+			if v == "" || len(v) > 6 || strings.Trim(v, "0123456789") != "" {
+				return false
+			}
 		default:
 			return false // no aps, clear, title or other reserved keys
 		}

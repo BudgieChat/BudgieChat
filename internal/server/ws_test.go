@@ -160,13 +160,23 @@ func TestSocketNeedsAuthAndSameOrigin(t *testing.T) {
 	if _, resp, err := websocket.Dial(ctx, u, nil); err == nil || resp.StatusCode != 401 {
 		t.Fatalf("no token: %v", err)
 	}
+	// a page on another site could only bring the cookie
 	_, resp, err := websocket.Dial(ctx, u, &websocket.DialOptions{HTTPHeader: http.Header{
-		"Authorization": {"Bearer " + admin},
-		"Origin":        {"https://evil.example"},
+		"Cookie": {"budgie_session=" + admin},
+		"Origin": {"https://evil.example"},
 	}})
 	if err == nil || resp.StatusCode != 403 {
 		t.Fatalf("other origin: %v", err)
 	}
+	// a bearer token cannot come from a browser page, so an app's Origin does not matter
+	c, _, err := websocket.Dial(ctx, u, &websocket.DialOptions{HTTPHeader: http.Header{
+		"Authorization": {"Bearer " + admin},
+		"Origin":        {"https://proxy.example"},
+	}})
+	if err != nil {
+		t.Fatalf("app behind another host: %v", err)
+	}
+	c.CloseNow()
 }
 
 func TestPresenceOverSocket(t *testing.T) {
@@ -304,7 +314,7 @@ func TestNotifyRouting(t *testing.T) {
 	}
 
 	// do not disturb: no job at all
-	db.DB().ExecContext(t.Context(), "UPDATE users SET dnd_until = ?1 WHERE id = ?2", time.Now().Add(time.Hour), carolID)
+	db.DB().ExecContext(t.Context(), "UPDATE users SET dnd_since = ?1, dnd_until = ?2 WHERE id = ?3", time.Now(), time.Now().Add(time.Hour), carolID)
 	db.DB().ExecContext(t.Context(), "DELETE FROM notify_jobs")
 	send(t, srv, admin, general, "<@"+carolID+"> again")
 	if j := jobOf(carolID, general); j != nil {

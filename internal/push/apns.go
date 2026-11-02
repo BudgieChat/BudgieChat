@@ -55,8 +55,8 @@ func ParseP8(b []byte) (*ecdsa.PrivateKey, error) {
 	return ec, nil
 }
 
-// token is the provider JWT. Apple wants a new one at most hourly and refuses
-// one older than an hour, so it is made again after 50 minutes.
+// token is the provider JWT. Apple refuses one made again sooner than 20
+// minutes and one older than an hour, so it is made again after 50 minutes.
 func (a *APNs) token(now time.Time) (string, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -91,7 +91,9 @@ func (a *APNs) Send(ctx context.Context, m Message) error {
 		aps["alert"] = map[string]string{"title": "", "body": ""}
 		aps["mutable-content"] = 1
 	} else {
-		aps["alert"] = map[string]string{"title": m.Title, "body": m.Body}
+		// no text leaves the server: the extension fetches the message and writes
+		// the notification, this shows only when it cannot
+		aps["alert"] = map[string]string{"title": "", "body": "New message"}
 		aps["sound"] = "default"
 		aps["mutable-content"] = 1
 	}

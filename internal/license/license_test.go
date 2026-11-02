@@ -31,6 +31,8 @@ func (fakePro) Verify(file []byte, uid string) (pro.License, error) {
 
 func (fakePro) Routes(pro.Host) map[string]http.HandlerFunc { return nil }
 
+func (fakePro) Focus(since, now time.Time) (bool, time.Time) { return true, now.Add(time.Minute) }
+
 func (fakePro) Check([]byte, int64, map[int64]int64) (string, []model.MessageKey, error) {
 	return "", nil, nil
 }

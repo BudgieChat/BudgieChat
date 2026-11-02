@@ -93,8 +93,12 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusBadRequest, "invalid_input", "kind must be public or private")
 		return
 	}
-	if name == "" || utf8.RuneCountInString(name) > 80 {
+	if httpx.Blank(name) || utf8.RuneCountInString(name) > 80 {
 		httpx.Error(w, http.StatusBadRequest, "invalid_input", "name must be 1 to 80 characters")
+		return
+	}
+	if strings.ContainsFunc(name, httpx.Hidden) {
+		httpx.Error(w, http.StatusBadRequest, "invalid_input", "name has characters that cannot be seen")
 		return
 	}
 
@@ -316,7 +320,7 @@ func (h *Handler) OpenDM(w http.ResponseWriter, r *http.Request) {
 	for i, id := range req.UserIDs {
 		others[i] = int64(id)
 	}
-	key, ids, err := dmKey(s.UserID, others, settings.Get[int](h.settings, s.WorkspaceID, "dm.max_members"))
+	key, ids, err := DMKey(s.UserID, others, settings.Get[int](h.settings, s.WorkspaceID, "dm.max_members"))
 	if err != nil {
 		httpx.Error(w, http.StatusBadRequest, "invalid_input", err.Error())
 		return

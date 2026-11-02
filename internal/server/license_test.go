@@ -22,7 +22,15 @@ func (fakePro) Verify(file []byte, uid string) (pro.License, error) {
 		return pro.License{}, errors.New("not a license for this workspace")
 	}
 	end, _ := time.Parse(time.RFC3339, p[2])
-	return pro.License{Workspace: uid, Plan: "pro", Features: []string{"encrypted_dms"}, ExpiresAt: end}, nil
+	return pro.License{Workspace: uid, Plan: "pro", Features: []string{"encrypted_dms", "focus_mode"}, ExpiresAt: end}, nil
+}
+
+// Focus is quiet for the first hour of dnd, then a break for an hour.
+func (fakePro) Focus(since, now time.Time) (bool, time.Time) {
+	if now.Sub(since) < time.Hour {
+		return true, since.Add(time.Hour)
+	}
+	return false, since.Add(2 * time.Hour)
 }
 
 // Routes gives one endpoint to read and one to write.

@@ -25,6 +25,35 @@ func send(t *testing.T, srv *httptest.Server, token, channel, body string) map[s
 	return out
 }
 
+// An app that got a push with only ids gets the message and the names here.
+func TestGetMessage(t *testing.T) {
+	t.Parallel()
+	srv, _ := newServer(t)
+	admin := setup(t, srv)
+	bob, _ := join(t, srv, admin, "bob@example.com")
+	secret := createChannel(t, srv, admin, "secret", "private")
+	news := createChannel(t, srv, admin, "news", "public")
+	hidden := send(t, srv, admin, secret, "the plan")["id"].(string)
+	open := send(t, srv, admin, news, "hello")["id"].(string)
+
+	code, out := call(t, srv, "GET", "/api/messages/"+hidden, admin, nil)
+	if code != 200 || out["message"].(map[string]any)["body"] != "the plan" || out["sender_name"] != "Ada" ||
+		out["channel"].(map[string]any)["name"] != "secret" || out["channel"].(map[string]any)["kind"] != "private" {
+		t.Fatalf("member: %d %v", code, out)
+	}
+	if code, out := call(t, srv, "GET", "/api/messages/"+hidden, bob, nil); code != 404 || out["error"] != "not_found" {
+		t.Errorf("private channel he is not in: %d %v", code, out)
+	}
+	// a public channel reads without joining; there is no channel row for him
+	if code, out := call(t, srv, "GET", "/api/messages/"+open, bob, nil); code != 200 || out["channel"] != nil ||
+		out["message"].(map[string]any)["body"] != "hello" {
+		t.Errorf("public channel: %d %v", code, out)
+	}
+	if code, _ := call(t, srv, "GET", "/api/messages/999999", admin, nil); code != 404 {
+		t.Errorf("no such message: %d", code)
+	}
+}
+
 func TestSendAndList(t *testing.T) {
 	t.Parallel()
 	srv, _ := newServer(t)

@@ -11,18 +11,20 @@ func TestPatchMe(t *testing.T) {
 	bob, _ := join(t, srv, admin, "bob@example.com")
 	bobWS := dial(t, srv, bob)
 
-	code, me := call(t, srv, "PATCH", "/api/me", admin, map[string]any{"display_name": "  Ada L.  ", "dnd_until": "2030-01-02T03:04:05Z"})
-	if code != 200 || me["display_name"] != "Ada L." || me["dnd_until"] != "2030-01-02T03:04:05Z" || me["limits"] == nil {
+	code, me := call(t, srv, "PATCH", "/api/me", admin, map[string]any{"display_name": "  Ada L.  ", "dnd": map[string]any{"until": "2030-01-02T03:04:05Z"}})
+	if dnd, _ := me["dnd"].(map[string]any); code != 200 || me["display_name"] != "Ada L." || dnd["until"] != "2030-01-02T03:04:05Z" ||
+		dnd["focus"] != false || me["limits"] == nil {
 		t.Fatalf("patch: %d %v", code, me)
 	}
 	if e := next(t, bobWS); e["type"] != "user.updated" || e["user"].(map[string]any)["display_name"] != "Ada L." {
 		t.Fatalf("event: %v", e)
 	}
 	// a missing field stays; null ends dnd
-	if _, me := call(t, srv, "PATCH", "/api/me", admin, map[string]any{"dnd_until": nil}); me["dnd_until"] != nil || me["display_name"] != "Ada L." {
+	if _, me := call(t, srv, "PATCH", "/api/me", admin, map[string]any{"dnd": nil}); me["dnd"] != nil || me["display_name"] != "Ada L." {
 		t.Fatalf("clear dnd: %v", me)
 	}
-	for _, body := range []map[string]any{{"display_name": " "}, {"dnd_until": "tomorrow"}} {
+	for _, body := range []map[string]any{{"display_name": " "}, {"dnd": map[string]any{"until": "tomorrow"}},
+		{"dnd": map[string]any{"until": "2001-01-01T00:00:00Z"}}, {"dnd": "soon"}} {
 		if code, _ := call(t, srv, "PATCH", "/api/me", admin, body); code != 400 {
 			t.Fatalf("%v: %d", body, code)
 		}

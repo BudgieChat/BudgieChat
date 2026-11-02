@@ -7,6 +7,7 @@ import (
 
 	"database/sql"
 	"errors"
+	"sync/atomic"
 
 	"github.com/budgiechat/budgiechat/internal/store/sqlite"
 	"github.com/budgiechat/budgiechat/internal/testdb"
@@ -120,8 +121,8 @@ func TestAwayPushAfterDebounce(t *testing.T) {
 		t.Fatalf("state %s, pushes %d", x.state(), len(x.sent))
 	}
 	p := x.sent[0]
-	if p.MessageID != x.msgID || p.SenderName != "Admin" || p.ChannelName != "general" || p.Body != "lunch?" ||
-		p.Count != 1 || len(p.Tokens) != 1 || p.Tokens[0].Value != "apns-token" || p.Tokens[0].Platform != "ios" {
+	if p.MessageID != x.msgID ||
+		len(p.Tokens) != 1 || p.Tokens[0].Value != "apns-token" || p.Tokens[0].Platform != "ios" {
 		t.Fatalf("push: %+v", p)
 	}
 }
@@ -181,5 +182,30 @@ func TestRunSendsDueJobs(t *testing.T) {
 	x.w.Run(ctx) // one tick a second
 	if x.state() != "pushed" || len(x.sent) != 1 {
 		t.Fatalf("state %s, pushes %d", x.state(), len(x.sent))
+	}
+}
+
+type fakeReminders struct{ fired, dropped atomic.Int32 }
+
+func (f *fakeReminders) FireDue(context.Context) error {
+	f.fired.Add(1)
+	return errors.New("boom") // logged, the loop goes on
+}
+
+func (f *fakeReminders) DropOldReminders(context.Context) error {
+	f.dropped.Add(1)
+	return errors.New("boom")
+}
+
+func TestRunFiresReminders(t *testing.T) {
+	t.Parallel()
+	x := newWorld(t)
+	r := &fakeReminders{}
+	x.w.Reminders = r
+	ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+	defer cancel()
+	x.w.Run(ctx)
+	if r.fired.Load() != 2 || r.dropped.Load() != 1 {
+		t.Fatalf("fired %d, dropped %d", r.fired.Load(), r.dropped.Load())
 	}
 }

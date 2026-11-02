@@ -46,7 +46,7 @@ func TestRelay(t *testing.T) {
 		return Message{Platform: platform, Token: token, Data: map[string]string{"workspace": uid}, RelaySecret: secret}
 	}
 
-	m := Message{Platform: "ios", Token: "abc", Title: "#general", Body: "Ada: hi", Badge: 2, Collapse: "c:4",
+	m := Message{Platform: "ios", Token: "abc", Badge: 2, Collapse: "c:4",
 		Data: map[string]string{"workspace": uidA, "channel_id": "4"}, RelaySecret: secretA}
 	if err := relay.Send(ctx, m); err != nil {
 		t.Fatal(err)
@@ -146,6 +146,8 @@ func TestRelay(t *testing.T) {
 		{Platform: "ios", Token: "abc"},
 		{Platform: "ios", Token: "abc", Data: map[string]string{"workspace": strings.Repeat("A", 32)}},
 		{Platform: "ios", Token: "abc", Data: map[string]string{"workspace": "abc"}},
+		{Platform: "ios", Token: "abc", Data: map[string]string{"workspace": uidA, "kind": "alert"}},
+		{Platform: "ios", Token: "abc", Data: map[string]string{"workspace": uidA, "kind": "digest", "count": "5 new"}},
 	} {
 		b, _ := json.Marshal(bad)
 		req := httptest.NewRequest("POST", "/v1/push", strings.NewReader(string(b)))
@@ -155,6 +157,17 @@ func TestRelay(t *testing.T) {
 		if rec.Code != 400 {
 			t.Fatalf("%+v: %d", bad, rec.Code)
 		}
+	}
+	if !relayable(Message{Platform: "ios", Token: "abc", Data: map[string]string{"workspace": uidA, "kind": "digest", "count": "12"}}) {
+		t.Fatal("a digest is not relayable")
+	}
+	// a server that still sends the text is refused: pushes carry only ids
+	req = httptest.NewRequest("POST", "/v1/push", strings.NewReader(`{"platform":"ios","token":"abc","title":"#general","body":"Ada: hi","data":{"workspace":"`+uidA+`"}}`))
+	req.Header.Set("Authorization", "Bearer "+secretA)
+	rec = httptest.NewRecorder()
+	rs.ServeHTTP(rec, req)
+	if rec.Code != 400 {
+		t.Fatalf("push with text: %d", rec.Code)
 	}
 }
 

@@ -104,7 +104,7 @@ func TestAPNs(t *testing.T) {
 	a := &APNs{Host: srv.URL, Topic: "com.budgiechat.budgie", KeyID: "KEY1", TeamID: "TEAM1", Key: key, Client: srv.Client()}
 	ctx := context.Background()
 
-	err := a.Send(ctx, Message{Platform: "ios", Token: "abc", Title: "#general", Body: "Ada: hi", Badge: 3, Collapse: "c:4",
+	err := a.Send(ctx, Message{Platform: "ios", Token: "abc", Badge: 3, Collapse: "c:4",
 		Data: map[string]string{"channel_id": "4"}})
 	if err != nil {
 		t.Fatal(err)
@@ -119,7 +119,8 @@ func TestAPNs(t *testing.T) {
 		t.Fatalf("claims: %v", claims)
 	}
 	aps := g.body["aps"].(map[string]any)
-	if aps["badge"] != 3.0 || aps["thread-id"] != "c:4" || aps["alert"].(map[string]any)["body"] != "Ada: hi" || g.body["channel_id"] != "4" {
+	if aps["badge"] != 3.0 || aps["thread-id"] != "c:4" || aps["alert"].(map[string]any)["body"] != "New message" ||
+		aps["mutable-content"] != 1.0 || g.body["channel_id"] != "4" {
 		t.Fatalf("payload: %v", g.body)
 	}
 
@@ -183,14 +184,14 @@ func TestFCM(t *testing.T) {
 	f := &FCM{Host: srv.URL, ProjectID: "budgie", Tokens: oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "secret"}), Client: srv.Client()}
 	ctx := context.Background()
 
-	if err := f.Send(ctx, Message{Platform: "android", Token: "abc", Title: "Ada", Body: "hi", Badge: 2, Collapse: "c:4", Data: map[string]string{"channel_id": "4"}}); err != nil {
+	if err := f.Send(ctx, Message{Platform: "android", Token: "abc", Badge: 2, Collapse: "c:4", Data: map[string]string{"channel_id": "4"}}); err != nil {
 		t.Fatal(err)
 	}
 	g := <-reqs
 	msg := g.body["message"].(map[string]any)
 	data := msg["data"].(map[string]any)
 	if g.r.URL.Path != "/v1/projects/budgie/messages:send" || g.r.Header.Get("Authorization") != "Bearer secret" ||
-		data["tag"] != "c:4" || data["badge"] != "2" || data["channel_id"] != "4" || data["clear"] != nil ||
+		data["tag"] != "c:4" || data["badge"] != "2" || data["channel_id"] != "4" || data["clear"] != nil || len(data) != 3 ||
 		msg["android"].(map[string]any)["priority"] != "HIGH" || msg["notification"] != nil {
 		t.Fatalf("request: %s %v", g.r.URL.Path, g.body)
 	}

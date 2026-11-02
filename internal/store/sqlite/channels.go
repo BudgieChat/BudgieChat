@@ -129,8 +129,8 @@ func (s channels) MemberIDs(ctx context.Context, channelID int64) ([]int64, erro
 func (s channels) Access(ctx context.Context, ws, channelID, userID int64) (model.ChannelAccess, error) {
 	var a model.ChannelAccess
 	err := s.rd().QueryRowContext(ctx, `SELECT c.kind, c.created_by,
-		EXISTS (SELECT 1 FROM channel_members m WHERE m.channel_id = c.id AND m.user_id = ?3), c.encrypted
-		FROM channels c WHERE c.id = ?1 AND c.workspace_id = ?2`, channelID, ws, userID).Scan(&a.Kind, &a.CreatedBy, &a.Member, &a.Encrypted)
+		EXISTS (SELECT 1 FROM channel_members m WHERE m.channel_id = c.id AND m.user_id = ?3), c.encrypted, coalesce(c.name, '')
+		FROM channels c WHERE c.id = ?1 AND c.workspace_id = ?2`, channelID, ws, userID).Scan(&a.Kind, &a.CreatedBy, &a.Member, &a.Encrypted, &a.Name)
 	return a, fail(err)
 }
 
@@ -171,7 +171,9 @@ func (s channels) CanRead(ctx context.Context, ws, channelID, userID int64) (boo
 func (s channels) CanWrite(ctx context.Context, ws, channelID, userID int64) (bool, error) {
 	var ok bool
 	err := s.rd().QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM channels c JOIN channel_members m ON m.channel_id = c.id
-		WHERE c.id = ? AND c.workspace_id = ? AND m.user_id = ? AND c.archived_at IS NULL)`,
+		WHERE c.id = ?1 AND c.workspace_id = ?2 AND m.user_id = ?3 AND c.archived_at IS NULL
+		AND (c.kind <> 'dm' OR NOT EXISTS (SELECT 1 FROM channel_members b JOIN users u ON u.id = b.user_id
+			WHERE b.channel_id = c.id AND u.bot AND u.id <> ?3)))`,
 		channelID, ws, userID).Scan(&ok)
 	return ok, err
 }

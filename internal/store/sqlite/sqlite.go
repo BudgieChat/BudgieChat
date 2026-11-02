@@ -169,6 +169,7 @@ func (s *Store) Messages() store.MessageStore     { return messages{s} }
 func (s *Store) Files() store.FileStore           { return files{s} }
 func (s *Store) Notify() store.NotifyStore        { return notify{s} }
 func (s *Store) Keys() store.KeyStore             { return keys{s} }
+func (s *Store) Reminders() store.ReminderStore   { return reminders{s} }
 
 // fail turns driver errors into store errors.
 func fail(err error) error {

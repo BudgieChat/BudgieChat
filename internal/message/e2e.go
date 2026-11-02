@@ -57,8 +57,9 @@ func (h *Handler) checkEnvelope(w http.ResponseWriter, ws int64, body string, en
 }
 
 // mayWrite checks a message for the channel's encryption, inside the transaction.
-// With Pro on, a dm takes no plain text over https from a sender with a key,
-// not even its first message: there the client can always encrypt.
+// With Pro on, an encrypted dm takes no plain text, and any dm none over https
+// from a sender with a key, not even its first message: there the client can
+// always encrypt. With Pro off a dm goes on in plain text; clients say so.
 func (h *Handler) mayWrite(ctx context.Context, tx store.Store, ws, channelID, userID int64, env []byte, https bool) error {
 	on := h.license.On(ws, license.EncryptedDMs)
 	if env != nil && !on {
@@ -70,7 +71,7 @@ func (h *Handler) mayWrite(ctx context.Context, tx store.Store, ws, channelID, u
 		return err
 	case env != nil && a.Kind != "dm":
 		return errNotDM
-	case env == nil && a.Encrypted:
+	case env == nil && a.Encrypted && on:
 		return errDMEncrypted
 	case env == nil && a.Kind == "dm" && on && https:
 		kids, err := tx.Keys().Current(ctx, []int64{userID})

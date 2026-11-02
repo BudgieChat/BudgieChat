@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -19,7 +20,7 @@ import (
 
 const (
 	pingEvery  = 25 * time.Second
-	pongWithin = 45 * time.Second // with pingEvery, 70 seconds without a frame ends the connection
+	pongWithin = 45 * time.Second // with pingEvery, 70 seconds without a pong ends the connection
 	writeLimit = 10 * time.Second
 	sendBuffer = 64 // a client this far behind is closed; it reconnects and syncs
 
@@ -77,6 +78,24 @@ type Hub struct {
 	// Recheck says if the request's session still works. A socket asks it once
 	// it is registered: a Kick that ran between auth and then has missed it. Nil skips.
 	Recheck func(r *http.Request) bool
+	// Calls gets the call_* frames and hears when a socket or a member goes. Nil
+	// means calls are off. The hub never calls it with h.mu held.
+	Calls Calls
+}
+
+// Socket names one websocket to code outside the hub.
+type Socket struct {
+	WS, User int64
+	ID       uint64
+}
+
+// Calls is the part of the call server the hub talks to.
+type Calls interface {
+	// Frame runs in the socket's read loop, so frames of a socket stay in order.
+	Frame(ctx context.Context, s Socket, typ string, frame []byte)
+	// SocketGone: ended is a logout or a deactivation, the user is not coming back.
+	SocketGone(s Socket, ended bool)
+	LeftChannel(user, channel int64)
 }
 
 // close ends the socket with a close code the client can act on. The first
@@ -88,6 +107,11 @@ func (cn *conn) close(code websocket.StatusCode, reason string) {
 	}
 	cn.closeMu.Unlock()
 	cn.cancel()
+}
+
+// socket reads opened, which add set before any frame or remove can run.
+func (cn *conn) socket() Socket {
+	return Socket{WS: cn.ws, User: cn.user, ID: cn.opened}
 }
 
 func (cn *conn) closedWith() (websocket.StatusCode, string) {
@@ -110,10 +134,13 @@ func NewHub(seen func(sessionID int64), awayAfter func(ws int64) time.Duration) 
 }
 
 // Serve is GET /api/ws, behind auth.Require. One socket per app carries every channel.
-// Browsers must send an Origin equal to the Host; apps send none.
+// Browsers must send an Origin equal to the Host. Apps log in with a bearer
+// token, which a browser page cannot set on a socket, so their Origin (if any)
+// is not checked: a proxy that changes the Host would break them.
 func (h *Hub) Serve(w http.ResponseWriter, r *http.Request) {
 	s := auth.FromContext(r.Context())
-	c, err := websocket.Accept(w, r, nil)
+	bearer := len(r.Header.Get("Authorization")) >= 7 && strings.EqualFold(r.Header.Get("Authorization")[:7], "Bearer ")
+	c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: bearer})
 	if err != nil {
 		return // Accept wrote the error
 	}
@@ -233,6 +260,10 @@ func (h *Hub) handle(ctx context.Context, cn *conn, b []byte) {
 			cn.lastTyping = now
 			h.typing(ctx, cn, viewKey{int64(e.ChannelID), int64(e.RootID)})
 		}
+	default:
+		if h.Calls != nil && strings.HasPrefix(e.Type, "call_") {
+			h.Calls.Frame(ctx, cn.socket(), e.Type, b)
+		}
 	}
 }
 
@@ -286,6 +317,26 @@ func (h *Hub) remove(cn *conn) {
 	h.unview(cn)
 	h.mu.Unlock()
 	h.refresh(cn.ws, cn.user)
+	if h.Calls != nil {
+		code, _ := cn.closedWith()
+		h.Calls.SocketGone(cn.socket(), code == closeEnded)
+	}
+}
+
+// ToSocket sends event to one socket of the user, if it is still there.
+func (h *Hub) ToSocket(user int64, id uint64, event any) {
+	b, err := json.Marshal(event)
+	if err != nil {
+		slog.Error("event does not marshal", "err", err)
+		return
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	for cn := range h.users[user] {
+		if cn.opened == id {
+			deliver(cn, b)
+		}
+	}
 }
 
 // ToUsers sends event to every socket of these users. It never blocks:

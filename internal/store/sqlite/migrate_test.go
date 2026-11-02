@@ -210,13 +210,17 @@ func TestMigrateRebuild(t *testing.T) {
 			reset_hash BLOB,
 			reset_until TIMESTAMP,
 			reset_by INTEGER REFERENCES users,
-			pins TEXT
+			pins TEXT,
+			bot BOOLEAN NOT NULL DEFAULT 0,
+			dnd_since TIMESTAMP,
+			dnd_focus BOOLEAN NOT NULL DEFAULT 0
 		);
 		INSERT INTO users_new SELECT * FROM users;
 		DROP TABLE users;
 		ALTER TABLE users_new RENAME TO users;
 		CREATE UNIQUE INDEX users_email_key ON users (workspace_id, lower(email));
-		CREATE INDEX users_avatar_file_id_idx ON users (avatar_file_id) WHERE avatar_file_id IS NOT NULL;`)}
+		CREATE INDEX users_avatar_file_id_idx ON users (avatar_file_id) WHERE avatar_file_id IS NOT NULL;
+		CREATE UNIQUE INDEX users_bot_key ON users (workspace_id) WHERE bot;`)}
 	if err := migrateFS(ctx, s, fsys); err != nil {
 		t.Fatal(err)
 	}

@@ -24,6 +24,8 @@ func TestCleanNames(t *testing.T) {
 		"/":                      "file",
 		"\xff":                   "file",
 		strings.Repeat("ş", 200): strings.Repeat("ş", 127), // 255 bytes, cut on a rune
+		"photo\u202egnp.exe":     "photognp.exe",           // shows what it is
+		"cv\u200b.pdf\x00":       "cv.pdf",
 	}
 	for in, want := range names {
 		if got := cleanName(in); got != want {

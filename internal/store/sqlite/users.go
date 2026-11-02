@@ -43,15 +43,18 @@ func (s workspaces) IDs(ctx context.Context) ([]int64, error) {
 
 type users struct{ *Store }
 
-const userCols = `id, workspace_id, email, display_name, role, dnd_until, deactivated_at IS NOT NULL,
+const userCols = `id, workspace_id, email, display_name, role, dnd_since, dnd_until, dnd_focus, deactivated_at IS NOT NULL,
 	CASE WHEN avatar_file_id IS NULL THEN NULL ELSE '/api/files/' || avatar_file_id END,
 	(SELECT json_object('kid', CAST(k.id AS TEXT), 'box', k.box, 'sign', k.sign) FROM user_keys k
-		WHERE k.user_id = users.id ORDER BY k.id DESC LIMIT 1)`
+		WHERE k.user_id = users.id ORDER BY k.id DESC LIMIT 1), bot`
 
 func scanUser(r *sql.Rows) (model.User, error) {
 	var u model.User
 	var key *string
-	err := r.Scan(&u.ID, &u.WorkspaceID, &u.Email, &u.DisplayName, &u.Role, &u.DNDUntil, &u.Deactivated, &u.AvatarURL, &key)
+	var since, until *time.Time
+	var focus bool
+	err := r.Scan(&u.ID, &u.WorkspaceID, &u.Email, &u.DisplayName, &u.Role, &since, &until, &focus, &u.Deactivated, &u.AvatarURL, &key, &u.Bot)
+	u.DND = model.NewDND(since, until, focus)
 	if key != nil {
 		u.Key = []byte(*key)
 	}
@@ -86,7 +89,7 @@ func (s users) List(ctx context.Context, ws int64) ([]model.User, error) {
 func (s users) Login(ctx context.Context, email string) (model.Login, error) {
 	var l model.Login
 	err := s.rd().QueryRowContext(ctx, `SELECT id, workspace_id, password_hash, deactivated_at IS NOT NULL
-		FROM users WHERE lower(email) = lower(?)`, email).Scan(&l.ID, &l.WorkspaceID, &l.PasswordHash, &l.Deactivated)
+		FROM users WHERE lower(email) = lower(?) AND NOT bot`, email).Scan(&l.ID, &l.WorkspaceID, &l.PasswordHash, &l.Deactivated)
 	return l, fail(err)
 }
 
@@ -121,7 +124,7 @@ func (s users) SetPassword(ctx context.Context, ws, id int64, passwordHash strin
 
 func (s users) SetReset(ctx context.Context, ws, id int64, tokenHash []byte, until time.Time, by int64) error {
 	return one(s.wr().ExecContext(ctx, `UPDATE users SET reset_hash = ?, reset_until = ?, reset_by = nullif(?, 0)
-		WHERE id = ? AND workspace_id = ? AND deactivated_at IS NULL`, tokenHash, until, by, id, ws))
+		WHERE id = ? AND workspace_id = ? AND deactivated_at IS NULL AND NOT bot`, tokenHash, until, by, id, ws))
 }
 
 // resettable is a user whose reset token is ?1 and still works at ?2.
@@ -144,7 +147,7 @@ func (s users) UseReset(ctx context.Context, tokenHash []byte, now time.Time) (i
 func (s users) Deactivate(ctx context.Context, ws, id int64) error {
 	return s.atomic(ctx, func(s *Store) error {
 		if err := one(s.wr().ExecContext(ctx, `UPDATE users SET deactivated_at = coalesce(deactivated_at, ?)
-			WHERE id = ? AND workspace_id = ?`, time.Now(), id, ws)); err != nil {
+			WHERE id = ? AND workspace_id = ? AND NOT bot`, time.Now(), id, ws)); err != nil {
 			return err
 		}
 		// unused links go too, so they do not come back with the account
@@ -158,10 +161,27 @@ func (s users) Deactivate(ctx context.Context, ws, id int64) error {
 	})
 }
 
-func (s users) Update(ctx context.Context, id int64, name *string, setDND bool, dndUntil *time.Time) error {
+func (s users) Update(ctx context.Context, id int64, name *string, setDND bool, dnd *model.DND) error {
+	var since, until *time.Time
+	var focus bool
+	if dnd != nil {
+		since, until, focus = &dnd.Since, dnd.Until, dnd.Focus
+	}
 	_, err := s.wr().ExecContext(ctx, `UPDATE users SET display_name = coalesce(?2, display_name),
-		dnd_until = CASE WHEN ?3 THEN ?4 ELSE dnd_until END WHERE id = ?1`, id, name, setDND, dndUntil)
+		dnd_since = CASE WHEN ?3 THEN ?4 ELSE dnd_since END,
+		dnd_until = CASE WHEN ?3 THEN ?5 ELSE dnd_until END,
+		dnd_focus = CASE WHEN ?3 THEN ?6 ELSE dnd_focus END WHERE id = ?1`, id, name, setDND, since, until, focus)
 	return err
+}
+
+func (s users) Bot(ctx context.Context, ws int64) (model.User, error) {
+	// no password, so no login matches it. The email is empty: no real
+	// account can have that, so nobody can take the bot's place in the email index
+	if _, err := s.wr().ExecContext(ctx, `INSERT INTO users (workspace_id, email, display_name, password_hash, role, bot)
+		VALUES (?, '', 'Budgie', '', 'member', 1) ON CONFLICT DO NOTHING`, ws); err != nil {
+		return model.User{}, err
+	}
+	return oneUser(ctx, s.wr(), "SELECT "+userCols+" FROM users WHERE workspace_id = ? AND bot", ws)
 }
 
 func (s users) Pins(ctx context.Context, id int64) (string, error) {
@@ -190,7 +210,7 @@ func (s users) SetAvatar(ctx context.Context, id int64, fileID *int64) error {
 
 func (s users) CountActive(ctx context.Context, ws int64, ids []int64) (int, error) {
 	var n int
-	err := s.rd().QueryRowContext(ctx, `SELECT count(*) FROM users WHERE workspace_id = ? AND deactivated_at IS NULL
+	err := s.rd().QueryRowContext(ctx, `SELECT count(*) FROM users WHERE workspace_id = ? AND deactivated_at IS NULL AND NOT bot
 		AND id IN (SELECT value FROM json_each(?))`, ws, list(ids)).Scan(&n)
 	return n, err
 }

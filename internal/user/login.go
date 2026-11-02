@@ -25,7 +25,7 @@ var errSetUp = errors.New("already set up")
 // NewSetupCode is the code for POST /api/setup: 60 random bits, A-Z and 2-7.
 func NewSetupCode() string { return rand.Text()[:12] }
 
-// loginDelay slows attempts over the limit when the client ip is not known
+// loginDelay slows every attempt on an email that is over its limit
 const loginDelay = 2 * time.Second
 
 // Setup creates the workspace and its first admin. It works only once.

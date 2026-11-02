@@ -236,3 +236,50 @@ func TestUserCap(t *testing.T) {
 		t.Fatalf("over the cap: first closed %v, sockets %d", first.Err() != nil, len(h.users[10]))
 	}
 }
+
+type fakeCalls struct {
+	frames []string
+	gone   []bool
+	left   [][2]int64
+}
+
+func (f *fakeCalls) Frame(_ context.Context, s Socket, typ string, _ []byte) {
+	f.frames = append(f.frames, typ)
+}
+func (f *fakeCalls) SocketGone(_ Socket, ended bool) { f.gone = append(f.gone, ended) }
+func (f *fakeCalls) LeftChannel(user, channel int64) {
+	f.left = append(f.left, [2]int64{user, channel})
+}
+
+func TestHubTellsCalls(t *testing.T) {
+	h := newHub()
+	calls := &fakeCalls{}
+	h.Calls = calls
+	a, _ := fake(h, 1, 10, 100, 4)
+	b, _ := fake(h, 1, 10, 101, 4)
+
+	h.handle(context.Background(), a, []byte(`{"type":"call_join","channel_id":"7"}`))
+	h.handle(context.Background(), a, []byte(`{"type":"unknown"}`))
+	if len(calls.frames) != 1 || calls.frames[0] != "call_join" {
+		t.Fatalf("frames: %v", calls.frames)
+	}
+
+	h.ToSocket(10, a.socket().ID, map[string]string{"type": "x"})
+	h.ToSocket(11, a.socket().ID, map[string]string{"type": "wrong user"})
+	h.ToSocket(10, a.socket().ID, func() {}) // does not marshal: dropped
+	if len(a.send) != 1 || len(b.send) != 0 {
+		t.Fatalf("to one socket: %d %d", len(a.send), len(b.send))
+	}
+
+	h.LeftChannel(10, 7)
+	if len(calls.left) != 1 || calls.left[0] != [2]int64{10, 7} {
+		t.Fatalf("left: %v", calls.left)
+	}
+
+	h.remove(a)
+	b.close(closeEnded, "session ended")
+	h.remove(b)
+	if len(calls.gone) != 2 || calls.gone[0] || !calls.gone[1] {
+		t.Fatalf("gone: %v", calls.gone)
+	}
+}

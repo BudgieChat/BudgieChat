@@ -24,7 +24,7 @@ const msgCols = `m.id, m.channel_id, m.user_id, m.parent_id, m.seq, m.client_id,
 		FROM files WHERE message_id = m.id), '[]'),
 	CASE WHEN m.e2e IS NOT NULL THEN json_set(m.e2e, '$.keys', json((SELECT json_group_array(json_object(
 		'user_id', CAST(k.user_id AS TEXT), 'kid', CAST(k.kid AS TEXT), 'enc', k.enc) ORDER BY k.user_id, k.kid)
-		FROM message_keys k WHERE k.message_id = m.id))) END`
+		FROM message_keys k WHERE k.message_id = m.id))) END, m.ref_id, m.call`
 
 const msgFrom = " FROM messages m LEFT JOIN threads t ON t.root_id = m.id "
 
@@ -38,13 +38,16 @@ func scanMessage(r *sql.Rows) (model.Message, error) {
 func scanInto(r *sql.Rows, m *model.Message, before ...any) error {
 	var clientID []byte
 	var reactions, files string
-	var e2e *string
+	var e2e, call *string
 	err := r.Scan(append(before, &m.ID, &m.ChannelID, &m.UserID, &m.ParentID, &m.Seq, &clientID, &m.Body, &m.EditedAt,
-		&m.Deleted, &m.CreatedAt, &m.ReplyCount, &m.LastReplyAt, &reactions, &files, &e2e)...)
+		&m.Deleted, &m.CreatedAt, &m.ReplyCount, &m.LastReplyAt, &reactions, &files, &e2e, &m.RefID, &call)...)
 	m.ClientID = uuidText(clientID)
 	m.Reactions, m.Files = []byte(reactions), []byte(files)
 	if e2e != nil {
 		m.E2E = []byte(*e2e)
+	}
+	if call != nil {
+		m.Call = []byte(*call)
 	}
 	return err
 }
@@ -66,6 +69,10 @@ func (s messages) Get(ctx context.Context, id int64) (model.Message, error) {
 
 func (s messages) ByClientID(ctx context.Context, userID int64, clientID string) (model.Message, error) {
 	return s.one(ctx, "m.user_id = ? AND m.client_id = ?", userID, uuidBytes(clientID))
+}
+
+func (s messages) SetRef(ctx context.Context, id, ref int64) error {
+	return one(s.wr().ExecContext(ctx, "UPDATE messages SET ref_id = ? WHERE id = ?", ref, id))
 }
 
 // "parent_id IS NULL" is needed to use the (channel_id, seq) partial index.
@@ -103,6 +110,31 @@ func (s messages) InsertTop(ctx context.Context, ws, channelID, userID int64, cl
 		}
 		return s.wr().QueryRowContext(ctx, `INSERT INTO messages (workspace_id, channel_id, user_id, seq, client_id, body)
 			VALUES (?, ?, ?, ?, ?, ?) RETURNING id`, ws, channelID, userID, seq, uuidBytes(clientID), body).Scan(&id)
+	})
+	if err != nil {
+		return model.Message{}, fail(err)
+	}
+	return s.Get(ctx, id)
+}
+
+// InsertCall writes a call's line. It takes the next seq like InsertTop, but whoever
+// had read everything still has, the writer no more than others. A missed call stays
+// unread for those who were called.
+func (s messages) InsertCall(ctx context.Context, ws, channelID, userID int64, call string, missed bool) (model.Message, error) {
+	var id int64
+	err := s.atomic(ctx, func(s *Store) error {
+		var seq int64
+		err := s.wr().QueryRowContext(ctx, "UPDATE channels SET last_seq = last_seq + 1 WHERE id = ? RETURNING last_seq", channelID).Scan(&seq)
+		if err != nil {
+			return err
+		}
+		if _, err := s.wr().ExecContext(ctx, `UPDATE channel_members SET last_read_seq = ?2
+			WHERE channel_id = ?1 AND last_read_seq = ?2 - 1 AND (NOT ?3 OR user_id = ?4)`,
+			channelID, seq, missed, userID); err != nil {
+			return err
+		}
+		return s.wr().QueryRowContext(ctx, `INSERT INTO messages (workspace_id, channel_id, user_id, seq, client_id, body, call)
+			VALUES (?, ?, ?, ?, randomblob(16), '', ?) RETURNING id`, ws, channelID, userID, seq, call).Scan(&id)
 	})
 	if err != nil {
 		return model.Message{}, fail(err)
@@ -159,8 +191,7 @@ func (s messages) FollowAndRead(ctx context.Context, rootID, userID, replyID int
 	return err
 }
 
-// BumpThread keeps the biggest reply: with one writer at a time they come in
-// order anyway, but a backfill may not.
+// BumpThread keeps the biggest reply, whatever order the replies come in.
 func (s messages) BumpThread(ctx context.Context, reply model.Message) error {
 	_, err := s.wr().ExecContext(ctx, `INSERT INTO threads (root_id, channel_id, reply_count, last_reply_id, last_reply_at)
 		VALUES (?, ?, 1, ?, ?)
@@ -258,8 +289,9 @@ func (s messages) Delete(ctx context.Context, id int64) (bool, error) {
 		// their own, and for a mentions level channel one that mentions them.
 		// Otherwise the job ends. Only the last 100 are looked at, through the
 		// (channel_id, seq) or (parent_id, id) index: a whole channel scan under
-		// the writer took 80 ms at 300k messages.
+		// the writer took 80 ms at 300k messages. A call's line notifies only when missed.
 		recent := `SELECT id, user_id FROM messages WHERE channel_id = ?2 AND parent_id IS NULL AND deleted_at IS NULL
+			AND (call IS NULL OR json_extract(call, '$.missed'))
 			AND seq < (SELECT seq FROM messages WHERE id = ?1) ORDER BY seq DESC LIMIT 100`
 		if parentID != nil {
 			recent = `SELECT id, user_id FROM messages WHERE parent_id = ?3 AND id < ?1 AND deleted_at IS NULL

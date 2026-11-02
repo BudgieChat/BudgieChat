@@ -74,9 +74,9 @@ download() {
 
 if [ -f "$UNIT" ]; then
 	say "Budgie is already installed, updating it. Settings stay in $ENV_FILE."
-	download
-	$SUDO systemctl restart budgie
-	say "Updated. Logs: journalctl -u budgie -f"
+	# the installed binary checks the release signature before it swaps itself
+	$SUDO env BUDGIE_URL="$URL" "$BIN" upgrade
+	say "Logs: journalctl -u budgie -f"
 	exit 0
 fi
 
@@ -201,6 +201,9 @@ if [ -n "$domain" ]; then
 	say "$domain must point to this machine and ports 80 and 443 must be open."
 	say "The certificate comes on the first visit and renews itself."
 fi
+say ""
+say "Calls use port 7882, UDP and TCP, straight from the clients: open it in your firewall."
+say "Behind NAT forward it and add CALL_PUBLIC_IP=<your public ip> to $ENV_FILE, then restart budgie."
 say ""
 
 if [ "$where" = 2 ]; then

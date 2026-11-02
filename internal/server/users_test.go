@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -134,6 +135,37 @@ func TestDeactivatedAdminsInvites(t *testing.T) {
 	}
 	if code, out := accept(t, srv, link, "eve2@example.com", "eve password"); code != 404 || out["error"] != "invite_invalid" {
 		t.Fatalf("deactivated admin's invite: %d %v", code, out)
+	}
+}
+
+// Two admins who deactivate each other at once: the second one's session is
+// gone when its write runs, so the workspace keeps an admin.
+func TestAdminsDeactivateEachOther(t *testing.T) {
+	t.Parallel()
+	srv, _ := newServer(t)
+	ada := setup(t, srv)
+	_, me := call(t, srv, "GET", "/api/me", ada, nil)
+	code, out := accept(t, srv, invite(t, srv, ada, "admin"), "eve@example.com", "eve password")
+	if code != 201 {
+		t.Fatalf("accept: %d %v", code, out)
+	}
+	eve, eveID := out["token"].(string), out["user"].(map[string]any)["id"].(string)
+	codes := make(chan int, 2)
+	for _, c := range [][2]string{{ada, eveID}, {eve, me["id"].(string)}} {
+		go func() {
+			req, _ := http.NewRequest("POST", srv.URL+"/api/users/"+c[1]+"/deactivate", nil)
+			req.Header.Set("Authorization", "Bearer "+c[0])
+			resp, err := srv.Client().Do(req)
+			if err != nil {
+				codes <- 0
+				return
+			}
+			resp.Body.Close()
+			codes <- resp.StatusCode
+		}()
+	}
+	if a, b := <-codes, <-codes; a+b != 204+401 {
+		t.Fatalf("codes %d %d: one deactivation must lose", a, b)
 	}
 }
 
@@ -417,8 +449,8 @@ func TestAdminSettings(t *testing.T) {
 	if m := find(out, "message.max_chars"); code != 200 || m["value"] != 20000.0 || m["min"] != 500.0 {
 		t.Fatalf("list: %d %v", code, m)
 	}
-	if m := find(out, "push.content"); m["enum"] == nil || m["min"] != nil {
-		t.Fatalf("enum setting: %v", m)
+	if m := find(out, "smtp.host"); m["max"] != 253.0 || m["value"] != "" {
+		t.Fatalf("text setting: %v", m)
 	}
 
 	code, out = call(t, srv, "PATCH", "/api/admin/settings", admin, map[string]any{"message.max_chars": 5000})

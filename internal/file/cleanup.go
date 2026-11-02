@@ -18,13 +18,13 @@ const staleUpload = 4 * time.Hour
 
 // Cleanup deletes uploads stuck past staleUpload (a crash or a lost client) and
 // attachments that no message used for a day, and gives their bytes back. Run it hourly.
-func Cleanup(ctx context.Context, st store.Store, d Disk) error {
+func Cleanup(ctx context.Context, st store.Store, stores Stores) error {
 	now := time.Now()
-	ids, err := st.Files().FreeStale(ctx, now.Add(-staleUpload), now.Add(-24*time.Hour))
+	freed, err := st.Files().FreeStale(ctx, now.Add(-staleUpload), now.Add(-24*time.Hour))
 	if err != nil {
 		return err
 	}
-	d.Remove(ids...)
+	stores.Remove(ctx, freed...)
 	return nil
 }
 

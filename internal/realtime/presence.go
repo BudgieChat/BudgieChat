@@ -13,7 +13,6 @@ import (
 type activity struct {
 	IdleS      int  `json:"idle_s"` // seconds since the last input on desktop
 	Locked     bool `json:"locked"`
-	Focused    bool `json:"focused"`
 	Foreground bool `json:"foreground"` // mobile apps
 	at         time.Time
 }

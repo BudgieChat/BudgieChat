@@ -12,7 +12,8 @@ import (
 // planNotify runs eligibility and routing for a written message inside its
 // transaction, upserts the push jobs, and returns the session that shows the
 // notification for each user. only limits it to some users (new mentions of an edit).
-func (h *Handler) planNotify(ctx context.Context, tx store.Store, ws int64, m Message, only []int64) (map[int64]int64, error) {
+// urgent goes through dnd; only a dm can be urgent.
+func (h *Handler) planNotify(ctx context.Context, tx store.Store, ws int64, m Message, only []int64, urgent bool) (map[int64]int64, error) {
 	var root int64
 	if m.ParentID != nil {
 		root = *m.ParentID
@@ -20,6 +21,9 @@ func (h *Handler) planNotify(ctx context.Context, tx store.Store, ws int64, m Me
 	recipients, dm, err := tx.Notify().Recipients(ctx, m.ChannelID, m.ID, root, only)
 	if err != nil {
 		return nil, err
+	}
+	if urgent && !dm {
+		return nil, errUrgentNotDM
 	}
 	if dm && root != 0 {
 		// a dm notifies everyone of every reply, so everyone follows its threads:
@@ -42,11 +46,25 @@ func (h *Handler) planNotify(ctx context.Context, tx store.Store, ws int64, m Me
 	routeIdle, escalate, debounce := sec("notify.route_idle_s"), sec("notify.escalate_after_s"), sec("notify.debounce_s")
 
 	now := time.Now()
-	msg := notify.Message{SenderID: m.UserID, DM: dm, Reply: root != 0}
+	msg := notify.Message{SenderID: m.UserID, DM: dm, Reply: root != 0, Urgent: urgent}
+	focus := notify.Focus(h.license.Focus(ws))
 	to := map[int64]int64{}
 	var jobs []notify.Job
 	for _, r := range recipients {
-		if !notify.Eligible(msg, r, now) {
+		if !notify.Eligible(msg, r) {
+			continue
+		}
+		quiet, breakAt := notify.QuietAt(r.DND, now, focus)
+		if urgent {
+			quiet = notify.Loud
+		}
+		if quiet == notify.Mute {
+			continue
+		}
+		if quiet == notify.Hush {
+			// nothing shows now; the job waits for the break's digest
+			jobs = append(jobs, notify.Job{UserID: r.UserID, ChannelID: m.ChannelID, RootID: root, MessageID: m.ID,
+				RunAt: breakAt, Held: true})
 			continue
 		}
 		var devices []notify.Device
@@ -58,7 +76,7 @@ func (h *Handler) planNotify(ctx context.Context, tx store.Store, ws int64, m Me
 			to[r.UserID] = session
 		}
 		jobs = append(jobs, notify.Job{UserID: r.UserID, ChannelID: m.ChannelID, RootID: root, MessageID: m.ID,
-			RunAt: notify.RunAt(now, active, escalate, debounce)})
+			RunAt: notify.RunAt(now, active, escalate, debounce), Urgent: urgent})
 	}
 	return to, tx.Notify().UpsertJobs(ctx, jobs)
 }

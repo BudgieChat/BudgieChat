@@ -1,5 +1,5 @@
-# testdb and webui are not counted in coverage
-COVERPKG = $(shell go list ./internal/... | grep -v -e /internal/testdb -e /internal/webui | paste -sd, -)
+# testdb, webui and the fake mail and s3 servers are not counted in coverage
+COVERPKG = $(shell go list ./internal/... | grep -v -e /internal/testdb -e /internal/webui -e /internal/mail/mailtest -e /internal/file/s3test | paste -sd, -)
 
 .PHONY: dev test web release tidy
 
@@ -26,18 +26,27 @@ tidy:
 	mv cmd/chat/pro.go cmd/chat/pro.go.off
 	GOWORK=off go mod tidy; s=$$?; mv cmd/chat/pro.go.off cmd/chat/pro.go; exit $$s
 
-# static linux binaries with the web client and Pro inside, plus install.sh and checksums.
+# static linux binaries with the web client inside: dist/ is the open build for GitHub,
+# dist/pro/ has Pro inside and goes only to budgie-cloud. Each SHA256SUMS starts with
+# the version and is signed with the offline release key; budgie upgrade checks both.
 # Pro comes from ../chat-pro through go.work; a release without it must not happen.
+#   make release VERSION=1.2.3 RELEASE_KEY=/safe/place/release.key
 PRO_REV = $(shell git -C ../chat-pro rev-parse --short HEAD 2>/dev/null)
 
 release: web go.work
+	@echo "$(VERSION)" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$$' || (echo "usage: make release VERSION=1.2.3 RELEASE_KEY=<file>" && exit 1)
+	@test -f "$(RELEASE_KEY)" || (echo "usage: make release VERSION=1.2.3 RELEASE_KEY=<file>" && exit 1)
 	@test -z "$$(git -C ../chat-pro status --porcelain)" || (echo "chat-pro has uncommitted changes" && exit 1)
 	@! grep -q EeQdQu+LuEB2W6iB0fOG+FQEKF+l7L5vmV4meAnD8XM= ../chat-pro/license.go || (echo "chat-pro still has the development license key" && exit 1)
+	@! grep -q hheTXjlpQGImTlAly/puvu3HGhh5ybhFrOgvQBS2AEk= cmd/chat/upgrade.go || (echo "cmd/chat/upgrade.go still has the development release key" && exit 1)
 	go test github.com/budgiechat/budgie-pro/...
-	rm -rf dist && mkdir dist
-	GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -tags pro -trimpath -ldflags="-s -w -X main.proRevision=$(PRO_REV)" -o dist/budgie-linux-amd64 ./cmd/chat
-	GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -tags pro -trimpath -ldflags="-s -w -X main.proRevision=$(PRO_REV)" -o dist/budgie-linux-arm64 ./cmd/chat
-	GOOS=linux GOARCH=arm GOARM=7 CGO_ENABLED=0 go build -tags pro -trimpath -ldflags="-s -w -X main.proRevision=$(PRO_REV)" -o dist/budgie-linux-armv7 ./cmd/chat
-	GOOS=linux GOARCH=arm GOARM=6 CGO_ENABLED=0 go build -tags pro -trimpath -ldflags="-s -w -X main.proRevision=$(PRO_REV)" -o dist/budgie-linux-armv6 ./cmd/chat
+	rm -rf dist && mkdir -p dist/pro
+	for a in amd64 arm64 armv7 armv6; do \
+		case $$a in armv*) goarch=arm goarm=$${a#armv} ;; *) goarch=$$a goarm= ;; esac; \
+		GOOS=linux GOARCH=$$goarch GOARM=$$goarm CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=$(VERSION)" -o dist/budgie-linux-$$a ./cmd/chat || exit 1; \
+		GOOS=linux GOARCH=$$goarch GOARM=$$goarm CGO_ENABLED=0 go build -tags pro -trimpath -ldflags="-s -w -X main.version=$(VERSION) -X main.proRevision=$(PRO_REV)" -o dist/pro/budgie-linux-$$a ./cmd/chat || exit 1; \
+	done
 	cp install.sh dist/
-	cd dist && shasum -a 256 budgie-linux-* > SHA256SUMS
+	cd dist && (echo "version $(VERSION)" && shasum -a 256 budgie-linux-*) > SHA256SUMS
+	cd dist/pro && (echo "version $(VERSION)" && shasum -a 256 budgie-linux-*) > SHA256SUMS
+	go run ./cmd/release-sign -key "$(RELEASE_KEY)" dist/SHA256SUMS dist/pro/SHA256SUMS

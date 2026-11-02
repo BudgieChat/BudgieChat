@@ -31,13 +31,13 @@ type Handler struct {
 	passwords *limiter
 	decoding  sem // avatar decodes at once: one at the largest avatar.max_px takes about 250 MB
 	hub       *realtime.Hub
-	disk      file.Disk
+	files     file.Stores
 	license   *license.Store
 	setup     string // the code Setup asks for; empty refuses every setup
 }
 
-func NewHandler(st store.Store, settings *settings.Store, hub *realtime.Hub, disk file.Disk, lic *license.Store, setupCode string) *Handler {
-	return &Handler{st: st, settings: settings, limiter: newLimiter(loginBuckets), passwords: newLimiter(1 << 14), decoding: newSem(2), hub: hub, disk: disk,
+func NewHandler(st store.Store, settings *settings.Store, hub *realtime.Hub, files file.Stores, lic *license.Store, setupCode string) *Handler {
+	return &Handler{st: st, settings: settings, limiter: newLimiter(loginBuckets), passwords: newLimiter(1 << 14), decoding: newSem(2), hub: hub, files: files,
 		license: lic, setup: setupCode}
 }
 
@@ -151,13 +151,14 @@ func done(w http.ResponseWriter, r *http.Request, err error) {
 	}
 }
 
-// PatchMe is PATCH /api/me {"display_name": "...", "dnd_until": "2026-10-15T08:00:00Z"}.
-// Both are optional; "dnd_until": null ends do not disturb. Answers like GET /api/me.
+// PatchMe is PATCH /api/me {"display_name": "...", "dnd": {"until": "2026-10-15T08:00:00Z", "focus": false}}.
+// Both are optional; "dnd": null ends do not disturb, a dnd without until lasts
+// until then. Focus needs Pro. Answers like GET /api/me.
 func (h *Handler) PatchMe(w http.ResponseWriter, r *http.Request) {
 	s := auth.FromContext(r.Context())
 	var req struct {
 		DisplayName *string         `json:"display_name"`
-		DNDUntil    json.RawMessage `json:"dnd_until"`
+		DND         json.RawMessage `json:"dnd"`
 	}
 	if !httpx.Decode(w, r, &req) {
 		return
@@ -169,14 +170,42 @@ func (h *Handler) PatchMe(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	setDND := len(req.DNDUntil) > 0
-	var until *time.Time // null ends it
-	if setDND && json.Unmarshal(req.DNDUntil, &until) != nil {
-		httpx.Error(w, http.StatusBadRequest, "invalid_input", "dnd_until must be a time like 2026-10-15T08:00:00Z or null")
+	setDND := len(req.DND) > 0
+	var dnd *model.DND // null ends it
+	if setDND && json.Unmarshal(req.DND, &dnd) != nil {
+		httpx.Error(w, http.StatusBadRequest, "invalid_input", `dnd must be {"until": "2026-10-15T08:00:00Z", "focus": false} or null`)
+		return
+	}
+	now := time.Now()
+	if dnd != nil && dnd.Until != nil && !dnd.Until.After(now) {
+		httpx.Error(w, http.StatusBadRequest, "invalid_input", "dnd until must be in the future")
+		return
+	}
+	if dnd != nil && dnd.Focus && h.license.Focus(s.WorkspaceID) == nil {
+		httpx.Error(w, http.StatusForbidden, "license_required", "focus mode needs Budgie Pro")
 		return
 	}
 	ctx := r.Context()
-	if err := h.st.Users().Update(ctx, s.UserID, req.DisplayName, setDND, until); err != nil {
+	err := h.st.Tx(ctx, func(tx store.Store) error {
+		if !setDND {
+			return tx.Users().Update(ctx, s.UserID, req.DisplayName, false, nil)
+		}
+		if dnd != nil {
+			dnd.Since = now
+			// a new end time keeps a running focus cycle where it is
+			if old, err := tx.Users().Get(ctx, s.UserID); err != nil {
+				return err
+			} else if o := old.DND; o != nil && o.Focus == dnd.Focus && (o.Until == nil || o.Until.After(now)) {
+				dnd.Since = o.Since
+			}
+		}
+		if err := tx.Users().Update(ctx, s.UserID, req.DisplayName, true, dnd); err != nil {
+			return err
+		}
+		// held jobs go in a digest now, or wait again under the new dnd
+		return tx.Notify().Release(ctx, s.UserID, now)
+	})
+	if err != nil {
 		httpx.Internal(w, r, err)
 		return
 	}

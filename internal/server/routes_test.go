@@ -14,8 +14,10 @@ import (
 	"time"
 
 	"github.com/budgiechat/budgiechat/internal/auth"
+	callsrv "github.com/budgiechat/budgiechat/internal/call"
 	"github.com/budgiechat/budgiechat/internal/file"
 	"github.com/budgiechat/budgiechat/internal/license"
+	"github.com/budgiechat/budgiechat/internal/notify"
 	"github.com/budgiechat/budgiechat/internal/push"
 	"github.com/budgiechat/budgiechat/internal/realtime"
 	"github.com/budgiechat/budgiechat/internal/settings"
@@ -51,6 +53,13 @@ func newServerPro(t *testing.T, p pro.Pro) (*httptest.Server, *sqlite.Store) {
 
 func start(t *testing.T, pushes push.Sender, p pro.Pro) (*httptest.Server, *sqlite.Store) {
 	t.Helper()
+	return startCalls(t, pushes, p, nil)
+}
+
+// startCalls is start with a call server, built with the hub and database of the
+// test; nil leaves calls off as main does when its port cannot be opened.
+func startCalls(t *testing.T, pushes push.Sender, p pro.Pro, calls func(*realtime.Hub, *sqlite.Store) *callsrv.Manager) (*httptest.Server, *sqlite.Store) {
+	t.Helper()
 	db := testdb.New(t)
 	st, err := settings.Load(context.Background(), auth.Guard(db)) // as main does
 	if err != nil {
@@ -61,12 +70,23 @@ func start(t *testing.T, pushes push.Sender, p pro.Pro) (*httptest.Server, *sqli
 		return time.Duration(settings.Get[int](st, ws, "notify.away_after_s")) * time.Second
 	})
 	dir := t.TempDir()
+	// not run: tests call its reminders by hand
+	w := notify.NewWorker(db, time.Now, func(int64) []notify.Device { return nil },
+		func(ws int64, key string) int { return settings.Get[int](st, ws, key) }, func(context.Context, notify.Push) {})
+	var m *callsrv.Manager
+	if calls != nil {
+		m = calls(hub, db)
+	}
 	srv := httptest.NewServer(New(Deps{Store: db, Settings: st, Auth: a, Hub: hub, Disk: file.Disk{Dir: dir}, Push: pushes,
-		License: license.New(auth.Guard(db), p, hub), SetupCode: setupCode}))
+		License: license.New(auth.Guard(db), p, hub), SetupCode: setupCode, Worker: w, Calls: m}))
 	t.Cleanup(srv.Close)
 	dataDirs.Store(srv.URL, dir)
+	workers.Store(srv.URL, w)
 	return srv, db
 }
+
+// workers maps a test server's url to its notify worker.
+var workers sync.Map
 
 const setupCode = "ABCDEFGH2345"
 
@@ -412,6 +432,34 @@ func TestWebLoginUsesCookie(t *testing.T) {
 		t.Fatalf("logout: %v %v", resp, err)
 	}
 	resp.Body.Close()
+}
+
+func TestAPIErrorsAreJSON(t *testing.T) {
+	h := New(Deps{Auth: auth.New(nil, nil), Hub: realtime.NewHub(nil, nil)})
+	for _, c := range []struct {
+		method, path, site string
+		code               int
+		error, allow       string
+	}{
+		{"GET", "/api/nope", "", 404, "not_found", ""},
+		{"POST", "/api/nope", "", 404, "not_found", ""},
+		{"POST", "/api/me", "", 405, "method_not_allowed", "GET, PATCH"},
+		{"GET", "/api/logout", "", 405, "method_not_allowed", "POST"},
+		{"POST", "/api/login", "cross-site", 403, "cross_origin", ""},
+	} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(c.method, c.path, nil)
+		if c.site != "" {
+			req.Header.Set("Sec-Fetch-Site", c.site)
+		}
+		h.ServeHTTP(rec, req)
+		var body struct{ Error string }
+		err := json.Unmarshal(rec.Body.Bytes(), &body)
+		if rec.Code != c.code || err != nil || body.Error != c.error || rec.Header().Get("Allow") != c.allow ||
+			rec.Header().Get("Content-Type") != "application/json" {
+			t.Errorf("%s %s: %d %q allow %q type %q", c.method, c.path, rec.Code, rec.Body, rec.Header().Get("Allow"), rec.Header().Get("Content-Type"))
+		}
+	}
 }
 
 func TestWebAndUnknownAPI(t *testing.T) {

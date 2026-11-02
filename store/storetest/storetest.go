@@ -22,28 +22,30 @@ import (
 // Run runs every check, each on a fresh empty store from open.
 func Run(t *testing.T, open func(t *testing.T) store.Store) {
 	tests := map[string]func(*testing.T, store.Store){
-		"Tx":       testTx,
-		"Users":    testUsers,
-		"Invites":  testInvites,
-		"Channels": testChannels,
-		"Messages": testMessages,
-		"Changes":  testChanges,
-		"Reads":    testReads,
-		"Files":    testFiles,
-		"Jobs":     testJobs,
-		"Threads":  testThreads,
-		"Sessions": testSessions,
-		"Settings": testSettings,
-		"Drops":    testDrops,
-		"Deletes":  testDeletes,
-		"ReadJobs": testReadJobs,
-		"Isolated": testIsolation,
-		"Badge":    testBadge,
-		"SyncPage": testSyncPaging,
-		"Keys":     testKeys,
-		"Resets":   testResets,
-		"E2E":      testE2E,
-		"Recovery": testRecovery,
+		"Tx":        testTx,
+		"Users":     testUsers,
+		"Invites":   testInvites,
+		"Channels":  testChannels,
+		"Messages":  testMessages,
+		"Changes":   testChanges,
+		"Reads":     testReads,
+		"Files":     testFiles,
+		"Jobs":      testJobs,
+		"Threads":   testThreads,
+		"Sessions":  testSessions,
+		"Settings":  testSettings,
+		"Drops":     testDrops,
+		"Deletes":   testDeletes,
+		"CallLines": testCallLines,
+		"ReadJobs":  testReadJobs,
+		"Isolated":  testIsolation,
+		"Badge":     testBadge,
+		"SyncPage":  testSyncPaging,
+		"Keys":      testKeys,
+		"Resets":    testResets,
+		"E2E":       testE2E,
+		"Recovery":  testRecovery,
+		"Reminders": testReminders,
 	}
 	for name, f := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -182,22 +184,29 @@ func testUsers(t *testing.T, st store.Store) {
 	}
 
 	// name and dnd change only when asked; a nil dnd with setDND ends it
-	name, until := "Ada", time.Now().Add(time.Hour).Truncate(time.Millisecond)
-	must(t, st.Users().Update(ctx, admin, &name, true, &until))
+	name, since := "Ada", time.Now().Truncate(time.Millisecond)
+	until := since.Add(time.Hour)
+	must(t, st.Users().Update(ctx, admin, &name, true, &model.DND{Since: since, Until: &until, Focus: true}))
 	must(t, st.Users().Update(ctx, admin, nil, false, nil))
-	if got, _ := st.Users().Get(ctx, admin); got.DisplayName != "Ada" || got.DNDUntil == nil || !got.DNDUntil.Equal(until) {
-		t.Fatalf("update: %+v", got)
+	if got, _ := st.Users().Get(ctx, admin); got.DisplayName != "Ada" || got.DND == nil || !got.DND.Since.Equal(since) ||
+		got.DND.Until == nil || !got.DND.Until.Equal(until) || !got.DND.Focus {
+		t.Fatalf("update: %+v %+v", got, got.DND)
+	}
+	must(t, st.Users().Update(ctx, admin, nil, true, &model.DND{Since: since}))
+	if got, _ := st.Users().Get(ctx, admin); got.DND == nil || got.DND.Until != nil || got.DND.Focus {
+		t.Fatalf("dnd until turned off: %+v", got.DND)
 	}
 	must(t, st.Users().Update(ctx, admin, nil, true, nil))
-	if got, _ := st.Users().Get(ctx, admin); got.DNDUntil != nil {
-		t.Fatalf("dnd not ended: %v", got.DNDUntil)
+	if got, _ := st.Users().Get(ctx, admin); got.DND != nil {
+		t.Fatalf("dnd not ended: %v", got.DND)
 	}
 	if names, _ := st.Users().Names(ctx, []int64{admin, bob}); names[admin] != "Ada" || names[bob] != "Bob 2" {
 		t.Fatalf("names %v", names)
 	}
 
-	file, err := st.Files().Reserve(ctx, ws, admin, "avatar", "avatar", "image/png", 10, 0)
+	f, err := st.Files().Reserve(ctx, ws, admin, "avatar", "avatar", "image/png", 10, 0, "disk", diskKey)
 	must(t, err)
+	file := f.ID
 	must(t, st.Users().SetAvatar(ctx, admin, &file))
 	if id, _ := st.Users().AvatarID(ctx, admin); id == nil || *id != file {
 		t.Fatalf("avatar id %v", id)
@@ -995,7 +1004,7 @@ func testFiles(t *testing.T, st store.Store) {
 	errs := make(chan error, 2)
 	for range 2 {
 		wg.Go(func() {
-			_, err := st.Files().Reserve(ctx, ws, admin, "attachment", "a", "text/plain", 60, 100)
+			_, err := st.Files().Reserve(ctx, ws, admin, "attachment", "a", "text/plain", 60, 100, "disk", diskKey)
 			errs <- err
 		})
 	}
@@ -1013,14 +1022,34 @@ func testFiles(t *testing.T, st store.Store) {
 		t.Fatalf("%d uploads over the quota", quota)
 	}
 
-	id, err := st.Files().Reserve(ctx, ws, admin, "attachment", "b.txt", "text/plain", 30, 0)
+	f, err := st.Files().Reserve(ctx, ws, admin, "attachment", "b.txt", "text/plain", 30, 0, "s3", func(id int64) string { return fmt.Sprintf("bucket/%d-x", id) })
 	must(t, err)
-	must(t, st.Files().Ready(ctx, ws, id, 30, 5, "key"))
-	if err := st.Files().Ready(ctx, ws, id, 30, 5, "key"); !errors.Is(err, store.ErrNotFound) {
+	id := f.ID
+	if f.Storage != "s3" || f.Key != fmt.Sprintf("bucket/%d-x", id) || f.WS != ws {
+		t.Fatalf("reserved: %+v", f)
+	}
+	must(t, st.Files().Ready(ctx, ws, id, 30, 5))
+	if err := st.Files().Ready(ctx, ws, id, 30, 5); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("ready twice: %v", err)
 	}
-	if meta, err := st.Files().Meta(ctx, ws, id); err != nil || meta.Name != "b.txt" || meta.ChannelID != nil {
+	if meta, err := st.Files().Meta(ctx, ws, id); err != nil || meta.Name != "b.txt" || meta.ChannelID != nil || meta.Storage != "s3" || meta.Key != f.Key || meta.Size != 5 {
 		t.Fatalf("meta: %+v %v", meta, err)
+	}
+	// the db always knows where a file is: a move points the row elsewhere, once
+	if use, err := st.Files().Use(ctx, ws); err != nil || len(use) != 1 || use[0] != (model.StorageUse{Storage: "s3", Files: 1, Bytes: 5}) {
+		t.Fatalf("use: %+v %v", use, err)
+	}
+	if on, err := st.Files().On(ctx, ws, "s3", 0, 10); err != nil || len(on) != 1 || on[0].ID != id {
+		t.Fatalf("on s3: %+v %v", on, err)
+	}
+	moved := f
+	moved.Size = 5
+	must(t, st.Files().Move(ctx, moved, "disk", "aa/bb/1"))
+	if err := st.Files().Move(ctx, moved, "disk", "aa/bb/2"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("moved from a place it is not: %v", err)
+	}
+	if meta, _ := st.Files().Meta(ctx, ws, id); meta.Storage != "disk" || meta.Key != "aa/bb/1" {
+		t.Fatalf("after move: %+v", meta)
 	}
 	if _, err := st.Files().Meta(ctx, ws+1, id); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("meta from other workspace: %v", err)
@@ -1035,35 +1064,40 @@ func testFiles(t *testing.T, st store.Store) {
 		t.Fatalf("ready bytes %d", used())
 	}
 	freed, err := st.Files().FreeForMessage(ctx, m.ID)
-	if err != nil || !slices.Equal(freed, []int64{id}) || used() != 0 {
+	if err != nil || len(freed) != 1 || freed[0] != (model.StoredFile{ID: id, WS: ws, Storage: "disk", Key: "aa/bb/1", Size: 5}) || used() != 0 {
 		t.Fatalf("free: %v %v, used %d", freed, err, used())
 	}
 
 	// a canceled upload is gone, twice is fine
-	up, err := st.Files().Reserve(ctx, ws, admin, "attachment", "c", "text/plain", 40, 0)
+	upf, err := st.Files().Reserve(ctx, ws, admin, "attachment", "c", "text/plain", 40, 0, "disk", diskKey)
 	must(t, err)
+	up := upf.ID
 	must(t, st.Files().Cancel(ctx, ws, up, 40))
 	must(t, st.Files().Cancel(ctx, ws, up, 40))
 	if _, err := st.Files().Meta(ctx, ws, up); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("canceled: %v", err)
 	}
 	// stale uploads go; ready files go only after unattachedBefore
-	stuck, err := st.Files().Reserve(ctx, ws, admin, "attachment", "d", "text/plain", 10, 0)
+	stuckf, err := st.Files().Reserve(ctx, ws, admin, "attachment", "d", "text/plain", 10, 0, "disk", diskKey)
 	must(t, err)
-	ready, err := st.Files().Reserve(ctx, ws, admin, "attachment", "e", "text/plain", 10, 0)
+	readyf, err := st.Files().Reserve(ctx, ws, admin, "attachment", "e", "text/plain", 10, 0, "disk", diskKey)
 	must(t, err)
-	must(t, st.Files().Ready(ctx, ws, ready, 10, 10, "k2"))
+	stuck, ready := stuckf.ID, readyf.ID
+	must(t, st.Files().Ready(ctx, ws, ready, 10, 10))
 	gone, err := st.Files().FreeStale(ctx, time.Now().Add(time.Minute), time.Now().Add(-time.Hour))
-	if err != nil || len(gone) != 2 || !slices.Contains(gone, stuck) || slices.Contains(gone, ready) {
+	if err != nil || len(gone) != 2 || !slices.Contains(ids(gone), stuck) || slices.Contains(ids(gone), ready) || gone[1].Key != diskKey(stuck) {
 		t.Fatalf("stale: %v %v", gone, err) // the 60 byte upload from the quota check is stuck too
 	}
-	if gone, _ := st.Files().Free(ctx, ready); !slices.Equal(gone, []int64{ready}) || used() != 0 {
+	if gone, _ := st.Files().Free(ctx, ready); !slices.Equal(ids(gone), []int64{ready}) || used() != 0 {
 		t.Fatalf("free one: %v, used %d", gone, used())
 	}
-	// Known: any state counts, a freed id does not
-	again, err := st.Files().Reserve(ctx, ws, admin, "attachment", "f", "text/plain", 1, 0)
+	// Known: any state on disk counts, a freed id or a file in s3 does not
+	againf, err := st.Files().Reserve(ctx, ws, admin, "attachment", "f", "text/plain", 1, 0, "disk", diskKey)
 	must(t, err)
-	if known, err := st.Files().Known(ctx, []int64{ready, again}); err != nil || !slices.Equal(known, []int64{again}) {
+	inS3, err := st.Files().Reserve(ctx, ws, admin, "attachment", "g", "text/plain", 1, 0, "s3", diskKey)
+	must(t, err)
+	again := againf.ID
+	if known, err := st.Files().Known(ctx, []int64{ready, again, inS3.ID}); err != nil || !slices.Equal(known, []int64{again}) {
 		t.Fatalf("known: %v %v", known, err)
 	}
 	if known, err := st.Files().Known(ctx, nil); err != nil || len(known) != 0 {
@@ -1109,6 +1143,55 @@ func testJobs(t *testing.T, st store.Store) {
 	if due, _ := st.Notify().Due(ctx, now.Add(24*time.Hour), 10); len(due) != 0 {
 		t.Fatal("dropped job is due")
 	}
+
+	// focus mode: a held job keeps its break time; an urgent message ends the
+	// hold and brings the time closer; Release makes held jobs due now
+	put := func(j model.Job) {
+		t.Helper()
+		j.UserID, j.ChannelID, j.MessageID = bob, ch, m.ID
+		must(t, st.Notify().UpsertJobs(ctx, []model.Job{j}))
+	}
+	put(model.Job{RunAt: now.Add(time.Hour), Held: true})
+	put(model.Job{RunAt: now.Add(time.Hour), Held: true})
+	if due, _ := st.Notify().Due(ctx, now.Add(time.Hour), 10); len(due) != 1 || !due[0].Held || due[0].Urgent || due[0].Count != 2 {
+		t.Fatalf("held: %+v", due)
+	}
+	put(model.Job{RunAt: now.Add(time.Minute), Urgent: true})
+	if due, _ := st.Notify().Due(ctx, now.Add(time.Minute), 10); len(due) != 1 || due[0].Held || !due[0].Urgent {
+		t.Fatalf("urgent on a held job: %+v", due)
+	}
+	later, err := st.Messages().InsertTop(ctx, ws, ch, admin, clientID(), "lunch?")
+	must(t, err)
+	must(t, st.Notify().UpsertJobs(ctx, []model.Job{{UserID: bob, ChannelID: ch, MessageID: later.ID, RunAt: now.Add(time.Hour), Held: true}}))
+	// still urgent, so not held, and the push stays the urgent message
+	if due, _ := st.Notify().Due(ctx, now.Add(time.Minute), 10); len(due) != 1 || due[0].Held || due[0].MessageID != m.ID {
+		t.Fatalf("held after urgent: %+v", due)
+	}
+	must(t, st.Notify().Pushed(ctx, key, now))
+	put(model.Job{RunAt: now.Add(time.Hour), Held: true}) // a new round starts clean
+	if due, _ := st.Notify().Due(ctx, now.Add(time.Hour), 10); len(due) != 1 || !due[0].Held || due[0].Urgent || due[0].Count != 1 {
+		t.Fatalf("new round after urgent: %+v", due)
+	}
+	must(t, st.Notify().Drop(ctx, key))
+	put(model.Job{RunAt: now.Add(time.Minute)})
+	must(t, st.Notify().Hold(ctx, key, now.Add(time.Hour)))
+	if due, _ := st.Notify().Due(ctx, now.Add(time.Minute), 10); len(due) != 0 {
+		t.Fatalf("hold did not delay: %+v", due)
+	}
+	must(t, st.Notify().Release(ctx, bob, now))
+	if due, _ := st.Notify().Due(ctx, now, 10); len(due) != 1 || !due[0].Held {
+		t.Fatalf("release: %+v", due)
+	}
+	since := now.Add(-time.Minute)
+	must(t, st.Users().Update(ctx, bob, nil, true, &model.DND{Since: since, Focus: true}))
+	if due, _ := st.Notify().Due(ctx, now, 10); len(due) != 1 || due[0].DND == nil || !due[0].DND.Since.Equal(since) || !due[0].DND.Focus {
+		t.Fatalf("dnd of a due job: %+v", due)
+	}
+	if list, _, _ := st.Notify().Recipients(ctx, ch, m.ID, 0, []int64{bob}); len(list) != 1 || list[0].DND == nil || !list[0].DND.Focus {
+		t.Fatalf("dnd of a recipient: %+v", list)
+	}
+	must(t, st.Users().Update(ctx, bob, nil, true, nil))
+	must(t, st.Notify().Drop(ctx, key))
 
 	list, dm, err := st.Notify().Recipients(ctx, ch, m.ID, 0, []int64{bob})
 	if err != nil || dm || len(list) != 1 || list[0].UserID != bob || list[0].NotifyLevel != "all" {
@@ -1591,10 +1674,10 @@ func testIsolation(t *testing.T, st store.Store) {
 			t.Fatal("B's channel is open through workspace A")
 		}
 	}
-	id, err := st.Files().Reserve(ctx, wsB, adminB, "avatar", "a", "image/png", 1, 0)
+	fb, err := st.Files().Reserve(ctx, wsB, adminB, "avatar", "a", "image/png", 1, 0, "disk", diskKey)
 	must(t, err)
-	must(t, st.Files().Ready(ctx, wsB, id, 1, 1, "k"))
-	if _, err := st.Files().Meta(ctx, wsA, id); !errors.Is(err, store.ErrNotFound) {
+	must(t, st.Files().Ready(ctx, wsB, fb.ID, 1, 1))
+	if _, err := st.Files().Meta(ctx, wsA, fb.ID); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("B's file through A: %v", err)
 	}
 	m, err := st.Messages().InsertTop(ctx, wsB, chB, adminB, clientID(), "b")
@@ -1697,5 +1780,244 @@ func testSyncPaging(t *testing.T, st store.Store) {
 	}
 	if !slices.Equal(got, []int64{newer.ID, old.ID}) {
 		t.Fatalf("pages of one: %v, want %d then %d", got, newer.ID, old.ID)
+	}
+}
+
+func testReminders(t *testing.T, st store.Store) {
+	ws, admin, ch := seed(t, st)
+	bob := user(t, st, ws, "bob@x.co")
+	msg, err := st.Messages().InsertTop(ctx, ws, ch, bob, clientID(), "hi")
+	must(t, err)
+
+	// the bot: one per workspace, no login, not countable, not deactivatable.
+	// A user with the address a bot could have does not block it.
+	user(t, st, ws, "budgie@bot.invalid")
+	bot, err := st.Users().Bot(ctx, ws)
+	must(t, err)
+	again, err := st.Users().Bot(ctx, ws)
+	if err != nil || again.ID != bot.ID || !bot.Bot || bot.DisplayName != "Budgie" {
+		t.Fatalf("bot: %+v %+v %v", bot, again, err)
+	}
+	other, _, _ := seed(t, st)
+	if b2, _ := st.Users().Bot(ctx, other); b2.ID == bot.ID {
+		t.Fatal("bot shared across workspaces")
+	}
+	if _, err := st.Users().Login(ctx, ""); !errors.Is(err, store.ErrNotFound) || bot.Email != "" {
+		t.Fatalf("bot login: %v", err)
+	}
+	if n, _ := st.Users().CountActive(ctx, ws, []int64{bot.ID, bob}); n != 1 {
+		t.Fatalf("bot counted: %d", n)
+	}
+	if err := st.Users().Deactivate(ctx, ws, bot.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("bot deactivated: %v", err)
+	}
+	if err := st.Users().SetReset(ctx, ws, bot.ID, []byte("h"), time.Now().Add(time.Hour), 0); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("bot reset: %v", err)
+	}
+	if list, _ := st.Users().List(ctx, ws); !slices.ContainsFunc(list, func(u model.User) bool { return u.Bot }) {
+		t.Fatal("bot not in the list")
+	}
+
+	// only the bot writes in its dm
+	dm, _, err := st.Channels().OpenDM(ctx, ws, "budgie", bot.ID, []int64{bot.ID, admin})
+	must(t, err)
+	if ok, _ := st.Channels().CanWrite(ctx, ws, dm, admin); ok {
+		t.Fatal("user writes in the bot dm")
+	}
+	if ok, _ := st.Channels().CanWrite(ctx, ws, dm, bot.ID); !ok {
+		t.Fatal("bot cannot write in its dm")
+	}
+	if ok, _ := st.Channels().CanWrite(ctx, ws, ch, admin); !ok {
+		t.Fatal("channel not writable")
+	}
+	note, err := st.Messages().InsertTop(ctx, ws, dm, bot.ID, clientID(), "Reminder")
+	must(t, err)
+	must(t, st.Messages().SetRef(ctx, note.ID, msg.ID))
+	if got, _ := st.Messages().Get(ctx, note.ID); got.RefID == nil || *got.RefID != msg.ID {
+		t.Fatalf("ref: %v", got.RefID)
+	}
+	if got, _ := st.Messages().Get(ctx, msg.ID); got.RefID != nil {
+		t.Fatalf("plain message has a ref: %v", *got.RefID)
+	}
+	if a, _ := st.Channels().Access(ctx, ws, ch, admin); a.Name != "general" {
+		t.Fatalf("access name %q", a.Name)
+	}
+
+	now := time.Now()
+	later, err := st.Reminders().Create(ctx, admin, msg.ID, now.Add(2*time.Hour))
+	must(t, err)
+	due, err := st.Reminders().Create(ctx, admin, msg.ID, now.Add(-time.Minute))
+	must(t, err)
+	bobs, err := st.Reminders().Create(ctx, bob, msg.ID, now.Add(-2*time.Minute))
+	must(t, err)
+	if later.State != "pending" || later.MessageID != msg.ID || !later.RemindAt.Equal(now.Add(2*time.Hour).Truncate(time.Millisecond)) {
+		t.Fatalf("created: %+v", later)
+	}
+	if n, _ := st.Reminders().CountPending(ctx, admin); n != 2 {
+		t.Fatalf("pending %d", n)
+	}
+	if list, _ := st.Reminders().List(ctx, admin, false); len(list) != 2 || list[0].ID != due.ID || list[1].ID != later.ID {
+		t.Fatalf("open list: %+v", list)
+	}
+	if err := st.Reminders().Done(ctx, bob, later.ID, now); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("done by someone else: %v", err)
+	}
+	if err := st.Reminders().Delete(ctx, bob, later.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("delete by someone else: %v", err)
+	}
+
+	list, err := st.Reminders().Due(ctx, now, 10)
+	if err != nil || len(list) != 2 || list[0].ID != bobs.ID || list[1].ID != due.ID ||
+		list[1].UserID != admin || list[1].WS != ws || list[1].MessageID != msg.ID || list[1].Deactivated {
+		t.Fatalf("due: %+v %v", list, err)
+	}
+	must(t, st.Reminders().MarkSent(ctx, due.ID, now))
+	if err := st.Reminders().MarkSent(ctx, due.ID, now); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("sent twice: %v", err)
+	}
+	must(t, st.Users().Deactivate(ctx, ws, bob))
+	if list, _ := st.Reminders().Due(ctx, now, 10); len(list) != 1 || !list[0].Deactivated {
+		t.Fatalf("deactivated: %+v", list)
+	}
+	must(t, st.Reminders().Drop(ctx, bobs.ID))
+	if list, _ := st.Reminders().Due(ctx, now, 10); len(list) != 0 {
+		t.Fatalf("due after drop: %+v", list)
+	}
+
+	// done: a pending one never fires, a sent one closes
+	must(t, st.Reminders().Done(ctx, admin, later.ID, now))
+	if err := st.Reminders().Done(ctx, admin, later.ID, now); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("done twice: %v", err)
+	}
+	if list, _ := st.Reminders().Due(ctx, now.Add(3*time.Hour), 10); len(list) != 0 {
+		t.Fatalf("done reminder still due: %+v", list)
+	}
+	if list, _ := st.Reminders().List(ctx, admin, false); len(list) != 1 || list[0].State != "sent" || list[0].SentAt == nil {
+		t.Fatalf("open after done: %+v", list)
+	}
+	must(t, st.Reminders().Done(ctx, admin, due.ID, now.Add(time.Second)))
+	if list, _ := st.Reminders().List(ctx, admin, true); len(list) != 2 || list[0].ID != due.ID || list[1].DoneAt == nil {
+		t.Fatalf("done list: %+v", list)
+	}
+
+	gone, err := st.Reminders().Create(ctx, admin, msg.ID, now.Add(time.Hour))
+	must(t, err)
+	must(t, st.Reminders().Delete(ctx, admin, gone.ID))
+	must(t, st.Reminders().DropOld(ctx, now.Add(-time.Hour)))
+	if list, _ := st.Reminders().List(ctx, admin, true); len(list) != 2 {
+		t.Fatalf("dropped too early: %+v", list)
+	}
+	must(t, st.Reminders().DropOld(ctx, now.Add(time.Hour)))
+	if list, _ := st.Reminders().List(ctx, admin, true); len(list) != 0 {
+		t.Fatalf("old ones left: %+v", list)
+	}
+	if n, _ := st.Reminders().CountPending(ctx, admin); n != 0 {
+		t.Fatalf("pending left: %d", n)
+	}
+}
+
+func diskKey(id int64) string { return fmt.Sprintf("%02x/%02x/%d", id&0xff, (id>>8)&0xff, id) }
+
+func ids(files []model.StoredFile) []int64 {
+	out := make([]int64, len(files))
+	for i, f := range files {
+		out[i] = f.ID
+	}
+	return out
+}
+
+func testCallLines(t *testing.T, st store.Store) {
+	ws, admin, ch := seed(t, st)
+	bob, carol := user(t, st, ws, "bob@x.co"), user(t, st, ws, "carol@x.co")
+	must(t, st.Channels().AddMember(ctx, ch, bob, "all"))
+	must(t, st.Channels().AddMember(ctx, ch, carol, "all"))
+	cursor := func(u int64) int64 {
+		t.Helper()
+		c, err := st.Channels().Get(ctx, u, ch)
+		must(t, err)
+		return c.LastReadSeq
+	}
+	first, err := st.Messages().InsertTop(ctx, ws, ch, admin, clientID(), "started")
+	must(t, err)
+	if _, _, err := st.Messages().ReadChannel(ctx, ch, bob, 1); err != nil {
+		t.Fatal(err)
+	}
+
+	// who read everything still has; carol is behind and stays where she is
+	const started = `{"event":"started","by":"1"}`
+	line, err := st.Messages().InsertCall(ctx, ws, ch, admin, started, false)
+	must(t, err)
+	if line.Seq == nil || *line.Seq != 2 || line.Body != "" || string(line.Call) != started || line.ClientID == "" {
+		t.Fatalf("line: %+v", line)
+	}
+	if cursor(admin) != 2 || cursor(bob) != 2 || cursor(carol) != 0 {
+		t.Fatalf("cursors: %d %d %d", cursor(admin), cursor(bob), cursor(carol))
+	}
+	if got, _ := st.Messages().Get(ctx, first.ID); got.Call != nil {
+		t.Fatalf("plain message has a call: %s", got.Call)
+	}
+
+	// a writer who is behind is not moved past what they did not read, and two lines
+	// of one writer have their own client ids
+	other, err := st.Messages().InsertCall(ctx, ws, ch, carol, started, false)
+	must(t, err)
+	again, err := st.Messages().InsertCall(ctx, ws, ch, carol, started, false)
+	must(t, err)
+	if other.ClientID == again.ClientID {
+		t.Fatalf("same client id: %s", other.ClientID)
+	}
+	if cursor(carol) != 0 || cursor(bob) != 4 {
+		t.Fatalf("cursors: carol %d, bob %d", cursor(carol), cursor(bob))
+	}
+
+	// a missed call moves only its writer
+	missed, err := st.Messages().InsertCall(ctx, ws, ch, admin, `{"event":"ended","by":"1","missed":true}`, true)
+	must(t, err)
+	if cursor(admin) != 5 || cursor(bob) != 4 {
+		t.Fatalf("after missed: admin %d, bob %d", cursor(admin), cursor(bob))
+	}
+
+	// no text, so no search finds it
+	found, err := st.Messages().Search(ctx, admin, []string{"started"}, 1<<62, 10)
+	if err != nil || len(found) != 1 || found[0].ID != first.ID {
+		t.Fatalf("search: %v %v", found, err)
+	}
+
+	// a job goes back to a message that notifies: a missed call does, another line does not
+	now := time.Now()
+	job := func(m model.Message) {
+		t.Helper()
+		must(t, st.Notify().UpsertJobs(ctx, []model.Job{{UserID: bob, ChannelID: ch, MessageID: m.ID, RunAt: now}}))
+	}
+	back := func(m model.Message) int64 {
+		t.Helper()
+		if _, err := st.Messages().Delete(ctx, m.ID); err != nil {
+			t.Fatal(err)
+		}
+		list, err := st.Notify().Due(ctx, now.Add(time.Second), 10)
+		must(t, err)
+		if len(list) != 1 {
+			t.Fatalf("jobs: %+v", list)
+		}
+		return list[0].MessageID
+	}
+	job(missed)
+	plain, err := st.Messages().InsertTop(ctx, ws, ch, admin, clientID(), "x")
+	must(t, err)
+	job(plain)
+	if got := back(plain); got != missed.ID {
+		t.Fatalf("job went to %d, not the missed call %d", got, missed.ID)
+	}
+	must(t, st.Notify().Drop(ctx, model.JobKey{UserID: bob, ChannelID: ch}))
+	before, err := st.Messages().InsertTop(ctx, ws, ch, admin, clientID(), "x")
+	must(t, err)
+	job(before)
+	_, err = st.Messages().InsertCall(ctx, ws, ch, admin, started, false)
+	must(t, err)
+	last, err := st.Messages().InsertTop(ctx, ws, ch, admin, clientID(), "x")
+	must(t, err)
+	job(last)
+	if got := back(last); got != before.ID {
+		t.Fatalf("job went to %d, past the line to %d", got, before.ID)
 	}
 }

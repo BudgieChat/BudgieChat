@@ -24,6 +24,7 @@ import (
 	"golang.org/x/crypto/acme/autocert"
 
 	"github.com/budgiechat/budgiechat/internal/auth"
+	"github.com/budgiechat/budgiechat/internal/call"
 	"github.com/budgiechat/budgiechat/internal/file"
 	"github.com/budgiechat/budgiechat/internal/httpx"
 	"github.com/budgiechat/budgiechat/internal/license"
@@ -57,10 +58,20 @@ func main() {
 //
 //	chat reset-link <email>   prints a link that sets a new password, the way back for an admin who forgot theirs
 //	chat credentials          reads a new password from stdin and prints what /api/setup takes for it (install.sh)
+//	chat move-files s3|disk   moves every uploaded file to that storage; safe to stop and run again
+//	chat upgrade              installs the newest signed release over this binary and restarts budgie (sudo)
+//	chat version              prints the release this binary is
 func command(ctx context.Context, in io.Reader, out io.Writer, args []string) error {
 	switch {
+	case len(args) == 1 && args[0] == "upgrade":
+		return upgrade(ctx, out)
+	case len(args) == 1 && args[0] == "version":
+		_, err := fmt.Fprintln(out, version)
+		return err
 	case len(args) == 2 && args[0] == "reset-link":
 		return resetLink(ctx, out, args[1])
+	case len(args) == 2 && args[0] == "move-files":
+		return moveFiles(ctx, out, args[1])
 	case len(args) == 1 && args[0] == "credentials":
 		b, err := io.ReadAll(io.LimitReader(in, 1024))
 		if err != nil {
@@ -72,7 +83,64 @@ func command(ctx context.Context, in io.Reader, out io.Writer, args []string) er
 		}
 		return json.NewEncoder(out).Encode(user.Credentials(password))
 	}
-	return errors.New("usage: chat reset-link <email>, or chat credentials < password")
+	return errors.New("usage: chat reset-link <email>, chat credentials < password, chat move-files s3|disk, chat upgrade or chat version")
+}
+
+// startCalls opens the media port (CALL_PORT, "off" for no calls). The chat works
+// without it, so a port that cannot be opened turns calls off and nothing else. It
+// opens before the web server does, so a port that one needs must be left to it.
+func startCalls(hub *realtime.Hub, db store.Store, listen []string) *call.Manager {
+	port := env("CALL_PORT", "7882")
+	if port == "off" {
+		return nil
+	}
+	for _, addr := range listen {
+		if _, p, err := net.SplitHostPort(addr); err == nil && p == port {
+			slog.Warn("calls are off: CALL_PORT is the port of the web server", "port", port)
+			return nil
+		}
+	}
+	cfg := call.Config{UDPAddr: ":" + port, TCPAddr: ":" + port}
+	if ips := env("CALL_PUBLIC_IP", ""); ips != "" {
+		cfg.PublicIPs = strings.Split(ips, ",")
+	}
+	calls, err := call.New(cfg, call.Deps{Hub: hub,
+		Access: func(ctx context.Context, ws, channel, user int64, write bool) bool {
+			return hub.Access(ctx, ws, channel, user, write)
+		},
+		Members: db.Channels().MemberIDs})
+	if err != nil {
+		slog.Warn("calls are off", "err", err)
+		return nil
+	}
+	slog.Info("calls are on", "port", port, "public_ip", cfg.PublicIPs)
+	return calls
+}
+
+func moveFiles(ctx context.Context, out io.Writer, to string) error {
+	dataDir := env("DATA_DIR", "data")
+	db, err := sqlite.Open(ctx, filepath.Join(dataDir, "budgie.db"))
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	st, err := settings.Load(ctx, db)
+	if err != nil {
+		return err
+	}
+	stores := file.Stores{Disk: file.Disk{Dir: filepath.Join(dataDir, "files")}, Settings: st}
+	ids, err := db.Workspaces().IDs(ctx)
+	if err != nil {
+		return err
+	}
+	for _, ws := range ids {
+		n, err := file.Move(ctx, db, stores, ws, to, out)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "workspace %d: moved %d to %s\n", ws, n, to)
+	}
+	return nil
 }
 
 // passwordProblem is the web client's rule without its guess score, which needs
@@ -155,7 +223,7 @@ func run() error {
 	}
 	bg.Go(func() {
 		repeat(ctx, time.Hour, "file cleanup", func(ctx context.Context) error {
-			return file.Cleanup(ctx, db, disk)
+			return file.Cleanup(ctx, db, file.Stores{Disk: disk, Settings: st})
 		})
 	})
 	bg.Go(func() {
@@ -181,15 +249,14 @@ func run() error {
 			return out
 		},
 		func(ws int64, key string) int { return settings.Get[int](st, ws, key) },
-		notify.Deliverer{Store: db, Sender: sender, Content: func(ws int64) string { return settings.Get[string](st, ws, "push.content") }}.Send)
-	bg.Go(func() { keep(ctx, "notify worker", worker.Run) })
+		notify.Deliverer{Store: db, Sender: sender}.Send)
 
 	// pro.Get is nil unless this binary was built with the pro tag
 	lic, err := license.Load(ctx, auth.Guard(db), pro.Get(), hub)
 	if err != nil {
 		return err
 	}
-	slog.Info("pro", "built", lic.Built(), "revision", proRevision)
+	slog.Info("pro", "version", version, "built", lic.Built(), "revision", proRevision)
 
 	if v := os.Getenv("TRUSTED_PROXIES"); v != "" {
 		if httpx.TrustedProxies, err = httpx.ParseProxies(v); err != nil {
@@ -209,16 +276,24 @@ func run() error {
 	if domain != "" {
 		addr = ":443"
 	}
+	listen := env("LISTEN_ADDR", addr)
+	callsListen := []string{listen}
+	if domain != "" {
+		callsListen = append(callsListen, ":80")
+	}
+	calls := startCalls(hub, db, callsListen)
 	srv := &http.Server{
-		Addr: env("LISTEN_ADDR", addr),
+		Addr: listen,
 		Handler: server.New(server.Deps{Store: db, Settings: st, Auth: a, Hub: hub, Disk: disk, Push: sender,
-			License: lic, SetupCode: setupCode}),
+			License: lic, SetupCode: setupCode, Worker: worker, Calls: calls}),
 		ReadHeaderTimeout: 10 * time.Second,
 		// a body that never comes must not hold the conn, also on routes that do not read
 		// it. Uploads extend it with SetBodyDeadline; a websocket hijack clears it
 		ReadTimeout: 30 * time.Second,
 		IdleTimeout: 2 * time.Minute,
 	}
+	// after server.New, which gives it the reminders and focus mode
+	bg.Go(func() { keep(ctx, "notify worker", worker.Run) })
 	// Shutdown does not wait for hijacked websockets
 	srv.RegisterOnShutdown(hub.CloseAll)
 	errc := make(chan error, 2)
@@ -254,6 +329,10 @@ func run() error {
 	case err := <-errc:
 		return err
 	case <-ctx.Done():
+	}
+	// before the sockets close, so that people in a call are told
+	if calls != nil {
+		calls.Close()
 	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

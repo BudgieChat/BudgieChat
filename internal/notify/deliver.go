@@ -6,33 +6,30 @@ import (
 	"log/slog"
 	"strconv"
 	"time"
-	"unicode/utf8"
 
-	"github.com/budgiechat/budgiechat/internal/markdown"
 	"github.com/budgiechat/budgiechat/internal/push"
 	"github.com/budgiechat/budgiechat/model"
 	"github.com/budgiechat/budgiechat/store"
 )
 
-const maxPushText = 200 // characters; the lock screen shows less anyway
-
-// Deliverer sends a worker's push to every phone of the user.
+// Deliverer sends a worker's push to every phone of the user. A push holds
+// only ids: no text, sender or channel name goes through the relay, Apple or
+// Google. The app fetches the message with GET /api/messages/{id} and writes
+// the notification itself.
 type Deliverer struct {
-	Store   store.Store
-	Sender  push.Sender
-	Content func(ws int64) string // push.content: full, sender or none
+	Store  store.Store
+	Sender push.Sender
 }
 
 var retryAfter = time.Second
 
-// Send formats p, sends it to each token and drops tokens the platform says are dead.
+// Send sends p to each token and drops tokens the platform says are dead.
 func (d Deliverer) Send(ctx context.Context, p Push) {
 	w, ok := d.workspace(ctx, p.WS)
 	if !ok {
 		return
 	}
 	uid := w.UID
-	title, body := d.text(ctx, p)
 	collapse := collapseID(uid, p.ChannelID, p.RootID)
 	data := map[string]string{
 		"workspace":  uid,
@@ -43,7 +40,30 @@ func (d Deliverer) Send(ctx context.Context, p Push) {
 		data["root_id"] = strconv.FormatInt(p.RootID, 10)
 	}
 	for _, t := range p.Tokens {
-		d.send(ctx, t, push.Message{Platform: t.Platform, Token: t.Value, Title: title, Body: body, Badge: p.Badge, Collapse: collapse, Data: data,
+		d.send(ctx, t, push.Message{Platform: t.Platform, Token: t.Value, Badge: p.Badge, Collapse: collapse, Data: data,
+			RelaySecret: w.RelaySecret})
+	}
+}
+
+// Digest tells the user's phones how many notifications a quiet focus phase
+// kept back. The app writes "N unread messages" itself.
+func (d Deliverer) Digest(ctx context.Context, ws, userID int64, count int) {
+	w, ok := d.workspace(ctx, ws)
+	if !ok {
+		return
+	}
+	tokens, err := d.Store.Sessions().PushTokens(ctx, userID)
+	var badge int
+	if err == nil {
+		badge, err = d.Store.Notify().Badge(ctx, userID)
+	}
+	if err != nil {
+		slog.Warn("digest push not sent", "user", userID, "err", err)
+		return
+	}
+	data := map[string]string{"workspace": w.UID, "kind": "digest", "count": strconv.Itoa(count)}
+	for _, t := range tokens {
+		d.send(ctx, t, push.Message{Platform: t.Platform, Token: t.Value, Badge: badge, Collapse: "d:" + w.UID, Data: data,
 			RelaySecret: w.RelaySecret})
 	}
 }
@@ -111,48 +131,4 @@ func collapseID(uid string, channelID, rootID int64) string {
 		return "t:" + uid + ":" + strconv.FormatInt(rootID, 10)
 	}
 	return "c:" + uid + ":" + strconv.FormatInt(channelID, 10)
-}
-
-// text is the title and body of a push. The message text is only read when push.content
-// lets it out; mentions show the current names.
-func (d Deliverer) text(ctx context.Context, p Push) (string, string) {
-	content := "full"
-	if d.Content != nil {
-		content = d.Content(p.WS)
-	}
-	if content == "full" && p.Encrypted {
-		content = "sender"
-	}
-	if content != "full" {
-		return pushText(content, p, "")
-	}
-	tree := markdown.Parse(p.Body)
-	users, _, _ := markdown.Mentions(tree)
-	names := map[string]string{}
-	if len(users) > 0 {
-		byID, _ := d.Store.Users().Names(ctx, users) // no names: mentions show as ids
-		for id, name := range byID {
-			names[strconv.FormatInt(id, 10)] = name
-		}
-	}
-	text := markdown.PlainText(tree, names)
-	if utf8.RuneCountInString(text) > maxPushText {
-		text = string([]rune(text)[:maxPushText-1]) + "…"
-	}
-	return pushText(content, p, text)
-}
-
-// pushText words a push for push.content. With a relay, everything here passes
-// through it, so sender and none keep the message (and with none, who wrote it) out.
-func pushText(content string, p Push, text string) (title, body string) {
-	switch content {
-	case "none":
-		return "New message", ""
-	case "sender":
-		text = "New message"
-	}
-	if p.DM {
-		return p.SenderName, text
-	}
-	return "#" + p.ChannelName, p.SenderName + ": " + text
 }

@@ -1,4 +1,5 @@
-// Package file stores uploads on local disk and serves them to people who may see them.
+// Package file stores uploads and serves them to people who may see them. The
+// bytes are in a Storage: this server's disk, or an s3 bucket.
 package file
 
 import (
@@ -10,7 +11,6 @@ import (
 	"mime"
 	"mime/multipart"
 	"net/http"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -20,6 +20,7 @@ import (
 	"github.com/budgiechat/budgiechat/internal/auth"
 	"github.com/budgiechat/budgiechat/internal/httpx"
 	"github.com/budgiechat/budgiechat/internal/settings"
+	"github.com/budgiechat/budgiechat/model"
 	"github.com/budgiechat/budgiechat/store"
 )
 
@@ -29,11 +30,11 @@ const multipartSlack = 64 << 10
 type Handler struct {
 	st       store.Store
 	settings *settings.Store
-	Disk     Disk
+	Files    Stores
 }
 
-func NewHandler(st store.Store, settings *settings.Store, d Disk) *Handler {
-	return &Handler{st: st, settings: settings, Disk: d}
+func NewHandler(st store.Store, settings *settings.Store, files Stores) *Handler {
+	return &Handler{st: st, settings: settings, Files: files}
 }
 
 // Upload is POST /api/files with one multipart part named "file".
@@ -50,8 +51,9 @@ func (h *Handler) Upload(w http.ResponseWriter, r *http.Request) {
 		tooLarge(w)
 		return
 	}
-	// the quota alone does not do: on a small disk it can be bigger than the disk
-	if !h.Disk.room(r.ContentLength) {
+	// the quota alone does not do: on a small disk it can be bigger than the
+	// disk, and every upload lands in its tmp folder first
+	if !h.Files.Disk.room(r.ContentLength) {
 		httpx.Error(w, http.StatusInsufficientStorage, "disk_full", "the server disk has no room for this file")
 		return
 	}
@@ -65,7 +67,7 @@ func (h *Handler) Upload(w http.ResponseWriter, r *http.Request) {
 	h.store(w, r, s, p.FileName(), p.Header.Get("Content-Type"), p, maxFile, quota)
 }
 
-// SetBodyDeadline gives the client a minute per 10 MB, at least one, to send a
+// SetBodyDeadline gives the client a minute plus a minute per 10 MB to send a
 // body of n bytes: a stalled upload must not sit on its quota reservation.
 func SetBodyDeadline(w http.ResponseWriter, n int64) {
 	// the recorder in tests has no deadline, that is fine
@@ -100,9 +102,13 @@ func tooLarge(w http.ResponseWriter) {
 func (h *Handler) store(w http.ResponseWriter, r *http.Request, s auth.Session, name, typ string, body io.Reader, maxFile, quota int64) {
 	ctx := r.Context()
 	reserved := r.ContentLength
-	id, err := h.st.Files().Reserve(ctx, s.WorkspaceID, s.UserID, "attachment", cleanName(name), cleanMime(typ), reserved, quota)
+	f, to, err := reserve(ctx, h.st, h.Files, s.WorkspaceID, s.UserID, "attachment", cleanName(name), cleanMime(typ), reserved, quota)
 	if errors.Is(err, ErrQuota) {
 		httpx.Error(w, http.StatusRequestEntityTooLarge, "quota_exceeded", "the workspace has no room for this file")
+		return
+	}
+	if errors.Is(err, ErrStorageNotSet) {
+		httpx.Error(w, http.StatusServiceUnavailable, "storage_not_set", "files go to s3, but the s3 settings are not complete")
 		return
 	}
 	if err != nil {
@@ -111,18 +117,19 @@ func (h *Handler) store(w http.ResponseWriter, r *http.Request, s auth.Session, 
 	}
 
 	rd := &bodyReader{r: body}
-	n, err := h.Disk.writeTmp(id, io.LimitReader(rd, maxFile+1))
+	n, err := h.Files.Disk.writeTmp(f.ID, io.LimitReader(rd, maxFile+1))
 	if err == nil && n <= maxFile {
-		err = confirm(ctx, h.st, h.Disk, s.WorkspaceID, id, reserved, n)
+		err = confirm(ctx, h.st, to, h.Files.Disk.tmp(f.ID), f, reserved, n)
 		if err == nil {
-			httpx.JSON(w, http.StatusCreated, Info{ID: id, Name: cleanName(name), Mime: cleanMime(typ), Size: n})
+			h.Files.Disk.removeTmp(f.ID) // s3 read it; on disk it moved
+			httpx.JSON(w, http.StatusCreated, Info{ID: f.ID, Name: cleanName(name), Mime: cleanMime(typ), Size: n})
 			return
 		}
 	}
 	// the client may be gone, so do not tie the cleanup to its context
-	os.Remove(h.Disk.tmp(id)) // confirm removed the stored file if it was ours
-	if cerr := h.st.Files().Cancel(context.WithoutCancel(ctx), s.WorkspaceID, id, reserved); cerr != nil && !errors.Is(cerr, store.ErrNotFound) {
-		slog.Warn("upload not canceled, cleanup will do it", "id", id, "err", cerr)
+	h.Files.Disk.removeTmp(f.ID) // confirm removed the stored file if it was ours
+	if cerr := h.st.Files().Cancel(context.WithoutCancel(ctx), s.WorkspaceID, f.ID, reserved); cerr != nil && !errors.Is(cerr, store.ErrNotFound) {
+		slog.Warn("upload not canceled, cleanup will do it", "id", f.ID, "err", cerr)
 	}
 	switch {
 	case n > maxFile:
@@ -159,9 +166,19 @@ type Info struct {
 	Size int64  `json:"size"`
 }
 
+// cleanName drops what cannot be seen, so a name shows what the file is.
 func cleanName(name string) string {
+	if !utf8.ValidString(name) {
+		return "file"
+	}
+	name = strings.Map(func(r rune) rune {
+		if httpx.Hidden(r) {
+			return -1
+		}
+		return r
+	}, name)
 	name = filepath.Base(strings.ReplaceAll(name, "\\", "/"))
-	if name == "." || name == "/" || name == "" || !utf8.ValidString(name) {
+	if name == "." || name == "/" || name == "" {
 		return "file"
 	}
 	if len(name) > 255 {
@@ -217,17 +234,11 @@ func (h *Handler) Download(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	f, err := os.Open(h.Disk.path(Key(id)))
-	if errors.Is(err, fs.ErrNotExist) {
-		slog.Error("file is in the db but not on disk", "id", id)
-		httpx.NotFound(w)
-		return
-	}
+	from, err := h.Files.For(s.WorkspaceID, meta.Storage)
 	if err != nil {
 		httpx.Internal(w, r, err)
 		return
 	}
-	defer f.Close()
 	disposition := "attachment"
 	if slices.Contains(inline, typ) {
 		disposition = "inline"
@@ -238,5 +249,45 @@ func (h *Handler) Download(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Security-Policy", "sandbox")
 	w.Header().Set("Content-Disposition", mime.FormatMediaType(disposition, map[string]string{"filename": name}))
 	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable") // an id never gets other bytes
-	http.ServeContent(w, r, name, meta.CreatedAt, f)
+	err = from.Serve(w, r, meta.Key, meta.CreatedAt)
+	if errors.Is(err, fs.ErrNotExist) {
+		slog.Error("file is in the db but not in its storage", "id", id, "storage", meta.Storage)
+		for _, k := range []string{"Content-Type", "Content-Disposition", "Cache-Control"} {
+			w.Header().Del(k)
+		}
+		httpx.NotFound(w)
+		return
+	}
+	if err != nil {
+		httpx.Internal(w, r, err)
+	}
+}
+
+// Storage is GET /api/admin/storage: how many files each storage holds, so the
+// admin sees what a move would take.
+func (h *Handler) Storage(w http.ResponseWriter, r *http.Request) {
+	use, err := h.st.Files().Use(r.Context(), auth.FromContext(r.Context()).WorkspaceID)
+	if err != nil {
+		httpx.Internal(w, r, err)
+		return
+	}
+	if use == nil {
+		use = []model.StorageUse{}
+	}
+	httpx.JSON(w, http.StatusOK, map[string]any{"use": use})
+}
+
+// TestStorage is POST /api/admin/storage/test: it writes, reads and deletes a
+// small object with the saved s3 settings and answers with s3's own words.
+func (h *Handler) TestStorage(w http.ResponseWriter, r *http.Request) {
+	err := S3FromSettings(h.settings, auth.FromContext(r.Context()).WorkspaceID).Check(r.Context())
+	if errors.Is(err, ErrStorageNotSet) {
+		httpx.Error(w, http.StatusBadRequest, "storage_not_set", "set s3.endpoint, s3.region, s3.bucket, s3.access_key and s3.secret_key first")
+		return
+	}
+	if err != nil {
+		httpx.Error(w, http.StatusBadGateway, "storage_failed", err.Error())
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }

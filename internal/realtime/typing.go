@@ -41,12 +41,15 @@ func (h *Hub) setView(ctx context.Context, cn *conn, key viewKey) {
 // so someone just removed from a channel hears no more typing there.
 func (h *Hub) LeftChannel(userID, channelID int64) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	for cn := range h.users[userID] {
 		cn.left++
 		if cn.view.channel == channelID {
 			h.unview(cn)
 		}
+	}
+	h.mu.Unlock()
+	if h.Calls != nil {
+		h.Calls.LeftChannel(userID, channelID)
 	}
 }
 

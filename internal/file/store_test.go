@@ -32,12 +32,13 @@ func TestUploadSteps(t *testing.T) {
 	d := Disk{Dir: t.TempDir()}
 
 	// reserve the request length, store the real size, give the rest back
-	id, err := db.Files().Reserve(ctx, ws, user, "attachment", "a.txt", "text/plain", 500, 0)
+	f, err := db.Files().Reserve(ctx, ws, user, "attachment", "a.txt", "text/plain", 500, 0, "disk", Key)
 	if err != nil {
 		t.Fatal(err)
 	}
+	id := f.ID
 	d.writeTmp(id, strings.NewReader("hello"))
-	if err := confirm(ctx, db, d, ws, id, 500, 5); err != nil {
+	if err := confirm(ctx, db, d, d.tmp(id), f, 500, 5); err != nil {
 		t.Fatal(err)
 	}
 	var state, key string
@@ -46,10 +47,16 @@ func TestUploadSteps(t *testing.T) {
 	if state != "ready" || key != Key(id) || size != 5 || used(t, db, ws) != 5 {
 		t.Fatalf("after confirm: %s %s %d, used %d", state, key, size, used(t, db, ws))
 	}
-	if err := confirm(ctx, db, d, ws, id, 500, 5); !errors.Is(err, errGone) {
-		t.Fatalf("second confirm: %v", err)
+	// cleanup took the row while the bytes were stored: they go too
+	g, _ := db.Files().Reserve(ctx, ws, user, "attachment", "b.txt", "text/plain", 5, 0, "disk", Key)
+	d.writeTmp(g.ID, strings.NewReader("hello"))
+	db.Files().Cancel(ctx, ws, g.ID, 5)
+	if err := confirm(ctx, db, d, d.tmp(g.ID), g, 5, 5); !errors.Is(err, errGone) {
+		t.Fatalf("confirm after cleanup: %v", err)
 	}
-
+	if _, err := os.Stat(d.path(g.Key)); !os.IsNotExist(err) {
+		t.Fatalf("bytes of a freed upload left: %v", err)
+	}
 }
 
 func TestCleanupAndReconcile(t *testing.T) {
@@ -59,13 +66,14 @@ func TestCleanupAndReconcile(t *testing.T) {
 	ws, user := testdb.Seed(t, db)
 	d := Disk{Dir: t.TempDir()}
 	upload := func(kind string, size int64, age time.Duration, ready bool) int64 {
-		id, err := db.Files().Reserve(ctx, ws, user, kind, "f", "text/plain", size, 0)
+		f, err := db.Files().Reserve(ctx, ws, user, kind, "f", "text/plain", size, 0, "disk", Key)
 		if err != nil {
 			t.Fatal(err)
 		}
+		id := f.ID
 		d.writeTmp(id, strings.NewReader(strings.Repeat("x", int(size))))
 		if ready {
-			if err := confirm(ctx, db, d, ws, id, size, size); err != nil {
+			if err := confirm(ctx, db, d, d.tmp(id), f, size, size); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -81,7 +89,7 @@ func TestCleanupAndReconcile(t *testing.T) {
 		t.Fatalf("used before: %d", used(t, db, ws))
 	}
 
-	if err := Cleanup(ctx, db, d); err != nil {
+	if err := Cleanup(ctx, db, Stores{Disk: d}); err != nil {
 		t.Fatal(err)
 	}
 	var left []int64
@@ -179,13 +187,13 @@ func TestRestoredDBSkipsIDsOnDisk(t *testing.T) {
 	if err := SkipUsedIDs(ctx, db, d); err != nil {
 		t.Fatal(err)
 	}
-	id, err := db.Files().Reserve(ctx, ws, user, "attachment", "a.txt", "text/plain", 5, 0)
-	if err != nil || id != 10 {
-		t.Fatalf("reserve after skip: %d %v", id, err)
+	f, err := db.Files().Reserve(ctx, ws, user, "attachment", "a.txt", "text/plain", 5, 0, "disk", Key)
+	if err != nil || f.ID != 10 {
+		t.Fatalf("reserve after skip: %d %v", f.ID, err)
 	}
 
 	os.WriteFile(d.tmp(7), []byte("in between"), 0o600)
-	if err := d.move(7); !errors.Is(err, fs.ErrExist) {
+	if err := d.Put(ctx, Key(7), d.tmp(7), 0); !errors.Is(err, fs.ErrExist) {
 		t.Fatalf("move over a stored file: %v", err)
 	}
 	if b, _ := os.ReadFile(d.path(Key(7))); string(b) != "newer db" {
@@ -195,7 +203,7 @@ func TestRestoredDBSkipsIDsOnDisk(t *testing.T) {
 	// on a clash anyway the upload fails, and the other file stays
 	os.MkdirAll(filepath.Dir(d.path(Key(11))), 0o750)
 	os.WriteFile(d.path(Key(11)), []byte("not ours"), 0o600)
-	if _, err := Save(ctx, db, d, ws, user, "attachment", "b.txt", "text/plain", []byte("x"), 0); err == nil {
+	if _, err := Save(ctx, db, Stores{Disk: d}, ws, user, "attachment", "b.txt", "text/plain", []byte("x"), 0); err == nil {
 		t.Fatal("save over a taken id worked")
 	}
 	if b, _ := os.ReadFile(d.path(Key(11))); string(b) != "not ours" {

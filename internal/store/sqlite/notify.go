@@ -19,8 +19,12 @@ func (s notify) Recipients(ctx context.Context, channelID, messageID, rootID int
 	dm := false
 	rs, err := query(ctx, s.rd(), func(r *sql.Rows) (model.Recipient, error) {
 		var x model.Recipient
-		return x, r.Scan(&x.UserID, &x.Deactivated, &x.Muted, &x.DNDUntil, &x.NotifyLevel, &x.Follows, &x.Mentioned, &dm)
-	}, `SELECT m.user_id, u.deactivated_at IS NOT NULL, m.muted, u.dnd_until, m.notify_level,
+		var since, until *time.Time
+		var focus bool
+		err := r.Scan(&x.UserID, &x.Deactivated, &x.Muted, &since, &until, &focus, &x.NotifyLevel, &x.Follows, &x.Mentioned, &dm)
+		x.DND = model.NewDND(since, until, focus)
+		return x, err
+	}, `SELECT m.user_id, u.deactivated_at IS NOT NULL, m.muted, u.dnd_since, u.dnd_until, u.dnd_focus, m.notify_level,
 		EXISTS (SELECT 1 FROM thread_follows f WHERE f.root_id = ?3 AND f.user_id = m.user_id),
 		EXISTS (SELECT 1 FROM mentions mn WHERE mn.message_id = ?2 AND mn.user_id = m.user_id),
 		c.kind = 'dm'
@@ -39,20 +43,31 @@ func (s notify) UpsertJobs(ctx context.Context, jobs []model.Job) error {
 	type row struct {
 		U, C, R, M int64
 		T          int64 // run_at, unix ms
+		Urgent     bool  `json:",omitempty"`
+		Held       bool  `json:",omitempty"`
 	}
 	rows := make([]row, len(jobs))
 	for i, j := range jobs {
-		rows[i] = row{j.UserID, j.ChannelID, j.RootID, j.MessageID, j.RunAt.UnixMilli()}
+		rows[i] = row{j.UserID, j.ChannelID, j.RootID, j.MessageID, j.RunAt.UnixMilli(), j.Urgent, j.Held}
 	}
 	b, _ := json.Marshal(rows)
 	// "WHERE true" keeps the parser from reading ON CONFLICT as a join
-	_, err := s.wr().ExecContext(ctx, `INSERT INTO notify_jobs (user_id, channel_id, root_id, last_message_id, run_at)
-		SELECT value->>'U', value->>'C', value->>'R', value->>'M', value->>'T' FROM json_each(?1) WHERE true
+	// an urgent message on an open job: the job goes at the urgent one's time
+	// if that is sooner, and no longer waits for a focus break. A held message
+	// on an urgent job does not become its push: only the urgent one goes through dnd
+	_, err := s.wr().ExecContext(ctx, `INSERT INTO notify_jobs (user_id, channel_id, root_id, last_message_id, run_at, urgent, held)
+		SELECT value->>'U', value->>'C', value->>'R', value->>'M', value->>'T',
+			coalesce(value->>'Urgent', 0), coalesce(value->>'Held', 0) FROM json_each(?1) WHERE true
 		ON CONFLICT (user_id, channel_id, root_id) DO UPDATE SET
-			last_message_id = max(last_message_id, excluded.last_message_id),
+			last_message_id = CASE WHEN state = 'pending' AND urgent AND excluded.held THEN last_message_id
+				ELSE max(last_message_id, excluded.last_message_id) END,
 			msg_count = CASE WHEN state = 'pushed' THEN 1 ELSE msg_count + 1 END,
-			run_at = CASE WHEN state = 'pushed' THEN excluded.run_at ELSE run_at END,
+			run_at = CASE WHEN state = 'pushed' THEN excluded.run_at
+				WHEN excluded.urgent THEN min(run_at, excluded.run_at) ELSE run_at END,
 			created_at = CASE WHEN state = 'pushed' THEN ?2 ELSE created_at END,
+			held = CASE WHEN state = 'pushed' THEN excluded.held
+				ELSE (held OR excluded.held) AND NOT (urgent OR excluded.urgent) END,
+			urgent = CASE WHEN state = 'pushed' THEN excluded.urgent ELSE urgent OR excluded.urgent END,
 			state = 'pending', pushed_at = NULL`, string(b), time.Now())
 	return err
 }
@@ -81,16 +96,18 @@ func (s notify) Badge(ctx context.Context, userID int64) (int, error) {
 func (s notify) Due(ctx context.Context, now time.Time, limit int) ([]model.DueJob, error) {
 	return query(ctx, s.rd(), func(r *sql.Rows) (model.DueJob, error) {
 		var j model.DueJob
-		return j, r.Scan(&j.UserID, &j.ChannelID, &j.RootID, &j.MessageID, &j.Count, &j.CreatedAt, &j.WS,
-			&j.Read, &j.Deleted, &j.Deactivated, &j.DNDUntil, &j.DM, &j.Encrypted, &j.ChannelName, &j.SenderName, &j.Body)
+		var since, until *time.Time
+		var focus bool
+		err := r.Scan(&j.UserID, &j.ChannelID, &j.RootID, &j.MessageID, &j.Count, &j.CreatedAt, &j.WS,
+			&j.Read, &j.Deleted, &j.Deactivated, &j.Urgent, &j.Held, &since, &until, &focus)
+		j.DND = model.NewDND(since, until, focus)
+		return j, err
 	}, `SELECT j.user_id, j.channel_id, j.root_id, j.last_message_id, j.msg_count, j.created_at, u.workspace_id,
 		cm.user_id IS NULL OR coalesce(CASE WHEN j.root_id = 0 THEN msg.seq <= cm.last_read_seq ELSE j.last_message_id <= tf.last_read_id END, 1),
-		msg.deleted_at IS NOT NULL, u.deactivated_at IS NOT NULL, u.dnd_until,
-		c.kind = 'dm', msg.e2e IS NOT NULL, coalesce(c.name, ''), s.display_name, msg.body
+		msg.deleted_at IS NOT NULL, u.deactivated_at IS NOT NULL, j.urgent, j.held, u.dnd_since, u.dnd_until, u.dnd_focus
 		FROM notify_jobs j
 		JOIN users u ON u.id = j.user_id
 		JOIN messages msg ON msg.id = j.last_message_id
-		JOIN users s ON s.id = msg.user_id
 		JOIN channels c ON c.id = j.channel_id
 		LEFT JOIN channel_members cm ON cm.channel_id = j.channel_id AND cm.user_id = j.user_id
 		LEFT JOIN thread_follows tf ON tf.root_id = j.root_id AND tf.user_id = j.user_id
@@ -107,6 +124,18 @@ func (s notify) Drop(ctx context.Context, k model.JobKey) error {
 func (s notify) Delay(ctx context.Context, k model.JobKey, runAt time.Time) error {
 	_, err := s.wr().ExecContext(ctx, "UPDATE notify_jobs SET run_at = ? WHERE user_id = ? AND channel_id = ? AND root_id = ?",
 		runAt, k.UserID, k.ChannelID, k.RootID)
+	return err
+}
+
+func (s notify) Hold(ctx context.Context, k model.JobKey, runAt time.Time) error {
+	_, err := s.wr().ExecContext(ctx, "UPDATE notify_jobs SET run_at = ?, held = 1 WHERE user_id = ? AND channel_id = ? AND root_id = ?",
+		runAt, k.UserID, k.ChannelID, k.RootID)
+	return err
+}
+
+func (s notify) Release(ctx context.Context, userID int64, now time.Time) error {
+	_, err := s.wr().ExecContext(ctx, "UPDATE notify_jobs SET run_at = ? WHERE user_id = ? AND held AND state = 'pending'",
+		now, userID)
 	return err
 }
 

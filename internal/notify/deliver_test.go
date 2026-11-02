@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
-	"strings"
 	"testing"
 	"time"
 
@@ -43,14 +42,13 @@ func TestDeliver(t *testing.T) {
 	f := &fakeSender{}
 	d := Deliverer{Store: db, Sender: f}
 
-	d.Send(ctx, Push{WS: ws, UserID: admin, ChannelID: 4, MessageID: 9, ChannelName: "general", SenderName: "Bob",
-		Body:   "hi <@" + itoa(admin) + "> **now**",
+	d.Send(ctx, Push{WS: ws, UserID: admin, ChannelID: 4, MessageID: 9, Badge: 2,
 		Tokens: []Token{{SessionID: phone, Platform: "ios", Value: "alive"}, {SessionID: tablet, Platform: "android", Value: "dead"}}})
 	if len(f.sent) != 2 {
 		t.Fatalf("sent %d", len(f.sent))
 	}
 	m := f.sent[0]
-	if m.Title != "#general" || m.Body != "Bob: hi @Admin now" || m.Collapse != "c:"+w.UID+":4" || m.Data["message_id"] != "9" ||
+	if m.Badge != 2 || m.Collapse != "c:"+w.UID+":4" || m.Data["message_id"] != "9" || m.Data["channel_id"] != "4" ||
 		m.Data["root_id"] != "" || m.Data["workspace"] != w.UID || len(w.UID) != 32 {
 		t.Fatalf("channel push: %+v", m)
 	}
@@ -61,11 +59,11 @@ func TestDeliver(t *testing.T) {
 	}
 
 	f.sent = nil
-	d.Send(ctx, Push{WS: ws, ChannelID: 4, RootID: 7, DM: true, SenderName: "Bob", Body: strings.Repeat("ç", 300),
+	d.Send(ctx, Push{WS: ws, ChannelID: 4, RootID: 7, MessageID: 12,
 		Tokens: []Token{{SessionID: phone, Platform: "ios", Value: "alive"}}})
 	m = f.sent[0]
-	if m.Title != "Bob" || len([]rune(m.Body)) != maxPushText || !strings.HasSuffix(m.Body, "…") || m.Collapse != "t:"+w.UID+":7" || m.Data["root_id"] != "7" {
-		t.Fatalf("dm push: %q %q %s", m.Title, m.Body, m.Collapse)
+	if m.Collapse != "t:"+w.UID+":7" || m.Data["root_id"] != "7" || m.Data["message_id"] != "12" || len(m.Data) != 4 {
+		t.Fatalf("thread push: %+v", m)
 	}
 }
 
@@ -85,35 +83,6 @@ func TestDeliverKeepsTokensOnOtherErrors(t *testing.T) {
 	db.DB().QueryRow("SELECT count(*) FROM sessions WHERE push_token IS NOT NULL").Scan(&left)
 	if left != 2 || len(f.sent) != 2 {
 		t.Fatalf("tokens left %d, sent %d", left, len(f.sent))
-	}
-}
-
-// push.content decides what leaves the server, per workspace.
-func TestDeliverContent(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	db := testdb.New(t)
-	ws, _ := testdb.Seed(t, db)
-	for content, want := range map[string][2]string{
-		"none":   {"New message", ""},
-		"sender": {"#general", "Bob: New message"},
-		"full":   {"#general", "Bob: the secret plan"},
-	} {
-		f := &fakeSender{}
-		var asked int64
-		d := Deliverer{Store: db, Sender: f, Content: func(w int64) string { asked = w; return content }}
-		d.Send(ctx, Push{WS: ws, ChannelID: 4, ChannelName: "general", SenderName: "Bob", Body: "the secret plan",
-			Tokens: []Token{{Platform: "ios", Value: "alive"}}})
-		if m := f.sent[0]; m.Title != want[0] || m.Body != want[1] || asked != ws {
-			t.Errorf("%s: %q %q, asked for workspace %d", content, m.Title, m.Body, asked)
-		}
-	}
-	// an encrypted dm has no text the server could show
-	f := &fakeSender{}
-	Deliverer{Store: db, Sender: f}.Send(ctx, Push{WS: ws, DM: true, Encrypted: true, SenderName: "Bob",
-		Tokens: []Token{{Platform: "ios", Value: "alive"}}})
-	if m := f.sent[0]; m.Title != "Bob" || m.Body != "New message" {
-		t.Errorf("encrypted: %q %q", m.Title, m.Body)
 	}
 }
 

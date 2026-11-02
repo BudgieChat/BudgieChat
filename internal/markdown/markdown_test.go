@@ -46,19 +46,17 @@ func TestDeep(t *testing.T) {
 		strings.Repeat("*a _", 200) + "deep x" + strings.Repeat("_ a*", 200),
 		strings.Repeat("![", 200) + "deep x" + strings.Repeat("](https://a.b)", 200),
 	} {
-		if !strings.Contains(PlainText(Parse(in), nil), "deep") {
+		if !strings.Contains(allText(Parse(in)), "deep") {
 			t.Errorf("%.10q...: text is lost", in)
 		}
 	}
 }
 
-func TestPlainText(t *testing.T) {
-	got := PlainText(Parse("hi <@8>, see **this** and <!here>\nnext line\n\n- a\n- b\n\n```go\nx := 1\n```\n[link](https://a.b) <https://c.d>"), map[string]string{"8": "Bob"})
-	want := "hi @Bob, see this and @here\nnext line\na\nb\nx := 1\nlink https://c.d"
-	if got != want {
-		t.Fatalf("got %q\nwant %q", got, want)
+// allText joins every value of a tree, to see that nothing is lost
+func allText(nodes []Node) string {
+	var b strings.Builder
+	for _, n := range nodes {
+		b.WriteString(n.V + allText(n.C))
 	}
-	if got := PlainText(Parse("<@99>"), nil); got != "@99" {
-		t.Fatalf("unknown user: %q", got)
-	}
+	return b.String()
 }

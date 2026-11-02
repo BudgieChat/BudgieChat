@@ -43,7 +43,7 @@ func (f *FCM) Send(ctx context.Context, m Message) error {
 	if err != nil {
 		return err
 	}
-	data := map[string]string{"title": m.Title, "body": m.Body, "tag": m.Collapse, "badge": strconv.Itoa(m.Badge)}
+	data := map[string]string{"tag": m.Collapse, "badge": strconv.Itoa(m.Badge)}
 	if m.Clear {
 		data["clear"] = "1"
 	}

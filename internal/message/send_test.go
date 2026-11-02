@@ -84,7 +84,7 @@ func TestConcurrentSends(t *testing.T) {
 	errs := make(chan error, 40)
 	for i := range 40 {
 		wg.Go(func() {
-			if _, _, _, err := h.send(ctx, s, channels[i%2], 0, uuid(), "hi", nil, nil, false); err != nil {
+			if _, _, _, err := h.send(ctx, s, channels[i%2], 0, uuid(), "hi", nil, nil, false, false); err != nil {
 				errs <- err
 			}
 		})
@@ -126,7 +126,7 @@ func TestSendIsIdempotent(t *testing.T) {
 	created := make(chan bool, 5)
 	for range 5 {
 		wg.Go(func() {
-			m, rev, _, err := h.send(ctx, s, channels[0], 0, id, "once", nil, nil, false)
+			m, rev, _, err := h.send(ctx, s, channels[0], 0, id, "once", nil, nil, false, false)
 			if err != nil {
 				t.Error(err)
 				return
@@ -152,7 +152,7 @@ func TestSendIsIdempotent(t *testing.T) {
 		t.Fatalf("ids %v, created %d times", ids, news)
 	}
 
-	m, rev, _, err := h.send(ctx, s, channels[0], 0, uuid(), "next", nil, nil, false)
+	m, rev, _, err := h.send(ctx, s, channels[0], 0, uuid(), "next", nil, nil, false, false)
 	if err != nil || rev == 0 || *m.Seq != 2 {
 		t.Fatalf("next message: %+v %v %v", m, rev, err)
 	}
@@ -167,7 +167,7 @@ func TestSendNeedsMembership(t *testing.T) {
 	t.Parallel()
 	h, _, s, channels := fixture(t, 1)
 	s.UserID = 999999
-	if _, _, _, err := h.send(context.Background(), s, channels[0], 0, uuid(), "hi", nil, nil, false); err != errCannotWrite {
+	if _, _, _, err := h.send(context.Background(), s, channels[0], 0, uuid(), "hi", nil, nil, false, false); err != errCannotWrite {
 		t.Fatalf("got %v", err)
 	}
 }
@@ -197,18 +197,18 @@ func TestSendWritesMentions(t *testing.T) {
 
 	// members only, never the writer, never inside code
 	body := fmt.Sprintf("<@%d> <@%d> <@%d> <@%d>\n```\n<@%d>\n```", member, member, outsider, s.UserID, coder)
-	m, _, _, err := h.send(ctx, s, channels[0], 0, uuid(), body, nil, nil, false)
+	m, _, _, err := h.send(ctx, s, channels[0], 0, uuid(), body, nil, nil, false, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got := mentioned(m); !slices.Equal(got, []int64{member}) {
 		t.Fatalf("mentions: %v", got)
 	}
-	m, _, _, _ = h.send(ctx, s, channels[0], 0, uuid(), "<!channel> lunch", nil, nil, false)
+	m, _, _, _ = h.send(ctx, s, channels[0], 0, uuid(), "<!channel> lunch", nil, nil, false, false)
 	if got := mentioned(m); !slices.Equal(got, []int64{member, coder}) {
 		t.Fatalf("channel mention: %v", got)
 	}
-	m, _, _, _ = h.send(ctx, s, channels[0], 0, uuid(), "no one", nil, nil, false)
+	m, _, _, _ = h.send(ctx, s, channels[0], 0, uuid(), "no one", nil, nil, false, false)
 	if got := mentioned(m); len(got) != 0 {
 		t.Fatalf("no mention: %v", got)
 	}

@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const maxBody = 1 << 20
@@ -46,13 +47,17 @@ func Internal(w http.ResponseWriter, r *http.Request, err error) {
 }
 
 // Decode reads a JSON body into v; an empty body leaves v as it is.
-// On failure it writes a 400 and returns false.
+// On failure it writes a 400, or a 413 over 1 MB, and returns false.
 func Decode(w http.ResponseWriter, r *http.Request, v any) bool {
 	// the deadline stays: net/http still reads the rest of the body after the
 	// handler. So a JSON request also gets its ctx canceled after bodyWithin,
 	// far longer than any of them runs. The recorder in tests has no deadline.
 	http.NewResponseController(w).SetReadDeadline(time.Now().Add(bodyWithin))
 	err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody)).Decode(v)
+	if _, big := errors.AsType[*http.MaxBytesError](err); big {
+		Error(w, http.StatusRequestEntityTooLarge, "too_large", "body is over 1 MB")
+		return false
+	}
 	if err != nil && !errors.Is(err, io.EOF) {
 		Error(w, http.StatusBadRequest, "bad_request", "body is not valid json")
 		return false
@@ -168,4 +173,19 @@ func (id *ID) UnmarshalJSON(b []byte) error {
 	}
 	*id = ID(n)
 	return nil
+}
+
+// Hidden is a rune people cannot see: control and format characters, like
+// bidi overrides (photo\u202egnp.exe shows as photoexe.png) and zero width
+// spaces. The zero width joiner and tag characters stay: emoji are made of them.
+func Hidden(r rune) bool {
+	if r == '\u200d' || r >= 0xe0020 && r <= 0xe007f {
+		return false
+	}
+	return unicode.Is(unicode.Cc, r) || unicode.Is(unicode.Cf, r)
+}
+
+// Blank is a name with nothing to see in it.
+func Blank(s string) bool {
+	return strings.TrimFunc(s, func(r rune) bool { return unicode.IsSpace(r) || r == '\u200d' }) == ""
 }

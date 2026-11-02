@@ -33,6 +33,7 @@ type Store interface {
 	Files() FileStore
 	Notify() NotifyStore
 	Keys() KeyStore
+	Reminders() ReminderStore
 
 	// Tx runs f in one write transaction: commit when f returns nil, rollback
 	// otherwise. Inside f use tx only. Write transactions run one at a time,
@@ -73,15 +74,18 @@ type UserStore interface {
 	// used, expired or unknown, or the admin who made it is no longer an active admin.
 	UseReset(ctx context.Context, tokenHash []byte, now time.Time) (id, ws int64, err error)
 	// Deactivate keeps the first deactivation time, deletes the user's unused
-	// invites and closes their requests for old message keys.
+	// invites and closes their requests for old message keys. ErrNotFound for the bot.
 	Deactivate(ctx context.Context, ws, id int64) error
-	// Update changes the name when name is set, and dnd_until when setDND is.
-	Update(ctx context.Context, id int64, name *string, setDND bool, dndUntil *time.Time) error
+	// Update changes the name when name is set, and the dnd when setDND is; a nil dnd ends it.
+	Update(ctx context.Context, id int64, name *string, setDND bool, dnd *model.DND) error
 	AvatarID(ctx context.Context, id int64) (*int64, error)
 	SetAvatar(ctx context.Context, id int64, fileID *int64) error
 	// CountActive counts the ids that are active users of the workspace.
 	CountActive(ctx context.Context, ws int64, ids []int64) (int, error)
 	Names(ctx context.Context, ids []int64) (map[int64]string, error)
+	// Bot is the workspace's budgie user, made the first time. It cannot log in
+	// and CountActive does not count it, so no one can add it to a channel or dm.
+	Bot(ctx context.Context, ws int64) (model.User, error)
 	// Pins is the user's sealed pins, "" for none.
 	Pins(ctx context.Context, id int64) (string, error)
 	SetPins(ctx context.Context, id int64, pins string) error
@@ -191,13 +195,15 @@ type ChannelStore interface {
 	SetPrefs(ctx context.Context, channelID, userID int64, notifyLevel *string, muted *bool) error
 	// CanRead: public channels for the workspace, private ones and dms for members.
 	CanRead(ctx context.Context, ws, channelID, userID int64) (bool, error)
-	// CanWrite: members of a channel that is not archived.
+	// CanWrite: members of a channel that is not archived. In a dm with a bot only the bot writes.
 	CanWrite(ctx context.Context, ws, channelID, userID int64) (bool, error)
 }
 
 type MessageStore interface {
 	Get(ctx context.Context, id int64) (model.Message, error)
 	ByClientID(ctx context.Context, userID int64, clientID string) (model.Message, error)
+	// SetRef points a message at the message it is about.
+	SetRef(ctx context.Context, id, ref int64) error
 	// Page returns top level messages with seq below beforeSeq, newest first.
 	Page(ctx context.Context, channelID, beforeSeq int64, limit int) ([]model.Message, error)
 	// SeqOf is ErrNotFound unless id is a top level message of the channel.
@@ -208,6 +214,10 @@ type MessageStore interface {
 	// and moves the writer's read cursor to it. ErrConflict: the user already
 	// sent this client id.
 	InsertTop(ctx context.Context, ws, channelID, userID int64, clientID, body string) (model.Message, error)
+	// InsertCall writes a call's line with an empty body and a client id of its own.
+	// It moves the read cursor of members who had read everything, except for those
+	// who were called when it is missed.
+	InsertCall(ctx context.Context, ws, channelID, userID int64, call string, missed bool) (model.Message, error)
 	InsertReply(ctx context.Context, ws, channelID, rootID, userID int64, clientID, body string) (model.Message, error)
 	// AddMentions writes a row for each mentioned member, never the writer;
 	// everyone is <!channel>.
@@ -256,28 +266,57 @@ type MessageStore interface {
 
 type FileStore interface {
 	// Reserve takes size bytes of the workspace quota (0 is no quota) and opens
-	// an uploading row. ErrQuota when it does not fit.
-	Reserve(ctx context.Context, ws, userID int64, kind, name, mime string, size, quota int64) (int64, error)
+	// an uploading row that already says where its bytes will be: storage, and
+	// the key newKey makes from the id. ErrQuota when it does not fit.
+	Reserve(ctx context.Context, ws, userID int64, kind, name, mime string, size, quota int64,
+		storage string, newKey func(id int64) string) (model.StoredFile, error)
 	// Ready marks an upload done with its real size and gives the rest of the
 	// reservation back. ErrNotFound when cleanup took it.
-	Ready(ctx context.Context, ws, id, reserved, size int64, key string) error
+	Ready(ctx context.Context, ws, id, reserved, size int64) error
 	// Cancel drops an upload and gives its reservation back.
 	Cancel(ctx context.Context, ws, id, reserved int64) error
 	// Attach links ready, unused uploads of the user to a message and returns how many.
 	Attach(ctx context.Context, userID, messageID int64, ids []int64) (int, error)
-	// The Free methods delete rows, give their bytes back and return the ids,
-	// so the files can go after commit.
-	Free(ctx context.Context, id int64) ([]int64, error)
-	FreeForMessage(ctx context.Context, messageID int64) ([]int64, error)
-	FreeStale(ctx context.Context, uploadingBefore, unattachedBefore time.Time) ([]int64, error)
-	// Reconcile sets storage_used to the real sum and returns the bytes of ready files.
+	// The Free methods delete rows, give their bytes back and return where the
+	// files were, so they can go after commit.
+	Free(ctx context.Context, id int64) ([]model.StoredFile, error)
+	FreeForMessage(ctx context.Context, messageID int64) ([]model.StoredFile, error)
+	FreeStale(ctx context.Context, uploadingBefore, unattachedBefore time.Time) ([]model.StoredFile, error)
+	// Reconcile sets storage_used to the real sum and returns the bytes of ready files on disk.
 	Reconcile(ctx context.Context) (int64, error)
-	// Known returns the ids of ids that have a row, in any state.
+	// Known returns the ids of ids that have a row on disk, in any state.
 	Known(ctx context.Context, ids []int64) ([]int64, error)
+	// On lists the ready files of a workspace in a storage, by id, after an id.
+	On(ctx context.Context, ws int64, storage string, after int64, limit int) ([]model.StoredFile, error)
+	// Move points a file at its new place. ErrNotFound when it is not at from
+	// any more (deleted, or moved by someone else).
+	Move(ctx context.Context, from model.StoredFile, storage, key string) error
+	// Use counts the ready files of a workspace per storage.
+	Use(ctx context.Context, ws int64) ([]model.StorageUse, error)
 	// SkipIDs makes new files get ids above top, so ids on disk are not handed out again.
 	SkipIDs(ctx context.Context, top int64) error
 	// Meta is a ready file of the workspace.
 	Meta(ctx context.Context, ws, id int64) (model.FileMeta, error)
+}
+
+// ReminderStore keeps the reminders users set for themselves. A user's methods
+// are ErrNotFound for a reminder of someone else.
+type ReminderStore interface {
+	Create(ctx context.Context, userID, messageID int64, at time.Time) (model.Reminder, error)
+	CountPending(ctx context.Context, userID int64) (int, error)
+	// List is the open ones (pending and sent) by remind_at, or the last 100 done ones, newest first.
+	List(ctx context.Context, userID int64, done bool) ([]model.Reminder, error)
+	// Done closes a pending or sent reminder; a pending one then never fires.
+	Done(ctx context.Context, userID, id int64, now time.Time) error
+	Delete(ctx context.Context, userID, id int64) error
+
+	// Due is the pending reminders whose time came, oldest first. A read: an idle tick takes no write lock.
+	Due(ctx context.Context, now time.Time, limit int) ([]model.DueReminder, error)
+	MarkSent(ctx context.Context, id int64, now time.Time) error
+	// Drop deletes a pending reminder that will not fire.
+	Drop(ctx context.Context, id int64) error
+	// DropOld deletes sent and done reminders closed before then.
+	DropOld(ctx context.Context, before time.Time) error
 }
 
 type NotifyStore interface {
@@ -285,13 +324,19 @@ type NotifyStore interface {
 	// (only != nil). dm says if the channel is a dm.
 	Recipients(ctx context.Context, channelID, messageID, rootID int64, only []int64) (list []model.Recipient, dm bool, err error)
 	// UpsertJobs adds jobs. A new message moves an open job's message and count
-	// but not its time; a pushed job starts a new round with the new time.
+	// but not its time; a pushed job starts a new round with the new time. An
+	// urgent message makes the job urgent, not held, and brings its time closer;
+	// a held message then does not move the job's message.
 	UpsertJobs(ctx context.Context, jobs []model.Job) error
 	// Badge is unread dm messages plus unread mentions, without muted channels.
 	Badge(ctx context.Context, userID int64) (int, error)
 	Due(ctx context.Context, now time.Time, limit int) ([]model.DueJob, error)
 	Drop(ctx context.Context, k model.JobKey) error
 	Delay(ctx context.Context, k model.JobKey, runAt time.Time) error
+	// Hold delays a job and marks it held, for the digest at a focus break.
+	Hold(ctx context.Context, k model.JobKey, runAt time.Time) error
+	// Release makes the user's held jobs due now; their dnd changed.
+	Release(ctx context.Context, userID int64, now time.Time) error
 	Pushed(ctx context.Context, k model.JobKey, at time.Time) error
 	// DropOld drops pushed jobs of the workspace that started before.
 	DropOld(ctx context.Context, ws int64, before time.Time) error

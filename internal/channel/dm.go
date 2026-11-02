@@ -7,9 +7,9 @@ import (
 	"strings"
 )
 
-// dmKey sorts the ids with me in them, drops repeats and joins them with ':'.
+// DMKey sorts the ids with me in them, drops repeats and joins them with ':'.
 // The same group of people always gets the same key, so the same channel.
-func dmKey(me int64, others []int64, max int) (string, []int64, error) {
+func DMKey(me int64, others []int64, max int) (string, []int64, error) {
 	ids := append([]int64{me}, others...)
 	slices.Sort(ids)
 	ids = slices.Compact(ids)

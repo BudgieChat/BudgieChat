@@ -14,8 +14,6 @@ import (
 type Message struct {
 	Platform string            `json:"platform"` // ios or android
 	Token    string            `json:"token"`
-	Title    string            `json:"title,omitempty"`
-	Body     string            `json:"body,omitempty"`
 	Badge    int               `json:"badge"`
 	Collapse string            `json:"collapse,omitempty"` // c:<channel_id> or t:<root_id>; a newer push replaces the older one
 	Clear    bool              `json:"clear,omitempty"`    // remove the shown notifications of Collapse, show nothing new

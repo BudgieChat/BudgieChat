@@ -39,7 +39,7 @@ type Server struct {
 type licensed struct{ pro.Pro }
 
 func (licensed) Verify(_ []byte, uid string) (pro.License, error) {
-	return pro.License{Workspace: uid, Plan: "pro", Features: []string{license.EncryptedDMs},
+	return pro.License{Workspace: uid, Plan: "pro", Features: []string{license.EncryptedDMs, license.FocusMode},
 		ExpiresAt: time.Now().Add(365 * 24 * time.Hour)}, nil
 }
 

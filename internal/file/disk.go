@@ -1,11 +1,13 @@
 package file
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -56,23 +58,53 @@ func (d Disk) writeTmp(id int64, r io.Reader) (int64, error) {
 	return n, err
 }
 
-// move puts a finished upload in its place. It never replaces a file there: that
-// id may belong to another copy of the database.
-func (d Disk) move(id int64) error {
-	return rename(d.tmp(id), d.path(Key(id)))
-}
+func (d Disk) NewKey(id int64) string { return Key(id) }
 
-// syncDir makes the rename of a moved file stick. It runs after the commit, off
-// the writer: with synchronous=NORMAL the commit is not on disk before the next
-// checkpoint either.
-func (d Disk) syncDir(id int64) {
-	f, err := os.Open(filepath.Dir(d.path(Key(id))))
+// Put moves a finished upload in its place. It never replaces a file there: that
+// id may belong to another copy of the database. The folder is synced so the
+// rename sticks; this runs before the commit, off the writer.
+func (d Disk) Put(_ context.Context, key, tmp string, _ int64) error {
+	if err := rename(tmp, d.path(key)); err != nil {
+		return err
+	}
+	f, err := os.Open(filepath.Dir(d.path(key)))
 	if err == nil {
 		err = f.Sync()
 		f.Close()
 	}
 	if err != nil {
-		slog.Warn("folder not synced", "id", id, "err", err)
+		slog.Warn("folder not synced", "key", key, "err", err)
+	}
+	return nil
+}
+
+func (d Disk) Open(_ context.Context, key string) (io.ReadCloser, error) {
+	return os.Open(d.path(key))
+}
+
+func (d Disk) Serve(w http.ResponseWriter, r *http.Request, key string, modtime time.Time) error {
+	f, err := os.Open(d.path(key))
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	http.ServeContent(w, r, "", modtime, f)
+	return nil
+}
+
+func (d Disk) Delete(_ context.Context, key string) error {
+	if key == "" {
+		return nil // never the folder itself
+	}
+	if err := os.Remove(d.path(key)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+func (d Disk) removeTmp(id int64) {
+	if err := os.Remove(d.tmp(id)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		slog.Warn("tmp file not removed", "id", id, "err", err)
 	}
 }
 
@@ -115,17 +147,6 @@ func rename(from, to string) error {
 		return err
 	}
 	return os.Rename(from, to)
-}
-
-// Remove deletes stored files and the tmp files of these ids. Missing files are fine.
-func (d Disk) Remove(ids ...int64) {
-	for _, id := range ids {
-		for _, p := range []string{d.path(Key(id)), d.tmp(id)} {
-			if err := os.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
-				slog.Warn("file not removed", "path", p, "err", err)
-			}
-		}
-	}
 }
 
 // size is the total of the stored files, tmp and lost left out.

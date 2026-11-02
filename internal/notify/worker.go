@@ -12,13 +12,7 @@ import (
 // Push is one notification for the push senders.
 type Push struct {
 	WS, UserID, ChannelID, RootID, MessageID int64
-	Count                                    int // messages in this round
 	Badge                                    int
-	DM                                       bool
-	Encrypted                                bool // the server cannot read it; the push says "New message"
-	ChannelName                              string // empty for dms
-	SenderName                               string
-	Body                                     string // raw markdown
 	Tokens                                   []Token
 }
 
@@ -34,6 +28,21 @@ type Worker struct {
 	devices func(user int64) []Device
 	setting func(ws int64, key string) int // a notify.* setting
 	send    func(ctx context.Context, p Push)
+
+	// Reminders rides the same tick; nil for none. Set it before Run.
+	Reminders Reminders
+	// Focus is the workspace's focus rule, nil when focus mode is off there.
+	// Publish and Digest tell the user how many notifications a quiet focus
+	// phase kept back: on the socket, and on the phones when away. Set them before Run.
+	Focus   func(ws int64) Focus
+	Publish func(users []int64, event map[string]any, notify map[int64]int64)
+	Digest  func(ctx context.Context, ws, userID int64, count int)
+}
+
+// Reminders fires due reminders and drops old ones.
+type Reminders interface {
+	FireDue(ctx context.Context) error
+	DropOldReminders(ctx context.Context) error
 }
 
 func NewWorker(st store.Store, now func() time.Time, devices func(user int64) []Device,
@@ -41,7 +50,7 @@ func NewWorker(st store.Store, now func() time.Time, devices func(user int64) []
 	return &Worker{st: st, now: now, devices: devices, setting: setting, send: send}
 }
 
-// Run looks for due jobs every second until ctx ends, and drops old pushed jobs every minute.
+// Run looks for due jobs and reminders every second until ctx ends, and drops old ones every minute.
 // ponytail: no poke on insert; run_at is at least now + debounce, so the tick is soon enough
 func (w *Worker) Run(ctx context.Context) {
 	t := time.NewTicker(time.Second)
@@ -61,9 +70,19 @@ func (w *Worker) Run(ctx context.Context) {
 				break
 			}
 		}
+		if w.Reminders != nil {
+			if err := w.Reminders.FireDue(ctx); err != nil {
+				slog.Warn("reminders failed", "err", err)
+			}
+		}
 		if n%60 == 0 {
 			if err := w.dropOld(ctx); err != nil {
 				slog.Warn("dropping old jobs failed", "err", err)
+			}
+			if w.Reminders != nil {
+				if err := w.Reminders.DropOldReminders(ctx); err != nil {
+					slog.Warn("dropping old reminders failed", "err", err)
+				}
 			}
 		}
 	}
@@ -84,6 +103,7 @@ func (w *Worker) Once(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	var send []model.DueJob
+	digest := map[int64]model.DueJob{} // per user, Count summed
 	var taken int
 	err := w.st.Tx(ctx, func(tx store.Store) error {
 		// read: the cursor passed the last message; a missing member or follow row
@@ -96,11 +116,21 @@ func (w *Worker) Once(ctx context.Context) (int, error) {
 		for _, j := range jobs {
 			key := model.JobKey{UserID: j.UserID, ChannelID: j.ChannelID, RootID: j.RootID}
 			_, active := Route(w.devices(j.UserID), w.sec(j.WS, "notify.route_idle_s"))
-			state := JobState{Read: j.Read, Deleted: j.Deleted, Deactivated: j.Deactivated, DNDUntil: j.DNDUntil, CreatedAt: j.CreatedAt}
+			quiet, breakAt := QuietAt(j.DND, now, w.focus(j.WS))
+			state := JobState{Read: j.Read, Deleted: j.Deleted, Deactivated: j.Deactivated, Urgent: j.Urgent, Held: j.Held,
+				Quiet: quiet, CreatedAt: j.CreatedAt}
 			ttl := time.Duration(w.setting(j.WS, "notify.job_ttl_h")) * time.Hour
 			switch Decide(state, active, now, ttl) {
 			case Drop:
 				err = tx.Notify().Drop(ctx, key)
+			case Hold:
+				err = tx.Notify().Hold(ctx, key, breakAt)
+			case Digest:
+				// ponytail: a user's held jobs split over two batches give two digests; rare under 100 jobs
+				err = tx.Notify().Drop(ctx, key)
+				d := digest[j.UserID]
+				d.UserID, d.WS, d.Count = j.UserID, j.WS, d.Count+j.Count
+				digest[j.UserID] = d
 			case Wait:
 				err = tx.Notify().Delay(ctx, key, now.Add(w.sec(j.WS, "notify.recheck_s")))
 			case Send:
@@ -126,7 +156,23 @@ func (w *Worker) Once(ctx context.Context) (int, error) {
 		}
 		w.send(ctx, p)
 	}
+	for _, d := range digest {
+		session, active := Route(w.devices(d.UserID), w.sec(d.WS, "notify.route_idle_s"))
+		if w.Publish != nil {
+			w.Publish([]int64{d.UserID}, map[string]any{"type": "dnd.digest", "count": d.Count}, map[int64]int64{d.UserID: session})
+		}
+		if !active && w.Digest != nil {
+			w.Digest(ctx, d.WS, d.UserID, d.Count)
+		}
+	}
 	return taken, nil
+}
+
+func (w *Worker) focus(ws int64) Focus {
+	if w.Focus == nil {
+		return nil
+	}
+	return w.Focus(ws)
 }
 
 // buildPush makes the push of a job with the tokens of the user's mobile sessions.
@@ -136,8 +182,8 @@ func buildPush(ctx context.Context, st store.Store, j model.DueJob) (Push, error
 		return Push{}, err
 	}
 	badge, err := st.Notify().Badge(ctx, j.UserID)
-	return Push{WS: j.WS, UserID: j.UserID, ChannelID: j.ChannelID, RootID: j.RootID, MessageID: j.MessageID, Count: j.Count, Badge: badge,
-		DM: j.DM, Encrypted: j.Encrypted, ChannelName: j.ChannelName, SenderName: j.SenderName, Body: j.Body, Tokens: tokens}, err
+	return Push{WS: j.WS, UserID: j.UserID, ChannelID: j.ChannelID, RootID: j.RootID, MessageID: j.MessageID, Badge: badge,
+		Tokens: tokens}, err
 }
 
 // dropOld deletes pushed jobs older than notify.job_ttl_h; nobody read them.

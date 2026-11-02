@@ -14,6 +14,7 @@ var (
 	errBadFiles    = file.ErrBadFiles
 	errCannotWrite = errors.New("cannot write to this channel")
 	errBadParent   = errors.New("parent_id must be a top level message of this channel")
+	errUrgentNotDM = errors.New("only a direct message can be urgent")
 )
 
 // send writes a message, tells the channel, and returns its rev, or 0 when
@@ -21,7 +22,14 @@ var (
 // rootID 0 means a top level message, anything else a reply in that thread.
 // A retry with the same client_id gets the first message back and writes nothing.
 // env is the envelope of an encrypted dm message, nil for a plain one.
-func (h *Handler) send(ctx context.Context, s auth.Session, channelID, rootID int64, clientID, body string, fileIDs []int64, env []byte, https bool) (Message, int64, map[int64]int64, error) {
+// urgent goes through the members' dnd, dms only.
+func (h *Handler) send(ctx context.Context, s auth.Session, channelID, rootID int64, clientID, body string, fileIDs []int64, env []byte, https, urgent bool) (Message, int64, map[int64]int64, error) {
+	return h.sendRef(ctx, s, channelID, rootID, clientID, body, fileIDs, env, https, urgent, 0, nil)
+}
+
+// sendRef is send with ref, the message a budgie reminder points at (0 for none),
+// and guard, which runs inside the write transaction (nil for none).
+func (h *Handler) sendRef(ctx context.Context, s auth.Session, channelID, rootID int64, clientID, body string, fileIDs []int64, env []byte, https, urgent bool, ref int64, guard func(tx store.Store) error) (Message, int64, map[int64]int64, error) {
 	m, err := h.st.Messages().ByClientID(ctx, s.UserID, clientID)
 	if err == nil {
 		return h.retried(ctx, s, channelID, m)
@@ -55,6 +63,11 @@ func (h *Handler) send(ctx context.Context, s auth.Session, channelID, rootID in
 		if _, err := writable(ctx, tx, s, channelID, rootID); err != nil {
 			return err
 		}
+		if guard != nil {
+			if err := guard(tx); err != nil {
+				return err
+			}
+		}
 		if err := h.mayWrite(ctx, tx, s.WorkspaceID, channelID, s.UserID, env, https); err != nil {
 			return err
 		}
@@ -69,6 +82,12 @@ func (h *Handler) send(ctx context.Context, s auth.Session, channelID, rootID in
 		}
 		if err := tx.Messages().AddMentions(ctx, m, users, everyone); err != nil {
 			return err
+		}
+		if ref != 0 {
+			if err := tx.Messages().SetRef(ctx, m.ID, ref); err != nil {
+				return err
+			}
+			m.RefID = &ref
 		}
 		if env != nil {
 			if m, err = h.seal(ctx, tx, s.UserID, m, env); err != nil {
@@ -92,7 +111,7 @@ func (h *Handler) send(ctx context.Context, s auth.Session, channelID, rootID in
 				return err
 			}
 		}
-		if to, err = h.planNotify(ctx, tx, s.WorkspaceID, m, nil); err != nil {
+		if to, err = h.planNotify(ctx, tx, s.WorkspaceID, m, nil, urgent); err != nil {
 			return err
 		}
 		if rootID == 0 {
@@ -149,7 +168,7 @@ func writable(ctx context.Context, st store.Store, s auth.Session, channelID, ro
 		return root, err
 	}
 	root, err = st.Messages().Get(ctx, rootID)
-	if errors.Is(err, store.ErrNotFound) || err == nil && (root.ChannelID != channelID || root.ParentID != nil || root.Deleted) {
+	if errors.Is(err, store.ErrNotFound) || err == nil && (root.ChannelID != channelID || root.ParentID != nil || root.Deleted || root.Call != nil) {
 		return root, errBadParent
 	}
 	return root, err

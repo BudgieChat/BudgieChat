@@ -15,6 +15,7 @@ import (
 	"github.com/budgiechat/budgiechat/internal/httpx"
 	"github.com/budgiechat/budgiechat/internal/license"
 	"github.com/budgiechat/budgiechat/internal/markdown"
+	"github.com/budgiechat/budgiechat/model"
 	"github.com/budgiechat/budgiechat/store"
 )
 
@@ -78,6 +79,9 @@ func (h *Handler) Edit(w http.ResponseWriter, r *http.Request) {
 		fail(w, r, err)
 		return
 	}
+	if callLineFailed(w, m) {
+		return
+	}
 	if m.UserID != s.UserID {
 		httpx.Error(w, http.StatusForbidden, "forbidden", "you can only edit your own messages")
 		return
@@ -108,6 +112,10 @@ func (h *Handler) Edit(w http.ResponseWriter, r *http.Request) {
 			if err := h.mayWrite(ctx, tx, s.WorkspaceID, m.ChannelID, s.UserID, env, httpx.HTTPS(r)); err != nil {
 				return err
 			}
+			// plain text over an encrypted message, which stays shut while Pro is off
+			if cur, err := tx.Messages().Get(ctx, id); err != nil || (env == nil && cur.E2E != nil) {
+				return cmp.Or(err, errLicense)
+			}
 			var err error
 			if m, err = tx.Messages().Edit(ctx, id, req.Body); err != nil {
 				return err // ErrNotFound: deleted in the meantime
@@ -136,7 +144,7 @@ func (h *Handler) Edit(w http.ResponseWriter, r *http.Request) {
 			}
 			added := slices.DeleteFunc(now, func(u int64) bool { return slices.Contains(before, u) })
 			if len(added) > 0 {
-				if to, err = h.planNotify(ctx, tx, s.WorkspaceID, m, added); err != nil {
+				if to, err = h.planNotify(ctx, tx, s.WorkspaceID, m, added, false); err != nil {
 					return err
 				}
 			}
@@ -172,13 +180,16 @@ func (h *Handler) Delete(w http.ResponseWriter, r *http.Request) {
 		fail(w, r, err)
 		return
 	}
+	if callLineFailed(w, m) {
+		return
+	}
 	if m.UserID != s.UserID && s.Role != "admin" {
 		httpx.Error(w, http.StatusForbidden, "forbidden", "you can only delete your own messages")
 		return
 	}
 
 	var rev int64
-	var files []int64
+	var files []model.StoredFile
 	h.locked(func() {
 		err = h.st.Tx(ctx, func(tx store.Store) error {
 			done, err := tx.Messages().Delete(ctx, id)
@@ -206,7 +217,7 @@ func (h *Handler) Delete(w http.ResponseWriter, r *http.Request) {
 		fail(w, r, err)
 		return
 	}
-	h.disk.Remove(files...) // after commit, so a rollback never loses bytes
+	h.files.Remove(ctx, files...) // after commit, so a rollback never loses bytes
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -229,7 +240,7 @@ func (h *Handler) reaction(w http.ResponseWriter, r *http.Request, add bool) {
 		return
 	}
 	emoji := r.PathValue("emoji")
-	if emoji == "" || len(emoji) > 64 || !utf8.ValidString(emoji) || strings.ContainsAny(emoji, " \t\n") {
+	if emoji == "" || len(emoji) > 64 || !utf8.ValidString(emoji) || strings.ContainsAny(emoji, " \t\n") || strings.ContainsFunc(emoji, httpx.Hidden) {
 		httpx.Error(w, http.StatusBadRequest, "invalid_input", "emoji must be 1 to 64 bytes without spaces")
 		return
 	}
@@ -240,6 +251,9 @@ func (h *Handler) reaction(w http.ResponseWriter, r *http.Request, add bool) {
 	}
 	if err != nil {
 		fail(w, r, err)
+		return
+	}
+	if callLineFailed(w, m) {
 		return
 	}
 	if _, err := writable(ctx, h.st, s, m.ChannelID, 0); err != nil {
@@ -254,15 +268,15 @@ func (h *Handler) reaction(w http.ResponseWriter, r *http.Request, add bool) {
 			if _, err := writable(ctx, tx, s, m.ChannelID, 0); err != nil {
 				return err
 			}
-			if cur, err := tx.Messages().Get(ctx, id); err != nil || cur.Deleted {
+			cur, err := tx.Messages().Get(ctx, id)
+			if err != nil || cur.Deleted {
 				return cmp.Or(err, errNotFound)
 			}
-			// an encrypted dm is read only while Pro is off, reactions too
-			if a, err := tx.Channels().Access(ctx, s.WorkspaceID, m.ChannelID, s.UserID); err != nil || a.Encrypted && !h.license.On(s.WorkspaceID, license.EncryptedDMs) {
-				return cmp.Or(err, errLicense)
+			// an encrypted message stays shut while Pro is off, for reactions too
+			if cur.E2E != nil && !h.license.On(s.WorkspaceID, license.EncryptedDMs) {
+				return errLicense
 			}
 			var done bool
-			var err error
 			if add {
 				done, err = tx.Messages().React(ctx, id, s.UserID, emoji)
 			} else {

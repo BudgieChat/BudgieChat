@@ -6,8 +6,10 @@ import (
 	"strings"
 
 	"github.com/budgiechat/budgiechat/internal/auth"
+	callsrv "github.com/budgiechat/budgiechat/internal/call"
 	"github.com/budgiechat/budgiechat/internal/channel"
 	"github.com/budgiechat/budgiechat/internal/file"
+	"github.com/budgiechat/budgiechat/internal/httpx"
 	"github.com/budgiechat/budgiechat/internal/license"
 	"github.com/budgiechat/budgiechat/internal/message"
 	"github.com/budgiechat/budgiechat/internal/notify"
@@ -32,12 +34,17 @@ type Deps struct {
 	License *license.Store
 	// SetupCode is what POST /api/setup asks for; main prints it while the server has no workspace
 	SetupCode string
+	// Worker gets the reminders; New runs before the worker starts
+	Worker *notify.Worker
+	// Calls is the voice and screen server; nil means calls are off
+	Calls *callsrv.Manager
 }
 
 // New returns the handler with every route of the server.
 func New(d Deps) http.Handler {
 	// write transactions of handlers check the session again
-	db, st, a, hub, disk := auth.Guard(d.Store), d.Settings, d.Auth, d.Hub, d.Disk
+	db, st, a, hub := auth.Guard(d.Store), d.Settings, d.Auth, d.Hub
+	files := file.Stores{Disk: d.Disk, Settings: st}
 	hub.Access = func(ctx context.Context, ws, channelID, userID int64, write bool) bool {
 		check := db.Channels().CanRead
 		if write {
@@ -47,15 +54,27 @@ func New(d Deps) http.Handler {
 		return err == nil && ok
 	}
 	hub.Recheck = a.Check
+	if d.Calls != nil {
+		hub.Calls = d.Calls
+	}
 	lic := d.License
 	if lic == nil {
 		lic = license.New(db, nil, hub)
 	}
-	users := user.NewHandler(db, st, hub, disk, lic, d.SetupCode)
+	users := user.NewHandler(db, st, hub, files, lic, d.SetupCode)
 	channels := channel.NewHandler(db, st, hub)
-	messages := message.NewHandler(db, st, hub, disk, notify.Deliverer{Store: db, Sender: d.Push,
-		Content: func(ws int64) string { return settings.Get[string](st, ws, "push.content") }}, lic)
-	files := file.NewHandler(db, st, disk)
+	deliver := notify.Deliverer{Store: db, Sender: d.Push}
+	messages := message.NewHandler(db, st, hub, files, deliver, lic)
+	if d.Calls != nil {
+		d.Calls.Lines = messages
+	}
+	if d.Worker != nil {
+		d.Worker.Reminders = messages
+		d.Worker.Focus = func(ws int64) notify.Focus { return lic.Focus(ws) }
+		d.Worker.Publish = hub.Publish
+		d.Worker.Digest = deliver.Digest
+	}
+	uploads := file.NewHandler(db, st, files)
 	writes := newWriteLimit(st)
 
 	mux := http.NewServeMux()
@@ -70,6 +89,7 @@ func New(d Deps) http.Handler {
 	mux.HandleFunc("POST /api/reset/{token}", users.Reset)
 	mux.Handle("POST /api/logout", a.Require(users.Logout))
 	mux.Handle("GET /api/ws", a.Require(hub.Serve))
+	mux.Handle("GET /api/calls", a.Require(d.Calls.List))
 	mux.Handle("POST /api/invites", a.RequireAdmin(writes.wrap(users.CreateInvite)))
 	mux.Handle("GET /api/invites", a.RequireAdmin(users.ListInvites))
 	mux.Handle("DELETE /api/invites/{id}", a.RequireAdmin(users.DeleteInvite))
@@ -103,26 +123,34 @@ func New(d Deps) http.Handler {
 
 	mux.Handle("GET /api/channels/{id}/messages", a.Require(messages.List))
 	mux.Handle("POST /api/channels/{id}/messages", a.Require(writes.wrap(messages.Send)))
+	mux.Handle("GET /api/messages/{id}", a.Require(messages.Get))
 	mux.Handle("GET /api/messages/{id}/replies", a.Require(messages.Replies))
 	mux.Handle("POST /api/channels/{id}/read", a.Require(messages.ReadChannel))
 	mux.Handle("POST /api/threads/{root_id}/read", a.Require(messages.ReadThread))
 	mux.Handle("GET /api/sync", a.Require(messages.Sync))
 	mux.Handle("GET /api/search", a.Require(messages.Search))
 
-	mux.Handle("POST /api/files", a.Require(writes.wrap(files.Upload)))
-	mux.Handle("GET /api/files/{id}", a.Require(files.Download))
+	mux.Handle("POST /api/files", a.Require(writes.wrap(uploads.Upload)))
+	mux.Handle("GET /api/files/{id}", a.Require(uploads.Download))
 	mux.Handle("PATCH /api/messages/{id}", a.Require(writes.wrap(messages.Edit)))
 	mux.Handle("DELETE /api/messages/{id}", a.Require(writes.wrap(messages.Delete)))
 	mux.Handle("PUT /api/messages/{id}/reactions/{emoji}", a.Require(writes.wrap(messages.React)))
 	mux.Handle("DELETE /api/messages/{id}/reactions/{emoji}", a.Require(writes.wrap(messages.Unreact)))
+	mux.Handle("POST /api/reminders", a.Require(writes.wrap(messages.CreateReminder)))
+	mux.Handle("GET /api/reminders", a.Require(messages.ListReminders))
+	mux.Handle("POST /api/reminders/{id}/done", a.Require(writes.wrap(messages.DoneReminder)))
+	mux.Handle("DELETE /api/reminders/{id}", a.Require(writes.wrap(messages.DeleteReminder)))
 
 	// unknown api paths are 404; every other path is the web client
-	mux.Handle("GET /api/", http.NotFoundHandler())
+	mux.Handle("GET /api/", apiMiss(mux))
 	mux.Handle("GET /", webHeaders(webui.Handler()))
 
 	mux.Handle("GET /api/admin/settings", a.RequireAdmin(st.HandleList))
 	mux.Handle("PATCH /api/admin/settings", a.RequireAdmin(st.HandlePatch))
 	mux.Handle("PUT /api/admin/license", a.RequireAdmin(lic.HandlePut))
+	mux.Handle("POST /api/admin/mail/test", a.RequireAdmin(writes.wrap(users.TestMail)))
+	mux.Handle("GET /api/admin/storage", a.RequireAdmin(uploads.Storage))
+	mux.Handle("POST /api/admin/storage/test", a.RequireAdmin(writes.wrap(uploads.TestStorage)))
 
 	// the Pro module's own endpoints, when the build has it
 	if p := lic.Pro(); p != nil {
@@ -137,7 +165,45 @@ func New(d Deps) http.Handler {
 	}
 
 	// the web client logs in with a cookie, so block cross site writes
-	return http.NewCrossOriginProtection().Handler(mux)
+	csrf := http.NewCrossOriginProtection()
+	csrf.SetDenyHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		httpx.Error(w, http.StatusForbidden, "cross_origin", "cross site requests are not allowed")
+	}))
+	return csrf.Handler(apiErrors(mux))
+}
+
+// apiErrors sends api requests the mux has no route for to apiMiss; the mux's
+// own 404 and 405 are plain text.
+func apiErrors(mux *http.ServeMux) http.Handler {
+	miss := apiMiss(mux)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, pattern := mux.Handler(r); pattern == "" && strings.HasPrefix(r.URL.Path, "/api/") {
+			miss.ServeHTTP(w, r)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+}
+
+// apiMiss answers in json: 405 when the path has other methods, else 404.
+func apiMiss(mux *http.ServeMux) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var allow []string
+		for _, m := range []string{"GET", "POST", "PUT", "PATCH", "DELETE"} {
+			try := *r
+			try.Method = m
+			// the catch-alls match every path, they say nothing about this one
+			if _, p := mux.Handler(&try); p != "" && p != "GET /api/" && p != "GET /" {
+				allow = append(allow, m)
+			}
+		}
+		if len(allow) == 0 {
+			httpx.NotFound(w)
+			return
+		}
+		w.Header().Set("Allow", strings.Join(allow, ", "))
+		httpx.Error(w, http.StatusMethodNotAllowed, "method_not_allowed", r.Method+" is not allowed here")
+	})
 }
 
 // webCSP lets the client load only its own scripts. Svelte sets style attributes,

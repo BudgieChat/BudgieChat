@@ -182,7 +182,7 @@ func TestSendWritesMentions(t *testing.T) {
 		email string
 		join  bool
 	}{{&member, "m@x.co", true}, {&outsider, "o@x.co", false}, {&coder, "c@x.co", true}} {
-		user, err := db.Users().Create(ctx, s.WorkspaceID, u.email, "U", "x", "member")
+		user, err := db.Users().Create(ctx, s.WorkspaceID, u.email, "U", "", "x", "member")
 		*u.id = user.ID
 		if err == nil && u.join {
 			err = db.Channels().AddMember(ctx, channels[0], *u.id, "mentions")

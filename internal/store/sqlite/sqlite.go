@@ -17,6 +17,7 @@ import (
 	"github.com/ncruces/go-sqlite3/ext/fts5"
 	"github.com/ncruces/go-sqlite3/ext/hash"
 
+	"github.com/budgiechat/budgiechat/internal/id"
 	"github.com/budgiechat/budgiechat/store"
 )
 
@@ -34,7 +35,11 @@ type Store struct {
 	ck   *sql.DB // background checkpoints, so the writer's own ones find little to copy
 	tx   *sql.Tx
 	path string
+	ids  *id.Gen
 }
+
+// idTables are the tables whose ids come from ids.
+var idTables = []string{"workspaces", "users", "sessions", "invites", "channels", "messages", "files", "user_keys", "reminders", "webhooks"}
 
 var _ store.Store = (*Store)(nil)
 
@@ -71,7 +76,26 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		s.Close()
 		return nil, err
 	}
+	var last int64
+	for _, t := range idTables {
+		var n int64
+		if err := w.QueryRowContext(ctx, "SELECT coalesce(max(id), 0) FROM "+t).Scan(&n); err != nil {
+			s.Close()
+			return nil, err
+		}
+		last = max(last, n)
+	}
+	s.ids = id.NewGen(last)
 	return s, nil
+}
+
+// newID is the id of a new row. Call it inside atomic, right before the insert:
+// the writer is held then, so ids grow in commit order.
+func (s *Store) newID() int64 {
+	if s.tx == nil {
+		panic("sqlite: newID outside a transaction")
+	}
+	return s.ids.Next()
 }
 
 func (s *Store) Close() error {
@@ -127,7 +151,7 @@ func (s *Store) Tx(ctx context.Context, f func(store.Store) error) error {
 		return err
 	}
 	defer tx.Rollback() // no-op after commit; also covers a panic in f
-	if err := f(&Store{w: s.w, r: s.r, tx: tx, path: s.path}); err != nil {
+	if err := f(&Store{w: s.w, r: s.r, tx: tx, path: s.path, ids: s.ids}); err != nil {
 		return err
 	}
 	return tx.Commit()

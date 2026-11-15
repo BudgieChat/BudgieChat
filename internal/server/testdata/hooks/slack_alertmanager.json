@@ -1,0 +1,15 @@
+{
+  "username": "Alertmanager",
+  "attachments": [
+    {
+      "title": "[FIRING:1] HighErrorRate (critical)",
+      "title_link": "http://alertmanager.example.com:9093/#/alerts?receiver=slack-notifications",
+      "text": "",
+      "fallback": "[FIRING:1] HighErrorRate (critical) | http://alertmanager.example.com:9093/#/alerts?receiver=slack-notifications",
+      "callback_id": "",
+      "footer": "",
+      "color": "danger",
+      "mrkdwn_in": ["fallback", "pretext", "text"]
+    }
+  ]
+}

@@ -28,7 +28,7 @@ func Seed(t testing.TB, db *sqlite.Store) (ws, admin int64) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	u, err := db.Users().Create(ctx, ws, "admin@example.com", "Admin", "x", "admin")
+	u, err := db.Users().Create(ctx, ws, "admin@example.com", "Admin", "", "x", "admin")
 	if err != nil {
 		t.Fatal(err)
 	}

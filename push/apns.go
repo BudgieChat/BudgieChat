@@ -126,13 +126,17 @@ func (a *APNs) Send(ctx context.Context, m Message) error {
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	json.Unmarshal(b, &reason)
 	switch {
-	case resp.StatusCode == http.StatusGone, reason.Reason == "BadDeviceToken", reason.Reason == "Unregistered",
-		reason.Reason == "DeviceTokenNotForTopic": // a token of another app
+	case reason.Reason == "DeviceTokenNotForTopic":
+		return ErrWrongApp
+	case resp.StatusCode == http.StatusGone, reason.Reason == "BadDeviceToken", reason.Reason == "Unregistered":
 		return ErrBadToken
 	case reason.Reason == "ExpiredProviderToken", reason.Reason == "InvalidProviderToken":
-		// the cached JWT is refused: make a new one, and the caller's second try uses it
+		// the cached JWT is refused: make a new one, and the caller's second try uses it.
+		// Only if it is still the one this request used, not one made since.
 		a.mu.Lock()
-		a.jwt = ""
+		if a.jwt == jwt {
+			a.jwt = ""
+		}
 		a.mu.Unlock()
 		return fmt.Errorf("apns: %d %s: %w", resp.StatusCode, reason.Reason, ErrUnavailable)
 	case unavailable(resp.StatusCode):

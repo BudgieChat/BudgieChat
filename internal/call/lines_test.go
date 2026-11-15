@@ -28,7 +28,11 @@ func (f *fakeLines) DMSize(ctx context.Context, ws, channel, user int64) (int, e
 
 func (f *fakeLines) WriteCall(ctx context.Context, ws, channel int64, l model.CallLine) error {
 	if f.block != nil {
-		<-f.block
+		select {
+		case <-f.block:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 	time.Sleep(f.slow)
 	f.mu.Lock()
@@ -211,8 +215,10 @@ func TestDMOfTwoWaitsWhenTheConnectionIsLost(t *testing.T) {
 	if f.count() != 0 {
 		t.Fatalf("a line at once: %+v", f.last())
 	}
-	// back in time: not a missed call and not two lines
+	// back in time and answered: not a missed call and not two lines
+	a, as := e.enter(1, dmOfTwo)
 	b, bs := e.enter(2, dmOfTwo)
+	e.leave(a, as)
 	e.leave(b, bs)
 	wantLines(t, f, 1)
 	checkEnded(t, f.last(), 1, 2, false)
@@ -222,6 +228,20 @@ func TestDMOfTwoWaitsWhenTheConnectionIsLost(t *testing.T) {
 	e.sinceEmpty(endGrace + time.Second)
 	wantLines(t, f, 2)
 	checkEnded(t, f.last(), 1, 1, true)
+}
+
+// A calls and drops, B calls back in the wait and A never answers: two missed calls.
+func TestCallBackInTheWaitIsTwoMissedCalls(t *testing.T) {
+	e, f := newLinesEnv(t)
+	e.enter(1, dmOfTwo)
+	e.m.removePeer(e.peer(1), endFailed)
+	b, bs := e.enter(2, dmOfTwo)
+	e.leave(b, bs)
+	wantLines(t, f, 2)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	checkEnded(t, f.written[0], 1, 1, true)
+	checkEnded(t, f.written[1], 2, 1, true)
 }
 
 func TestJoiningAgainOnASocketIsNoNewCall(t *testing.T) {
@@ -253,13 +273,48 @@ func TestDMWithYourselfWritesNothing(t *testing.T) {
 	}
 }
 
-func TestCloseWritesWhatIsQueuedAndLosesWhatWaits(t *testing.T) {
+func TestCloseWritesTheEndOfEveryCall(t *testing.T) {
 	e, f := newLinesEnv(t)
 	e.enter(1, channelCall)
 	e.enter(2, dmOfTwo)
+	g, gs := e.enter(3, groupDM)
+	e.leave(g, gs) // waits
 	e.m.Close()
-	if f.count() != 1 || f.last().Event != "started" {
-		t.Fatalf("lines after close: %v", f.written)
+	started, ended, missed := 0, 0, 0
+	for _, l := range f.written {
+		switch {
+		case l.Event == "started":
+			started++
+		case l.Missed:
+			missed++
+			checkEnded(t, l, 2, 1, true)
+		default:
+			ended++
+		}
+	}
+	if started != 2 || ended != 2 || missed != 1 {
+		t.Fatalf("lines after close: %+v", f.written)
+	}
+}
+
+// A write stuck on the database gets drainWithin after Close, not forever.
+func TestAStuckDatabaseDoesNotHoldUpClose(t *testing.T) {
+	old := drainWithin
+	drainWithin = 50 * time.Millisecond
+	t.Cleanup(func() { drainWithin = old })
+	e, f := newLinesEnv(t)
+	f.block = make(chan struct{})
+	defer close(f.block)
+	e.enter(1, channelCall) // its started line blocks in WriteCall
+	done := make(chan struct{})
+	go func() {
+		e.m.Close()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("close waits for a stuck write")
 	}
 }
 

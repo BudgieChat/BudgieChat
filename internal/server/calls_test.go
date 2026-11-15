@@ -9,16 +9,16 @@ import (
 	"github.com/coder/websocket"
 
 	callsrv "github.com/budgiechat/budgiechat/internal/call"
-	"github.com/budgiechat/budgiechat/internal/push"
 	"github.com/budgiechat/budgiechat/internal/realtime"
 	"github.com/budgiechat/budgiechat/internal/store/sqlite"
+	"github.com/budgiechat/budgiechat/push"
 )
 
 func withCalls(t *testing.T) func(*realtime.Hub, *sqlite.Store) *callsrv.Manager {
 	return func(hub *realtime.Hub, db *sqlite.Store) *callsrv.Manager {
 		m, err := callsrv.New(callsrv.Config{UDPAddr: "127.0.0.1:0", TCPAddr: "127.0.0.1:0", Loopback: true}, callsrv.Deps{
 			Hub: hub,
-			Access: func(ctx context.Context, ws, channel, user int64, write bool) bool {
+			Access: func(ctx context.Context, ws, channel, user int64, write bool) (bool, error) {
 				return hub.Access(ctx, ws, channel, user, write)
 			},
 			Members: db.Channels().MemberIDs,

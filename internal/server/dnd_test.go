@@ -69,6 +69,22 @@ func TestDNDAndUrgent(t *testing.T) {
 	}
 }
 
+// An urgent message that fails gives its slot back.
+func TestFailedUrgentKeepsSlot(t *testing.T) {
+	t.Parallel()
+	srv, _ := newServer(t)
+	admin := setup(t, srv)
+	_, bobID := join(t, srv, admin, "bob@example.com")
+	_, dm := call(t, srv, "POST", "/api/dms", admin, map[string]any{"user_ids": []string{bobID}})
+	path := "/api/channels/" + dm["id"].(string) + "/messages"
+	if code, out := call(t, srv, "POST", path, admin, map[string]any{"client_id": clientID(), "body": "down", "urgent": true, "parent_id": "999999"}); code != 400 {
+		t.Fatalf("urgent with a bad parent: %d %v", code, out)
+	}
+	if code, out := call(t, srv, "POST", path, admin, map[string]any{"client_id": clientID(), "body": "down", "urgent": true}); code != 201 {
+		t.Fatalf("urgent after a failed one: %d %v", code, out)
+	}
+}
+
 func TestFocusDigest(t *testing.T) {
 	t.Parallel()
 	pushes := make(recorder, 8)

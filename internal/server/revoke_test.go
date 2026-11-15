@@ -10,16 +10,20 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
+
 	"github.com/budgiechat/budgiechat/internal/auth"
 	"github.com/budgiechat/budgiechat/internal/file"
-	"github.com/budgiechat/budgiechat/internal/push"
+	"github.com/budgiechat/budgiechat/internal/license"
 	"github.com/budgiechat/budgiechat/internal/realtime"
 	"github.com/budgiechat/budgiechat/internal/settings"
 	"github.com/budgiechat/budgiechat/internal/testdb"
 	"github.com/budgiechat/budgiechat/model"
+	"github.com/budgiechat/budgiechat/push"
 	"github.com/budgiechat/budgiechat/store"
 )
 
@@ -172,6 +176,7 @@ func TestRemovedMemberCannotRaceBack(t *testing.T) {
 	t.Parallel()
 	srv, _ := newServer(t)
 	admin := setup(t, srv)
+	call(t, srv, "PATCH", "/api/admin/settings", admin, map[string]any{"write.burst": 1000, "write.per_min": 6000}) // many writes in a row
 	bob, bobID := join(t, srv, admin, "bob@example.com")
 	secret := createChannel(t, srv, admin, "secret", "private")
 	for range 10 {
@@ -317,4 +322,176 @@ func TestResetRaces(t *testing.T) {
 			t.Fatalf("round %d: a session from before survived", i)
 		}
 	}
+}
+
+// onceTx runs an armed hook once, at the start of the next transaction: after
+// a handler's checks and before its write.
+type onceTx struct {
+	store.Store
+	hook atomic.Pointer[func()]
+}
+
+func (s *onceTx) Tx(ctx context.Context, f func(store.Store) error) error {
+	if h := s.hook.Swap(nil); h != nil {
+		(*h)()
+	}
+	return s.Store.Tx(ctx, f)
+}
+
+func (s *onceTx) arm(f func()) { s.hook.Store(&f) }
+
+// onceLookup runs an armed hook once, right after the next session lookup.
+type onceLookup struct {
+	store.Store
+	hook *atomic.Pointer[func()]
+}
+
+func (s onceLookup) Sessions() store.SessionStore { return hookedSessions{s.Store.Sessions(), s.hook} }
+
+type hookedSessions struct {
+	store.SessionStore
+	hook *atomic.Pointer[func()]
+}
+
+func (s hookedSessions) Lookup(ctx context.Context, hash []byte) (model.Session, time.Time, error) {
+	se, seen, err := s.SessionStore.Lookup(ctx, hash)
+	if h := s.hook.Swap(nil); h != nil {
+		(*h)()
+	}
+	return se, seen, err
+}
+
+// A removal or a delete that lands between a write's checks and its
+// transaction turns the write away.
+func TestWriteChecksAgainInside(t *testing.T) {
+	t.Parallel()
+	raw := testdb.New(t)
+	ot := &onceTx{Store: raw}
+	st, err := settings.Load(context.Background(), auth.Guard(ot))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := auth.New(raw, func(int64) int { return 30 })
+	hub := realtime.NewHub(a.Seen, func(int64) time.Duration { return time.Minute })
+	srv := httptest.NewServer(New(Deps{Store: ot, Settings: st, Auth: a, Hub: hub, Disk: file.Disk{Dir: t.TempDir()}, Push: push.Log{},
+		License: license.New(auth.Guard(ot), nil, hub), SetupCode: setupCode}))
+	t.Cleanup(srv.Close)
+	admin := setup(t, srv)
+	unlimited(t, srv, admin)
+	bob, bobID := join(t, srv, admin, "bob@example.com")
+	secret := createChannel(t, srv, admin, "secret", "private")
+	addBob := func() {
+		if code, _ := call(t, srv, "POST", "/api/channels/"+secret+"/members", admin, map[string]any{"user_id": bobID}); code != 204 {
+			t.Fatalf("add bob: %d", code)
+		}
+	}
+	removeBob := func() {
+		var ch, user int64
+		fmt.Sscan(secret, &ch)
+		fmt.Sscan(bobID, &user)
+		if err := raw.Channels().RemoveMember(context.Background(), ch, user); err != nil {
+			t.Error(err)
+		}
+	}
+	addBob()
+
+	ot.arm(removeBob)
+	if code, out := call(t, srv, "POST", "/api/channels/"+secret+"/messages", bob, map[string]any{"client_id": clientID(), "body": "late"}); code != 404 {
+		t.Fatalf("send while removed: %d %v", code, out)
+	}
+	if _, out := call(t, srv, "GET", "/api/channels/"+secret+"/messages", admin, nil); len(out["messages"].([]any)) != 0 {
+		t.Fatalf("message written: %v", out)
+	}
+
+	addBob()
+	mine := send(t, srv, bob, secret, "first")["id"].(string)
+	ot.arm(removeBob)
+	if code, out := call(t, srv, "PATCH", "/api/messages/"+mine, bob, map[string]any{"body": "edited"}); code != 403 || out["error"] != "not_a_member" {
+		t.Fatalf("edit while removed: %d %v", code, out)
+	}
+	if _, out := call(t, srv, "GET", "/api/messages/"+mine, admin, nil); out["message"].(map[string]any)["body"] != "first" {
+		t.Fatalf("message edited: %v", out)
+	}
+
+	addBob()
+	gone := send(t, srv, admin, secret, "soon gone")["id"].(string)
+	ot.arm(func() {
+		var id int64
+		fmt.Sscan(gone, &id)
+		if _, err := raw.Messages().Delete(context.Background(), id); err != nil {
+			t.Error(err)
+		}
+	})
+	if code, _ := call(t, srv, "PUT", "/api/messages/"+gone+"/reactions/x", bob, nil); code != 404 {
+		t.Fatalf("react on a message deleted meanwhile: %d", code)
+	}
+	var n int
+	raw.DB().QueryRow("SELECT count(*) FROM reactions").Scan(&n)
+	if n != 0 {
+		t.Fatalf("reactions on a deleted message: %d", n)
+	}
+}
+
+// A role that changes while a write waits for its body ends the request.
+func TestHeldWriteAfterRoleChange(t *testing.T) {
+	t.Parallel()
+	srv, db := newServer(t)
+	admin := setup(t, srv)
+	code, out := accept(t, srv, invite(t, srv, admin, "admin"), "eve@example.com", "eve password")
+	if code != 201 {
+		t.Fatalf("accept: %d %v", code, out)
+	}
+	eve, eveID := out["token"].(string), out["user"].(map[string]any)["id"].(string)
+	finish := hold(t, srv, "POST", "/api/invites", eve, map[string]any{"role": "admin"})
+	if _, err := db.DB().Exec("UPDATE users SET role = 'member' WHERE id = ?", eveID); err != nil {
+		t.Fatal(err)
+	}
+	if code := finish(); code != 401 {
+		t.Fatalf("held admin invite after the role change: %d", code)
+	}
+	_, list := call(t, srv, "GET", "/api/invites", admin, nil)
+	if invites := list["invites"].([]any); len(invites) != 0 {
+		t.Fatalf("invite made: %v", invites)
+	}
+}
+
+// A session that ends while its socket connects gets the socket closed.
+func TestSocketOfSessionEndedWhileConnecting(t *testing.T) {
+	t.Parallel()
+	raw := testdb.New(t)
+	hook := &atomic.Pointer[func()]{}
+	ol := onceLookup{raw, hook}
+	st, err := settings.Load(context.Background(), raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := auth.New(ol, func(int64) int { return 30 })
+	hub := realtime.NewHub(a.Seen, func(int64) time.Duration { return time.Minute })
+	srv := httptest.NewServer(New(Deps{Store: raw, Settings: st, Auth: a, Hub: hub, Disk: file.Disk{Dir: t.TempDir()}, Push: push.Log{},
+		License: license.New(auth.Guard(raw), nil, hub), SetupCode: setupCode}))
+	t.Cleanup(srv.Close)
+	admin := setup(t, srv)
+	other := logIn(t, srv, "ada@example.com", "correct horse")
+
+	// the socket passed the door; the logout lands before it is registered
+	end := func() {
+		if code, _ := call(t, srv, "POST", "/api/logout", other, nil); code != 204 {
+			t.Errorf("logout: %d", code)
+		}
+	}
+	hook.Store(&end)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http")+"/api/ws", &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": {"Bearer " + other}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.CloseNow()
+	if got := closeCode(t, c); got != 4001 {
+		t.Fatalf("closed with %d, want 4001", got)
+	}
+	// the other session still connects
+	dial(t, srv, admin)
 }

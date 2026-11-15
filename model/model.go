@@ -22,6 +22,9 @@ type User struct {
 	// Key is the current key pair, {"kid","box","sign"}; null for someone who never set a password since the upgrade
 	Key json.RawMessage `json:"key"`
 	Bot bool            `json:"bot,omitempty"` // budgie, which posts reminders
+	// Nick is the mention handle, lower case and unique in the workspace; null for the bot and older accounts
+	Nick  *string `json:"nick"`
+	Title *string `json:"title"` // null: none
 }
 
 // DND is a user's do not disturb. Until nil means until they turn it off; a
@@ -138,6 +141,17 @@ type ChannelAccess struct {
 	CreatedBy int64
 	Member    bool
 	Encrypted bool
+	Archived  bool
+}
+
+// Webhook posts into one channel as its own bot user, UserID. Name is that user's.
+// Secret checks the signature of a sender that signs; nil: not checked.
+type Webhook struct {
+	ID, WorkspaceID, ChannelID, UserID int64
+	Name                               string
+	Secret                             *string
+	CreatedBy                          int64
+	CreatedAt                          time.Time
 }
 
 // Message is what clients get.
@@ -163,9 +177,8 @@ type Message struct {
 	Files json.RawMessage `json:"files"`
 
 	// E2E is an encrypted message: {"v","kid","nonce","ct","sig","keys":[{"user_id","kid","enc"}]}.
-	// Null for plain ones. Locked: encrypted, but the workspace's Pro is off.
-	E2E    json.RawMessage `json:"e2e"`
-	Locked bool            `json:"locked,omitempty"`
+	// Null for plain ones.
+	E2E json.RawMessage `json:"e2e"`
 
 	// RefID is the message a budgie reminder is about
 	RefID *int64 `json:"ref_id,omitempty,string"`
@@ -288,4 +301,24 @@ type Token struct {
 	SessionID int64
 	Platform  string // ios or android
 	Value     string
+}
+
+// Valid says the token looks like one its platform gives: hex from APNs,
+// [0-9A-Za-z_:-] from FCM. Anything else would be odd bytes sent to a relay.
+func (t Token) Valid() bool {
+	if t.Value == "" || len(t.Value) > 4096 {
+		return false
+	}
+	for _, c := range t.Value {
+		ok := '0' <= c && c <= '9' || 'a' <= c && c <= 'f' || 'A' <= c && c <= 'F'
+		if t.Platform == "android" {
+			ok = ok || 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || c == '_' || c == ':' || c == '-'
+		} else if t.Platform != "ios" {
+			return false
+		}
+		if !ok {
+			return false
+		}
+	}
+	return true
 }

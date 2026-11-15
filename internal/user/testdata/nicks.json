@@ -1,0 +1,20 @@
+{
+  "reserved": ["channel", "here", "everyone", "all", "team", "ai", "assistant", "bot", "system", "help", "info", "budgie", "admin", "administrator", "owner", "mod", "moderator", "staff", "support", "security", "official", "unknown", "deleted", "noreply", "me", "you"],
+  "valid": ["ab", "ergin", "ergin.eker", "ergin_", "er_.gin", "x_9", "42", "a23456789012345", "e.e.e"],
+  "invalid": ["a", "a234567890123456", ".ergin", "ergin.", "er..gin", "_ergin", "er gin", "ergin-eker", "@ergin",
+    "çağrı", "ergın", "ergin😀", "er‍gin", "channel", "here", ""],
+  "normalize": [[" ergin ", "ergin"], ["Ergin.Eker", "ergin.eker"], ["ERGIN_X", "ergin_x"], ["CHANNEL", "channel"]],
+  "suggest": [
+    ["Ergin Eker", "ergin.eker"],
+    ["Çağrı Şükrü Öztürk", "cagri.sukru.ozt"],
+    ["İlkay Işık", "ilkay.isik"],
+    ["  Ada   Lovelace ", "ada.lovelace"],
+    ["Ada-Lovelace", "adalovelace"],
+    [".Ada", "ada"],
+    ["_ada_", "ada_"],
+    ["Ada . Lovelace", "ada.lovelace"],
+    ["Abcdefghijklmn Op", "abcdefghijklmn"],
+    ["Ö", "o"],
+    ["😀", ""]
+  ]
+}

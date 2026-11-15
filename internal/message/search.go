@@ -80,9 +80,5 @@ func (h *Handler) Search(w http.ResponseWriter, r *http.Request) {
 	if hasMore {
 		msgs = msgs[:limit]
 	}
-	// encrypted messages are not in the index; hidden anyway, like every other read
-	for i := range msgs {
-		h.hide(s.WorkspaceID, &msgs[i])
-	}
 	httpx.JSON(w, http.StatusOK, map[string]any{"messages": msgs, "has_more": hasMore})
 }

@@ -43,6 +43,11 @@ func mustReleaseKey(s string) ed25519.PublicKey {
 // upgrade puts the newest release in place of this binary and restarts the service.
 // ponytail: open binaries only; the pro channel comes with budgie-cloud's /v1/download and the bdg_ key
 func upgrade(ctx context.Context, out io.Writer) error {
+	// the open release has no Pro module: focus mode would be gone
+	if proRevision != "" && os.Getenv("BUDGIE_URL") == "" {
+		return errors.New("this is a Pro build and the public release is the open one; " +
+			"set BUDGIE_URL to the folder of your Pro release, or ask Budgie for the new binary")
+	}
 	exe, err := os.Executable()
 	if err == nil {
 		exe, err = filepath.EvalSymlinks(exe)
@@ -75,10 +80,31 @@ func upgrade(ctx context.Context, out io.Writer) error {
 		fmt.Fprintln(out, "restart the server to run it")
 		return nil
 	}
-	cmd := exec.CommandContext(ctx, "systemctl", "restart", "budgie")
+	return restart(ctx, out)
+}
+
+// systemctl runs systemctl with out as its output; tests swap it.
+var systemctl = func(ctx context.Context, out io.Writer, args ...string) error {
+	cmd := exec.CommandContext(ctx, "systemctl", args...)
 	cmd.Stdout, cmd.Stderr = out, out
-	if err := cmd.Run(); err != nil {
+	return cmd.Run()
+}
+
+// restartWait is how long a restarted server gets to die on start, like in a failed migration.
+var restartWait = 3 * time.Second
+
+func restart(ctx context.Context, out io.Writer) error {
+	if err := systemctl(ctx, out, "restart", "budgie"); err != nil {
 		return fmt.Errorf("systemctl restart budgie: %w", err)
+	}
+	// a binary that dies on start leaves the unit failed or restarting, not active
+	select {
+	case <-time.After(restartWait):
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if err := systemctl(ctx, io.Discard, "is-active", "--quiet", "budgie"); err != nil {
+		return errors.New("budgie did not stay up after the restart; see journalctl -u budgie, the old binary is next to it as .prev")
 	}
 	fmt.Fprintln(out, "restarted")
 	return nil
@@ -143,6 +169,10 @@ func (r release) install(ctx context.Context, exe, name, current string) (string
 	defer os.Remove(tmp.Name()) // a no-op after the rename
 	h := sha256.New()
 	_, err = io.Copy(io.MultiWriter(tmp, h), io.LimitReader(resp.Body, 512<<20))
+	// on disk before the rename: a power cut must not leave an empty binary
+	if err == nil {
+		err = tmp.Sync()
+	}
 	if err2 := tmp.Close(); err == nil {
 		err = err2
 	}

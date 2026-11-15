@@ -2,6 +2,9 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -26,7 +29,7 @@ func inviteWith(t *testing.T, srv *httptest.Server, adminToken string, body map[
 func accept(t *testing.T, srv *httptest.Server, invite, email, password string) (int, map[string]any) {
 	t.Helper()
 	return call(t, srv, "POST", "/api/invites/"+invite+"/accept", "", map[string]any{
-		"email": email, "display_name": "Bob", "auth_key": authKey(password), "salt": testSalt, "key": testKey, "device": app,
+		"email": email, "display_name": "Bob", "nick": testNick(email), "auth_key": authKey(password), "salt": testSalt, "key": testKey, "device": app,
 	})
 }
 
@@ -244,13 +247,42 @@ func TestAdminRoutes(t *testing.T) {
 		{"GET", "/api/admin/settings", nil},
 		{"PATCH", "/api/admin/settings", map[string]any{"message.max_chars": 600}},
 		{"PUT", "/api/admin/license", map[string]any{"license": ""}},
+		{"GET", "/api/admin/push", nil},
+		{"POST", "/api/admin/mail/test", nil},
+		{"GET", "/api/admin/storage", nil},
+		{"POST", "/api/admin/storage/test", nil},
+		{"GET", "/api/admin/webhooks", nil},
+		{"POST", "/api/admin/webhooks", map[string]any{"channel_id": "1", "name": "ci"}},
+		{"POST", "/api/admin/webhooks/1/token", nil},
+		{"DELETE", "/api/admin/webhooks/1", nil},
 	} {
 		if code, out := call(t, srv, r.method, r.path, bob, r.body); code != 403 || out["error"] != "forbidden" {
 			t.Errorf("%s %s as a member: %d %v", r.method, r.path, code, out)
 		}
+		if code, out := call(t, srv, r.method, r.path, "", r.body); code != 401 || out["error"] != "unauthorized" {
+			t.Errorf("%s %s without a session: %d %v", r.method, r.path, code, out)
+		}
 	}
 	if code, _ := call(t, srv, "GET", "/api/me", admin, nil); code != 200 {
 		t.Fatal("the admin lost their session")
+	}
+}
+
+// A reset link lasts 3 days, an invite 7.
+func TestLinkLifetimes(t *testing.T) {
+	t.Parallel()
+	srv, _ := newServer(t)
+	admin := setup(t, srv)
+	_, bobID := join(t, srv, admin, "bob@example.com")
+	for path, ttl := range map[string]time.Duration{"/api/users/" + bobID + "/reset-link": 3 * 24 * time.Hour, "/api/invites": 7 * 24 * time.Hour} {
+		code, out := call(t, srv, "POST", path, admin, map[string]any{})
+		expires, err := time.Parse(time.RFC3339, fmt.Sprint(out["expires_at"]))
+		if code != 201 || err != nil {
+			t.Fatalf("%s: %d %v %v", path, code, out, err)
+		}
+		if d := time.Until(expires) - ttl; d < -time.Minute || d > time.Minute {
+			t.Errorf("%s: expires at %v, off by %v", path, expires, d)
+		}
 	}
 }
 
@@ -468,4 +500,10 @@ func TestAdminSettings(t *testing.T) {
 	if code, _ := call(t, srv, "GET", "/api/admin/settings", bob, nil); code != 403 {
 		t.Fatalf("member list: %d", code)
 	}
+}
+
+// testNick is a nick that stays the same for an email and differs between emails.
+func testNick(email string) string {
+	sum := sha256.Sum256([]byte(strings.ToLower(email)))
+	return "u" + hex.EncodeToString(sum[:5])
 }

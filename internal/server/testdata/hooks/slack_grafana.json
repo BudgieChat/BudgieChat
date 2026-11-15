@@ -1,0 +1,17 @@
+{
+  "channel": "#test",
+  "username": "Grafana",
+  "icon_emoji": ":emoji:",
+  "attachments": [
+    {
+      "title": "[FIRING:1]  (val1)",
+      "title_link": "http://localhost/alerting/list",
+      "text": "**Firing**\n\nValue: [no value]\nLabels:\n - alertname = alert1\n - lbl1 = val1\nAnnotations:\n - ann1 = annv1\nSilence: http://localhost/alerting/silence/new?alertmanager=grafana&matcher=alertname%3Dalert1&matcher=lbl1%3Dval1\n",
+      "fallback": "[FIRING:1]  (val1)",
+      "footer": "Grafana v12.0.0",
+      "footer_icon": "https://grafana.com/static/assets/img/fav32.png",
+      "color": "#D63232",
+      "ts": 1794650400
+    }
+  ]
+}

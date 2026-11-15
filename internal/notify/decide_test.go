@@ -31,6 +31,7 @@ func TestDecide(t *testing.T) {
 		{"urgent through focus, at the desk", with(func(j *JobState) { j.Urgent, j.Quiet = true, Hush }), true, Wait},
 		{"urgent but read", with(func(j *JobState) { j.Urgent, j.Read = true, true }), false, Drop},
 		{"older than the ttl", with(func(j *JobState) { j.CreatedAt = now.Add(-25 * time.Hour) }), false, Drop},
+		{"exactly the ttl old", with(func(j *JobState) { j.CreatedAt = now.Add(-ttl) }), false, Send},
 		{"at the desk, not read", fresh, true, Wait},
 		{"away, not read", fresh, false, Send},
 	}

@@ -29,6 +29,7 @@ func TestRoute(t *testing.T) {
 		{"only idle desktops: latest input, not active", []Device{macIdle, macLocked}, 3, false},
 		{"phone in background only", []Device{phoneAway}, 0, false},
 		{"background phone and idle desktop", []Device{phoneAway, macIdle}, 2, false},
+		{"idle exactly the route time is idle", []Device{{Session: 7, Idle: 2 * min}}, 7, false},
 	}
 	for _, tt := range tests {
 		session, active := Route(tt.devices, 2*min)

@@ -7,7 +7,7 @@ ALTER TABLE messages ADD COLUMN ref_id INTEGER REFERENCES messages ON DELETE SET
 -- one-shot reminders a user sets for themselves. pending until remind_at,
 -- sent once budgie posted it, done when the user says so.
 CREATE TABLE reminders (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    id INTEGER PRIMARY KEY,
     user_id INTEGER NOT NULL REFERENCES users ON DELETE CASCADE,
     message_id INTEGER NOT NULL REFERENCES messages ON DELETE CASCADE,
     remind_at TIMESTAMP NOT NULL,

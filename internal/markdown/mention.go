@@ -54,3 +54,15 @@ func Mentions(nodes []Node) (users []int64, channel, here bool) {
 	walk(nodes)
 	return users, channel, here
 }
+
+// UserMentions lists the <@id>s of a body in one pass, without the parser:
+// for names next to a message, where a few extra (from code) do no harm.
+func UserMentions(body string) []int64 {
+	var users []int64
+	for _, m := range mentionRe.FindAllStringSubmatch(body, -1) {
+		if id, err := strconv.ParseInt(m[1], 10, 64); err == nil {
+			users = append(users, id)
+		}
+	}
+	return users
+}

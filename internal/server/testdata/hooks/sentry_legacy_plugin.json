@@ -1,0 +1,28 @@
+{
+  "id": "1117540176",
+  "project": "front-end",
+  "project_name": "Front End",
+  "project_slug": "front-end",
+  "logger": null,
+  "level": "error",
+  "culprit": "?(<anonymous>)",
+  "message": "ReferenceError: heck is not defined",
+  "url": "https://test-org.sentry.io/issues/1117540176/?referrer=webhooks_plugin",
+  "triggering_rules": [
+    "Very Important Alert!"
+  ],
+  "event": {
+    "tags": [
+      [
+        "level",
+        "error"
+      ],
+      [
+        "browser",
+        "Chrome 75.0.3770"
+      ]
+    ],
+    "event_id": "e4874d664c3540c1a32eab185f12c5ab",
+    "id": "e4874d664c3540c1a32eab185f12c5ab"
+  }
+}

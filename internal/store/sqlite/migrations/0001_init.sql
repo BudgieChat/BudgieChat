@@ -1,16 +1,17 @@
--- First schema. Ids never come back after a delete (AUTOINCREMENT); JSON sends them as strings.
+-- First schema. Ids come from the app (package id), never from SQLite; JSON sends them as strings.
 -- Times are unix milliseconds in TIMESTAMP columns, so the driver reads them as time.Time.
 -- users and channels are never hard deleted by the app.
 
 CREATE TABLE workspaces (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    id INTEGER PRIMARY KEY,
     name TEXT NOT NULL,
     storage_used INTEGER NOT NULL DEFAULT 0, -- sum of file sizes in bytes
+    last_rev INTEGER NOT NULL DEFAULT 0, -- the workspace's last changes.rev
     created_at TIMESTAMP NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER))
 );
 
 CREATE TABLE users (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    id INTEGER PRIMARY KEY,
     workspace_id INTEGER NOT NULL REFERENCES workspaces,
     email TEXT NOT NULL,
     display_name TEXT NOT NULL,
@@ -26,7 +27,7 @@ CREATE UNIQUE INDEX users_email_key ON users (workspace_id, lower(email));
 CREATE INDEX users_avatar_file_id_idx ON users (avatar_file_id) WHERE avatar_file_id IS NOT NULL;
 
 CREATE TABLE sessions (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    id INTEGER PRIMARY KEY,
     user_id INTEGER NOT NULL REFERENCES users ON DELETE CASCADE,
     token_hash BLOB NOT NULL UNIQUE, -- sha-256 of the token
     platform TEXT NOT NULL CHECK (platform IN ('macos', 'ios', 'android', 'web')),
@@ -39,7 +40,7 @@ CREATE INDEX sessions_user_id_idx ON sessions (user_id);
 CREATE UNIQUE INDEX sessions_push_token_key ON sessions (user_id, push_token) WHERE push_token IS NOT NULL;
 
 CREATE TABLE invites (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    id INTEGER PRIMARY KEY,
     workspace_id INTEGER NOT NULL REFERENCES workspaces,
     token_hash BLOB NOT NULL UNIQUE,
     role TEXT NOT NULL CHECK (role IN ('admin', 'member')),
@@ -60,7 +61,7 @@ CREATE TABLE settings (
 ) WITHOUT ROWID;
 
 CREATE TABLE channels (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    id INTEGER PRIMARY KEY,
     workspace_id INTEGER NOT NULL REFERENCES workspaces,
     kind TEXT NOT NULL CHECK (kind IN ('public', 'private', 'dm')),
     name TEXT,
@@ -87,7 +88,7 @@ CREATE TABLE channel_members (
 CREATE INDEX channel_members_user_id_idx ON channel_members (user_id);
 
 CREATE TABLE messages (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    id INTEGER PRIMARY KEY,
     workspace_id INTEGER NOT NULL REFERENCES workspaces,
     channel_id INTEGER NOT NULL REFERENCES channels,
     user_id INTEGER NOT NULL REFERENCES users,
@@ -163,7 +164,7 @@ CREATE TABLE thread_follows (
 CREATE INDEX thread_follows_user_idx ON thread_follows (user_id, root_id);
 
 CREATE TABLE files (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    id INTEGER PRIMARY KEY,
     workspace_id INTEGER NOT NULL REFERENCES workspaces,
     uploader_id INTEGER NOT NULL REFERENCES users,
     message_id INTEGER REFERENCES messages, -- null until attached, and for avatars
@@ -179,15 +180,16 @@ CREATE INDEX files_message_id_idx ON files (message_id) WHERE message_id IS NOT 
 CREATE INDEX files_unattached_idx ON files (created_at) WHERE message_id IS NULL AND kind = 'attachment';
 CREATE INDEX files_uploading_idx ON files (created_at) WHERE state = 'uploading';
 
--- insert only sync log, no fks. One writer at a time, so rev order is commit order.
+-- insert only sync log, no fks. rev counts per workspace from workspaces.last_rev,
+-- so it is never reused after a prune. One writer at a time, so rev order is commit order.
 CREATE TABLE changes (
-    rev INTEGER PRIMARY KEY AUTOINCREMENT, -- never reused, even when old rows are pruned
     workspace_id INTEGER NOT NULL,
+    rev INTEGER NOT NULL,
     channel_id INTEGER NOT NULL,
     message_id INTEGER NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER))
+    created_at TIMESTAMP NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER)),
+    PRIMARY KEY (workspace_id, rev)
 );
-CREATE INDEX changes_workspace_rev_idx ON changes (workspace_id, rev);
 
 -- open jobs only, a closed job is deleted. root_id 0 means channel level.
 CREATE TABLE notify_jobs (

@@ -202,7 +202,7 @@ func TestCloseCodes(t *testing.T) {
 func TestLateFramesAndLeaving(t *testing.T) {
 	ctx := context.Background()
 	h := newHub()
-	h.Access = func(context.Context, int64, int64, int64, bool) bool { return true }
+	h.Access = func(context.Context, int64, int64, int64, bool) (bool, error) { return true, nil }
 	gone, _ := fake(h, 1, 10, 100, 4)
 	h.remove(gone)
 	h.handle(ctx, gone, []byte(`{"type":"view","channel_id":"5"}`))
@@ -249,6 +249,40 @@ func (f *fakeCalls) Frame(_ context.Context, s Socket, typ string, _ []byte) {
 func (f *fakeCalls) SocketGone(_ Socket, ended bool) { f.gone = append(f.gone, ended) }
 func (f *fakeCalls) LeftChannel(user, channel int64) {
 	f.left = append(f.left, [2]int64{user, channel})
+}
+
+// lockCheck is a Calls that fails the test when the hub holds h.mu while calling it.
+type lockCheck struct {
+	fakeCalls
+	t *testing.T
+	h *Hub
+}
+
+func (c *lockCheck) SocketGone(s Socket, ended bool) {
+	if !c.h.mu.TryLock() {
+		c.t.Error("SocketGone runs under h.mu")
+	} else {
+		c.h.mu.Unlock()
+	}
+	c.fakeCalls.SocketGone(s, ended)
+}
+
+// a kicked socket's call ends at once, not after the close handshake
+func TestKickEndsTheCallAtOnce(t *testing.T) {
+	h := newHub()
+	calls := &lockCheck{t: t, h: h}
+	h.Calls = calls
+	fake(h, 1, 10, 100, 4)
+	fake(h, 1, 10, 101, 4)
+	fake(h, 1, 10, 102, 4)
+	h.Kick(10, 100)
+	if len(calls.gone) != 2 || !calls.gone[0] || !calls.gone[1] {
+		t.Fatalf("after Kick: %v", calls.gone)
+	}
+	h.KickSession(10, 100)
+	if len(calls.gone) != 3 || !calls.gone[2] {
+		t.Fatalf("after KickSession: %v", calls.gone)
+	}
 }
 
 func TestHubTellsCalls(t *testing.T) {

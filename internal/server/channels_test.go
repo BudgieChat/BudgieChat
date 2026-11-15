@@ -181,6 +181,7 @@ func TestDM(t *testing.T) {
 	t.Parallel()
 	srv, db := newServer(t)
 	admin := setup(t, srv)
+	unlimited(t, srv, admin)
 	_, me := call(t, srv, "GET", "/api/me", admin, nil)
 	adminID := me["id"].(string)
 	bob, bobID := join(t, srv, admin, "bob@example.com")
@@ -242,5 +243,21 @@ func TestDM(t *testing.T) {
 	}
 	if code, _ := call(t, srv, "DELETE", "/api/channels/"+group1+"/members/"+bobID, admin, nil); code != 400 {
 		t.Fatalf("remove from dm: %d", code)
+	}
+
+	// a dm with someone deactivated still opens; a new one with them does not
+	_, withCarol := call(t, srv, "POST", "/api/dms", admin, map[string]any{"user_ids": []string{carolID}})
+	if code, _ := call(t, srv, "POST", "/api/users/"+carolID+"/deactivate", admin, nil); code != 204 {
+		t.Fatalf("deactivate: %d", code)
+	}
+	if code, out := call(t, srv, "POST", "/api/dms", admin, map[string]any{"user_ids": []string{carolID}}); code != 200 || out["id"] != withCarol["id"] {
+		t.Fatalf("old dm with a deactivated user: %d %v", code, out)
+	}
+	if code, out := call(t, srv, "POST", "/api/dms", bob, map[string]any{"user_ids": []string{carolID}}); code != 400 {
+		t.Fatalf("new dm with a deactivated user: %d %v", code, out)
+	}
+	db.DB().QueryRowContext(t.Context(), "SELECT count(*) FROM channels WHERE kind = 'dm'").Scan(&n)
+	if n != 3 {
+		t.Fatalf("dms: %d", n)
 	}
 }

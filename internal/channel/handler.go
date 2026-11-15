@@ -143,17 +143,21 @@ func (h *Handler) Join(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	in, err := lookup(r.Context(), h.st, s, id)
-	if err == nil && in.Kind != "public" {
-		err = errNotFound
-	}
-	if err == nil {
-		err = h.st.Channels().AddMember(r.Context(), id, s.UserID, "mentions")
-	}
 	var c model.Channel
-	if err == nil {
-		c, err = h.st.Channels().Get(r.Context(), s.UserID, id)
-	}
+	// in a transaction, so a session that ended meanwhile joins nothing (auth.Guard)
+	err := h.st.Tx(r.Context(), func(tx store.Store) error {
+		in, err := lookup(r.Context(), tx, s, id)
+		if err == nil && in.Kind != "public" {
+			err = errNotFound
+		}
+		if err == nil {
+			err = tx.Channels().AddMember(r.Context(), id, s.UserID, "mentions")
+		}
+		if err == nil {
+			c, err = tx.Channels().Get(r.Context(), s.UserID, id)
+		}
+		return err
+	})
 	if err != nil {
 		fail(w, r, err)
 		return
@@ -168,6 +172,7 @@ const dmFixed = "dm members are fixed; mute the dm instead"
 var (
 	errDMFixed   = errors.New(dmFixed)
 	errNotMember = errors.New("not a member")
+	errForbidden = errors.New("not admin or creator")
 	errNoUser    = errors.New("no such user")
 )
 
@@ -177,16 +182,22 @@ func (h *Handler) Leave(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	in, err := lookup(r.Context(), h.st, s, id)
-	if err != nil {
-		fail(w, r, err)
-		return
-	}
-	if in.Kind == "dm" {
+	// in a transaction, so a session that ended meanwhile leaves nothing (auth.Guard)
+	err := h.st.Tx(r.Context(), func(tx store.Store) error {
+		in, err := lookup(r.Context(), tx, s, id)
+		switch {
+		case err != nil:
+			return err
+		case in.Kind == "dm":
+			return errDMFixed
+		}
+		return tx.Channels().RemoveMember(r.Context(), id, s.UserID)
+	})
+	if errors.Is(err, errDMFixed) {
 		httpx.Error(w, http.StatusBadRequest, "dm_members_fixed", dmFixed)
 		return
 	}
-	if err := h.st.Channels().RemoveMember(r.Context(), id, s.UserID); err != nil {
+	if err != nil {
 		fail(w, r, err)
 		return
 	}
@@ -281,25 +292,33 @@ func (h *Handler) RemoveMember(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	in, err := lookup(r.Context(), h.st, s, id)
-	if err != nil {
-		fail(w, r, err)
-		return
-	}
+	ctx := r.Context()
+	// in a transaction, so a remover whose session ends meanwhile removes nobody (auth.Guard)
+	err := h.st.Tx(ctx, func(tx store.Store) error {
+		in, err := lookup(ctx, tx, s, id)
+		switch {
+		case err != nil:
+			return err
+		case in.Kind == "dm":
+			return errDMFixed
+		case s.Role != "admin" && in.CreatedBy != s.UserID:
+			return errForbidden
+		}
+		return tx.Channels().RemoveMember(ctx, id, target)
+	})
 	switch {
-	case in.Kind == "dm":
+	case errors.Is(err, errDMFixed):
 		httpx.Error(w, http.StatusBadRequest, "dm_members_fixed", dmFixed)
 		return
-	case s.Role != "admin" && in.CreatedBy != s.UserID:
+	case errors.Is(err, errForbidden):
 		httpx.Error(w, http.StatusForbidden, "forbidden", "only admins and the channel creator can remove people")
 		return
-	}
-	if err := h.st.Channels().RemoveMember(r.Context(), id, target); err != nil {
+	case err != nil:
 		fail(w, r, err)
 		return
 	}
 	h.hub.LeftChannel(target, id)
-	h.toMembers(r.Context(), event{Type: "member.left", ChannelID: id, UserID: target}, target)
+	h.toMembers(ctx, event{Type: "member.left", ChannelID: id, UserID: target}, target)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -329,14 +348,28 @@ func (h *Handler) OpenDM(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	var id int64
 	created := false
-	// one transaction: someone deactivated meanwhile does not end up in the dm
+	// one transaction: someone deactivated meanwhile does not end up in a new dm.
+	// A dm that is there opens as it is, deactivated members and all.
 	err = h.st.Tx(ctx, func(tx store.Store) error {
 		n, err := tx.Users().CountActive(ctx, s.WorkspaceID, ids)
-		if err == nil && n != len(ids) {
-			err = errNoUser
+		if err != nil {
+			return err
 		}
-		if err == nil {
-			id, created, err = tx.Channels().OpenDM(ctx, s.WorkspaceID, key, s.UserID, ids)
+		if n != len(ids) {
+			// only an old dm may open now: everyone must at least exist here, and not be the bot
+			for _, uid := range ids {
+				u, err := tx.Users().Get(ctx, uid)
+				if errors.Is(err, store.ErrNotFound) || err == nil && (u.Bot || u.WorkspaceID != s.WorkspaceID) {
+					return errNoUser
+				}
+				if err != nil {
+					return err
+				}
+			}
+		}
+		id, created, err = tx.Channels().OpenDM(ctx, s.WorkspaceID, key, s.UserID, ids)
+		if err == nil && created && n != len(ids) {
+			err = errNoUser // rolls the new dm back
 		}
 		return err
 	})

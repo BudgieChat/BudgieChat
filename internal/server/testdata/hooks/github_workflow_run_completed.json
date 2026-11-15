@@ -1,0 +1,33 @@
+{
+  "action": "completed",
+  "repository": {
+    "full_name": "octo-org/octo-repo",
+    "html_url": "https://github.com/octo-org/octo-repo",
+    "id": 300029405,
+    "name": "octo-repo",
+    "private": false
+  },
+  "sender": {
+    "html_url": "https://github.com/Codertocat",
+    "login": "Codertocat",
+    "type": "User"
+  },
+  "workflow": {
+    "name": "test"
+  },
+  "workflow_run": {
+    "name": "",
+    "conclusion": "success",
+    "event": "repository_dispatch",
+    "head_branch": "master",
+    "head_sha": "3484a3fb816e0859fd6e1cea078d76385ff50625",
+    "display_title": "ci(action): update actions/setup-node digest to 8c91899",
+    "html_url": "https://github.com/octo-org/octo-repo/actions/runs/289782451",
+    "run_number": 163,
+    "run_attempt": 1,
+    "status": "completed",
+    "actor": {
+      "login": "Codertocat"
+    }
+  }
+}

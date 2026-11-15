@@ -18,8 +18,13 @@ func scanReminder(r *sql.Rows) (model.Reminder, error) {
 }
 
 func (s reminders) Create(ctx context.Context, userID, messageID int64, at time.Time) (model.Reminder, error) {
-	list, err := query(ctx, s.wr(), scanReminder, `INSERT INTO reminders (user_id, message_id, remind_at)
-		VALUES (?, ?, ?) RETURNING `+reminderCols, userID, messageID, at)
+	var list []model.Reminder
+	err := s.atomic(ctx, func(s *Store) error {
+		var err error
+		list, err = query(ctx, s.wr(), scanReminder, `INSERT INTO reminders (id, user_id, message_id, remind_at)
+			VALUES (?, ?, ?, ?) RETURNING `+reminderCols, s.newID(), userID, messageID, at)
+		return err
+	})
 	if err != nil {
 		return model.Reminder{}, fail(err)
 	}

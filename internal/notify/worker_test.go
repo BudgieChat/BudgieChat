@@ -32,23 +32,24 @@ func newWorld(t *testing.T) *world {
 	ws, ada := testdb.Seed(t, db)
 	x := &world{t: t, db: db, ws: ws, now: time.Now()}
 	q := db.DB()
-	err := q.QueryRowContext(ctx, `INSERT INTO users (workspace_id, email, display_name, password_hash, role)
-		VALUES (?, 'bob@x.co', 'Bob', 'x', 'member') RETURNING id`, ws).Scan(&x.bob)
+	// small fixed ids: generated ids are far above them
+	err := q.QueryRowContext(ctx, `INSERT INTO users (id, workspace_id, email, display_name, password_hash, role)
+		VALUES (1, ?, 'bob@x.co', 'Bob', 'x', 'member') RETURNING id`, ws).Scan(&x.bob)
 	if err == nil {
-		err = q.QueryRowContext(ctx, `INSERT INTO channels (workspace_id, kind, name, created_by, last_seq)
-			VALUES (?, 'public', 'general', ?, 1) RETURNING id`, ws, ada).Scan(&x.ch)
+		err = q.QueryRowContext(ctx, `INSERT INTO channels (id, workspace_id, kind, name, created_by, last_seq)
+			VALUES (1, ?, 'public', 'general', ?, 1) RETURNING id`, ws, ada).Scan(&x.ch)
 	}
 	if err == nil {
 		_, err = q.ExecContext(ctx, `INSERT INTO channel_members (channel_id, user_id, notify_level)
 			VALUES (?1, ?2, 'all'), (?1, ?3, 'all')`, x.ch, ada, x.bob)
 	}
 	if err == nil {
-		err = q.QueryRowContext(ctx, `INSERT INTO messages (workspace_id, channel_id, user_id, seq, client_id, body)
-			VALUES (?, ?, ?, 1, randomblob(16), 'lunch?') RETURNING id`, ws, x.ch, ada).Scan(&x.msgID)
+		err = q.QueryRowContext(ctx, `INSERT INTO messages (id, workspace_id, channel_id, user_id, seq, client_id, body)
+			VALUES (1, ?, ?, ?, 1, randomblob(16), 'lunch?') RETURNING id`, ws, x.ch, ada).Scan(&x.msgID)
 	}
 	if err == nil {
-		_, err = q.ExecContext(ctx, `INSERT INTO sessions (user_id, token_hash, platform, push_token)
-			VALUES (?1, 'phone', 'ios', 'apns-token'), (?1, 'mac', 'macos', NULL)`, x.bob)
+		_, err = q.ExecContext(ctx, `INSERT INTO sessions (id, user_id, token_hash, platform, push_token)
+			VALUES (1, ?1, 'phone', 'ios', 'apns-token'), (2, ?1, 'mac', 'macos', NULL)`, x.bob)
 	}
 	if err != nil {
 		t.Fatal(err)
@@ -146,6 +147,35 @@ func TestAtDeskWaitsThenPushes(t *testing.T) {
 	}
 }
 
+// A focus break shows the digest on the device in use; the phone gets it only
+// when the user is away.
+func TestDigestPushOnlyWhenAway(t *testing.T) {
+	t.Parallel()
+	x := newWorld(t)
+	var shown, pushed int
+	x.w.Publish = func([]int64, map[string]any, map[int64]int64) { shown++ }
+	x.w.Digest = func(context.Context, int64, int64, int) { pushed++ }
+	held := func() {
+		x.job(0)
+		if _, err := x.db.DB().Exec("UPDATE notify_jobs SET held = 1 WHERE user_id = ?", x.bob); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	x.bobDevices = atDesk
+	held()
+	x.at(time.Second)
+	if shown != 1 || pushed != 0 {
+		t.Fatalf("at the desk: shown %d, pushed %d", shown, pushed)
+	}
+	x.bobDevices = nil
+	held()
+	x.at(time.Second)
+	if shown != 2 || pushed != 1 {
+		t.Fatalf("away: shown %d, pushed %d", shown, pushed)
+	}
+}
+
 func TestWorkerDrops(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -207,5 +237,26 @@ func TestRunFiresReminders(t *testing.T) {
 	x.w.Run(ctx)
 	if r.fired.Load() != 2 || r.dropped.Load() != 1 {
 		t.Fatalf("fired %d, dropped %d", r.fired.Load(), r.dropped.Load())
+	}
+}
+
+// A push that hangs (relay down) does not hold reminders back.
+func TestRemindersNotBehindPushes(t *testing.T) {
+	t.Parallel()
+	x := newWorld(t)
+	x.w.now = time.Now
+	x.w.send = func(ctx context.Context, _ Push) { <-ctx.Done() }
+	r := &fakeReminders{}
+	x.w.Reminders = r
+	x.job(0)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { x.w.Run(ctx); close(done) }()
+	time.Sleep(2500 * time.Millisecond)
+	fired := r.fired.Load()
+	cancel()
+	<-done
+	if fired < 1 {
+		t.Fatalf("reminders fired %d times while a push hung", fired)
 	}
 }

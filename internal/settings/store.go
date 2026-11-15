@@ -82,6 +82,12 @@ func (s *Store) Set(ctx context.Context, ws, by int64, values map[string]json.Ra
 
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+	// the saved smtp password never goes to a new host; the admin types it again
+	if h, ok := parsed["smtp.host"]; ok && h != s.value(ws, "smtp.host") {
+		if _, ok := parsed["smtp.password"]; !ok {
+			parsed["smtp.password"] = Registry["smtp.password"].Default
+		}
+	}
 	err := s.st.Tx(ctx, func(tx store.Store) error {
 		for key, v := range parsed {
 			var err error

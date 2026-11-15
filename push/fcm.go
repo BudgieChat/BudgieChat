@@ -77,7 +77,11 @@ func (f *FCM) Send(ctx context.Context, m Message) error {
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	// only the error code says the token is dead; a bare 404 is also what a wrong
 	// project id gets, and that must not drop every Android token
-	if strings.Contains(string(b), "UNREGISTERED") || strings.Contains(string(b), "SENDER_ID_MISMATCH") {
+	if strings.Contains(string(b), "SENDER_ID_MISMATCH") {
+		return ErrWrongApp
+	}
+	// a 400 that names the token field is a malformed token
+	if strings.Contains(string(b), "UNREGISTERED") || resp.StatusCode == http.StatusBadRequest && strings.Contains(string(b), `"message.token"`) {
 		return ErrBadToken
 	}
 	if unavailable(resp.StatusCode) {

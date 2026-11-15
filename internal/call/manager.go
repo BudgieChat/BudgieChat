@@ -47,6 +47,7 @@ const (
 	idleAfter     = 30 * time.Minute       // a call without a voice this long ends
 	joinGap       = time.Second            // building a connection costs CPU, so one a second per user
 	keyframeGap   = 3 * time.Second        // a keyframe costs every viewer quality, so a lossy one cannot ask often
+	shareWithin   = 30 * time.Second       // from the seat to the first screen packet; past connectWithin on purpose
 )
 
 // Reasons in call.ended.
@@ -86,8 +87,8 @@ type Hub interface {
 // Deps is what the manager needs from the server.
 type Deps struct {
 	Hub Hub
-	// Access says if a user may read (or write) a channel.
-	Access func(ctx context.Context, ws, channel, user int64, write bool) bool
+	// Access says if a user may read (or write) a channel. An error is not a no.
+	Access func(ctx context.Context, ws, channel, user int64, write bool) (bool, error)
 	// Members lists who hears about a call in this channel.
 	Members func(ctx context.Context, channel int64) ([]int64, error)
 }
@@ -131,7 +132,9 @@ type room struct {
 	ws, channel int64
 	peers       map[int64]*peer // by user
 	sharer      *peer
-	active      []int64 // voices being forwarded
+	sharedAt    time.Time // when sharer got the seat
+	sharedIn    int64     // sharer's screenIn then
+	active      []int64   // voices being forwarded
 	routes      atomic.Pointer[routes]
 	frames      keyframes
 	lastVoice   time.Time
@@ -207,6 +210,11 @@ func (m *Manager) Close() {
 	for _, p := range m.byUser {
 		m.removeLocked(p, endShutdown, &fx)
 	}
+	// nobody comes back to these; lineLoop writes their lines while it drains
+	for channel, c := range m.waiting {
+		delete(m.waiting, channel)
+		m.endRecordLocked(c)
+	}
 	m.mu.Unlock()
 	fx.run()
 	close(m.stop)
@@ -274,16 +282,19 @@ func (m *Manager) Frame(ctx context.Context, s realtime.Socket, typ string, b []
 // withPeer runs f under the lock if this socket's session is the current one.
 func (m *Manager) withPeer(s realtime.Socket, session string, f func(*peer, *effects)) {
 	var fx effects
-	m.mu.Lock()
-	if p := m.byUser[s.User]; p != nil && p.sock == s.ID && p.session == session {
-		f(p, &fx)
-	}
-	m.mu.Unlock()
+	// defer inside: a panic in f must not keep the lock, and fx runs without it
+	func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if p := m.byUser[s.User]; p != nil && p.sock == s.ID && p.session == session {
+			f(p, &fx)
+		}
+	}()
 	fx.run()
 }
 
 func (m *Manager) fail(s realtime.Socket, ref, code string) {
-	slog.Info("call refused", "user", s.User, "code", code)
+	slog.Debug("call refused", "user", s.User, "code", code)
 	m.deps.Hub.ToSocket(s.User, s.ID, errorEvent{Type: "call.error", Ref: ref, Code: code})
 }
 
@@ -291,7 +302,23 @@ func (m *Manager) join(ctx context.Context, s realtime.Socket, channel int64, re
 	if channel == 0 || len(ref) > 64 {
 		return
 	}
-	if !m.deps.Access(ctx, s.WS, channel, s.User, true) {
+	// every join counts toward joinGap, also one refused below, so a refused one costs no query
+	now := time.Now()
+	m.mu.Lock()
+	code := m.joinProblemLocked(s.User, channel, now)
+	if code != errTooFast {
+		m.joinAt[s.User] = now
+	}
+	m.mu.Unlock()
+	if code != "" {
+		m.fail(s, ref, code)
+		return
+	}
+	if ok, err := m.deps.Access(ctx, s.WS, channel, s.User, true); err != nil {
+		slog.Error("call: access", "channel", channel, "err", err)
+		m.fail(s, ref, errFailed)
+		return
+	} else if !ok {
 		m.fail(s, ref, errForbidden)
 		return
 	}
@@ -304,11 +331,9 @@ func (m *Manager) join(ctx context.Context, s realtime.Socket, channel int64, re
 			return
 		}
 	}
-	now := time.Now()
 	m.mu.Lock()
-	code := m.joinProblemLocked(s.User, channel, now)
+	code = m.joinProblemLocked(s.User, channel, time.Time{})
 	if code == "" {
-		m.joinAt[s.User] = now
 		m.nextID++
 		// Close waits for this join, and the peer's goroutines start under it
 		m.wg.Add(1)
@@ -337,12 +362,16 @@ func (m *Manager) join(ctx context.Context, s realtime.Socket, channel int64, re
 		return
 	}
 	m.insertLocked(p, s, channel, dmSize, time.Now(), &fx)
+	// under the lock: a call.ended for this session comes from a later holder, so after it
+	m.deps.Hub.ToSocket(s.User, s.ID, offerEvent{Type: "call.offer", ChannelID: channel, Ref: ref, Session: p.session, SDP: offer})
 	m.mu.Unlock()
 	fx.run()
-	m.deps.Hub.ToSocket(s.User, s.ID, offerEvent{Type: "call.offer", ChannelID: channel, Ref: ref, Session: p.session, SDP: offer})
 
 	// a LeftChannel between the Access above and the insert found nobody to remove
-	if !m.deps.Access(ctx, s.WS, channel, s.User, true) {
+	if ok, err := m.deps.Access(ctx, s.WS, channel, s.User, true); err != nil {
+		slog.Error("call: access", "channel", channel, "err", err)
+		m.removePeer(p, endFailed)
+	} else if !ok {
 		m.removePeer(p, endRemoved)
 	}
 }
@@ -383,6 +412,7 @@ func (m *Manager) insertLocked(p *peer, s realtime.Socket, channel int64, dmSize
 	r.peers[s.User] = p
 	m.byUser[s.User] = p
 	r.peak = max(r.peak, len(r.peers))
+	r.record.together = r.record.together || len(r.peers) >= 2
 	m.rebuildLocked(r, now)
 	m.changedLocked(r)
 	people, muted := len(r.peers), p.muted
@@ -422,7 +452,7 @@ func (m *Manager) share(s realtime.Socket, session string, on bool) {
 			refused = true
 			return
 		case on:
-			r.sharer = p
+			r.sharer, r.sharedAt, r.sharedIn = p, time.Now(), p.screenIn.Load()
 			seated = r
 		case r.sharer == p:
 			r.sharer = nil
@@ -559,7 +589,11 @@ func (m *Manager) tickLoop() {
 		case <-m.stop:
 			return
 		case now := <-t.C:
-			m.tick(now)
+			// one bad tick is logged; the next one runs
+			func() {
+				defer guard("tick", 0)
+				m.tick(now)
+			}()
 		}
 	}
 }
@@ -567,22 +601,25 @@ func (m *Manager) tickLoop() {
 // tick does what is due in all rooms: timeouts, who is forwarded, who is speaking.
 func (m *Manager) tick(now time.Time) {
 	var fx effects
-	m.mu.Lock()
-	for _, r := range m.rooms {
-		m.tickRoomLocked(r, now, &fx)
-	}
-	for user, at := range m.joinAt {
-		if now.Sub(at) >= joinGap {
-			delete(m.joinAt, user)
+	// defer inside, so a panic here frees the lock for the next tick
+	func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		for _, r := range m.rooms {
+			m.tickRoomLocked(r, now, &fx)
 		}
-	}
-	m.endWaitingLocked(now)
-	if len(m.rooms) > 0 && now.Sub(m.loadAt) >= loadEvery {
-		m.loadAt = now
-		rooms, people := len(m.rooms), len(m.byUser)
-		fx = append(fx, func() { m.logLoad(rooms, people) })
-	}
-	m.mu.Unlock()
+		for user, at := range m.joinAt {
+			if now.Sub(at) >= joinGap {
+				delete(m.joinAt, user)
+			}
+		}
+		m.endWaitingLocked(now)
+		if len(m.rooms) > 0 && now.Sub(m.loadAt) >= loadEvery {
+			m.loadAt = now
+			rooms, people := len(m.rooms), len(m.byUser)
+			fx = append(fx, func() { m.logLoad(rooms, people) })
+		}
+	}()
 	fx.run()
 }
 
@@ -594,6 +631,12 @@ func (m *Manager) tickRoomLocked(r *room, now time.Time, fx *effects) {
 		case !p.connected && now.Sub(p.joinedAt) >= connectWithin:
 			m.removeLocked(p, endFailed, fx)
 		}
+	}
+	// a seat nobody sends a screen on frees itself, so others can share
+	if p := r.sharer; p != nil && p.screenIn.Load() == r.sharedIn && now.Sub(r.sharedAt) >= shareWithin {
+		r.sharer = nil
+		m.rebuildLocked(r, now)
+		m.changedLocked(r)
 	}
 	var speaking []int64
 	for _, p := range r.peers {
@@ -635,7 +678,10 @@ func (m *Manager) notifyLoop() {
 		case <-m.stop:
 			return
 		case <-t.C:
-			m.flush()
+			func() {
+				defer guard("notify", 0)
+				m.flush()
+			}()
 		}
 	}
 }

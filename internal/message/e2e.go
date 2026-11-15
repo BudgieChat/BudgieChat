@@ -9,25 +9,22 @@ import (
 	"strconv"
 
 	"github.com/budgiechat/budgiechat/internal/httpx"
-	"github.com/budgiechat/budgiechat/internal/license"
 	"github.com/budgiechat/budgiechat/internal/settings"
 	"github.com/budgiechat/budgiechat/model"
-	"github.com/budgiechat/budgiechat/pro"
 	"github.com/budgiechat/budgiechat/store"
 )
 
 // Encrypted direct messages: the client sends an envelope instead of a body
-// (see the Pro module's Check). The server never sees the text, so a body of
+// (see readEnvelope). The server never sees the text, so a body of
 // "" goes to the search index, mentions and pushes.
 
 var (
-	errLicense     = errors.New("encrypted direct messages need Budgie Pro")
 	errNotDM       = errors.New("only direct messages are encrypted")
 	errDMEncrypted = errors.New("this direct message is encrypted; send the message encrypted")
 	errKeysChanged = errors.New("a member's key changed; read their keys again and seal the message again")
 )
 
-// badEnvelope is an envelope the Pro module turned away.
+// badEnvelope is an envelope readEnvelope turned away.
 type badEnvelope struct{ error }
 
 // envelope is the e2e of a request, nil for a plain message.
@@ -57,23 +54,18 @@ func (h *Handler) checkEnvelope(w http.ResponseWriter, ws int64, body string, en
 }
 
 // mayWrite checks a message for the channel's encryption, inside the transaction.
-// With Pro on, an encrypted dm takes no plain text, and any dm none over https
-// from a sender with a key, not even its first message: there the client can
-// always encrypt. With Pro off a dm goes on in plain text; clients say so.
+// An encrypted dm takes no plain text, and any dm none over https from a
+// sender with a key, not even its first message: there the client can always encrypt.
 func (h *Handler) mayWrite(ctx context.Context, tx store.Store, ws, channelID, userID int64, env []byte, https bool) error {
-	on := h.license.On(ws, license.EncryptedDMs)
-	if env != nil && !on {
-		return errLicense
-	}
 	a, err := tx.Channels().Access(ctx, ws, channelID, userID)
 	switch {
 	case err != nil:
 		return err
 	case env != nil && a.Kind != "dm":
 		return errNotDM
-	case env == nil && a.Encrypted && on:
+	case env == nil && a.Encrypted:
 		return errDMEncrypted
-	case env == nil && a.Kind == "dm" && on && https:
+	case env == nil && a.Kind == "dm" && https:
 		kids, err := tx.Keys().Current(ctx, []int64{userID})
 		if err != nil {
 			return err
@@ -85,7 +77,7 @@ func (h *Handler) mayWrite(ctx context.Context, tx store.Store, ws, channelID, u
 	return nil
 }
 
-// seal stores the envelope of message m, once the Pro module read it, and
+// seal stores the envelope of message m, once readEnvelope read it, and
 // returns m with it.
 func (h *Handler) seal(ctx context.Context, tx store.Store, sender int64, m model.Message, env []byte) (model.Message, error) {
 	members, err := tx.Channels().MemberIDs(ctx, m.ChannelID)
@@ -96,8 +88,8 @@ func (h *Handler) seal(ctx context.Context, tx store.Store, sender int64, m mode
 	if err != nil {
 		return m, err
 	}
-	stored, keys, err := h.license.Pro().Check(env, sender, kids)
-	if errors.Is(err, pro.ErrKeysChanged) {
+	stored, keys, err := readEnvelope(env, sender, kids)
+	if errors.Is(err, errKeysChanged) {
 		return m, errKeysChanged
 	}
 	if err != nil {
@@ -113,8 +105,6 @@ func (h *Handler) seal(ctx context.Context, tx store.Store, sender int64, m mode
 func sealFailed(w http.ResponseWriter, err error) bool {
 	var bad badEnvelope
 	switch {
-	case errors.Is(err, errLicense):
-		httpx.Error(w, http.StatusForbidden, "license_required", err.Error())
 	case errors.Is(err, errNotDM):
 		httpx.Error(w, http.StatusBadRequest, "invalid_input", err.Error())
 	case errors.Is(err, errDMEncrypted):

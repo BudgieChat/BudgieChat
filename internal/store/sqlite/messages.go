@@ -108,8 +108,8 @@ func (s messages) InsertTop(ctx context.Context, ws, channelID, userID int64, cl
 			channelID, userID, seq); err != nil {
 			return err
 		}
-		return s.wr().QueryRowContext(ctx, `INSERT INTO messages (workspace_id, channel_id, user_id, seq, client_id, body)
-			VALUES (?, ?, ?, ?, ?, ?) RETURNING id`, ws, channelID, userID, seq, uuidBytes(clientID), body).Scan(&id)
+		return s.wr().QueryRowContext(ctx, `INSERT INTO messages (id, workspace_id, channel_id, user_id, seq, client_id, body)
+			VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id`, s.newID(), ws, channelID, userID, seq, uuidBytes(clientID), body).Scan(&id)
 	})
 	if err != nil {
 		return model.Message{}, fail(err)
@@ -133,8 +133,8 @@ func (s messages) InsertCall(ctx context.Context, ws, channelID, userID int64, c
 			channelID, seq, missed, userID); err != nil {
 			return err
 		}
-		return s.wr().QueryRowContext(ctx, `INSERT INTO messages (workspace_id, channel_id, user_id, seq, client_id, body, call)
-			VALUES (?, ?, ?, ?, randomblob(16), '', ?) RETURNING id`, ws, channelID, userID, seq, call).Scan(&id)
+		return s.wr().QueryRowContext(ctx, `INSERT INTO messages (id, workspace_id, channel_id, user_id, seq, client_id, body, call)
+			VALUES (?, ?, ?, ?, ?, randomblob(16), '', ?) RETURNING id`, s.newID(), ws, channelID, userID, seq, call).Scan(&id)
 	})
 	if err != nil {
 		return model.Message{}, fail(err)
@@ -144,8 +144,10 @@ func (s messages) InsertCall(ctx context.Context, ws, channelID, userID int64, c
 
 func (s messages) InsertReply(ctx context.Context, ws, channelID, rootID, userID int64, clientID, body string) (model.Message, error) {
 	var id int64
-	err := s.wr().QueryRowContext(ctx, `INSERT INTO messages (workspace_id, channel_id, user_id, parent_id, client_id, body)
-		VALUES (?, ?, ?, ?, ?, ?) RETURNING id`, ws, channelID, userID, rootID, uuidBytes(clientID), body).Scan(&id)
+	err := s.atomic(ctx, func(s *Store) error {
+		return s.wr().QueryRowContext(ctx, `INSERT INTO messages (id, workspace_id, channel_id, user_id, parent_id, client_id, body)
+			VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id`, s.newID(), ws, channelID, userID, rootID, uuidBytes(clientID), body).Scan(&id)
+	})
 	if err != nil {
 		return model.Message{}, fail(err)
 	}
@@ -208,13 +210,26 @@ func (s messages) BumpThread(ctx context.Context, reply model.Message) error {
 	return err
 }
 
+// RecordChange takes len(ids) revs from the workspace's counter, one per id in order.
 func (s messages) RecordChange(ctx context.Context, ws, channelID int64, ids ...int64) (int64, error) {
-	revs, err := query(ctx, s.wr(), scanInt, `INSERT INTO changes (workspace_id, channel_id, message_id)
-		SELECT ?, ?, value FROM json_each(?) RETURNING rev`, ws, channelID, list(ids))
-	if err != nil || len(revs) == 0 {
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	var rev int64
+	err := s.atomic(ctx, func(s *Store) error {
+		err := s.wr().QueryRowContext(ctx, "UPDATE workspaces SET last_rev = last_rev + ? WHERE id = ? RETURNING last_rev",
+			len(ids), ws).Scan(&rev)
+		if err != nil {
+			return fail(err)
+		}
+		_, err = s.wr().ExecContext(ctx, `INSERT INTO changes (workspace_id, rev, channel_id, message_id)
+			SELECT ?1, ?2 + key, ?3, value FROM json_each(?4)`, ws, rev-int64(len(ids))+1, channelID, list(ids))
+		return err
+	})
+	if err != nil {
 		return 0, err
 	}
-	return slices.Max(revs), nil
+	return rev, nil
 }
 
 func (s messages) Edit(ctx context.Context, id int64, body string) (model.Message, error) {
@@ -429,8 +444,13 @@ func (s messages) Changes(ctx context.Context, ws, since, userID int64, limit in
 		ws, since, userID, limit)
 }
 
+// pruneChanges deletes up to the first change to keep. created_at has no index,
+// but it grows with rev, so the walk stops at the cutoff instead of reading the whole log.
+const pruneChanges = `DELETE FROM changes WHERE workspace_id = ?1 AND rev < coalesce(
+	(SELECT rev FROM changes WHERE workspace_id = ?1 AND created_at >= ?2 ORDER BY rev LIMIT 1), 9223372036854775807)`
+
 func (s messages) PruneChanges(ctx context.Context, ws int64, before time.Time) error {
-	_, err := s.wr().ExecContext(ctx, "DELETE FROM changes WHERE workspace_id = ? AND created_at < ?", ws, before)
+	_, err := s.wr().ExecContext(ctx, pruneChanges, ws, before)
 	return err
 }
 

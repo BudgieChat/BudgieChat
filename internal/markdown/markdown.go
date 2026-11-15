@@ -164,6 +164,12 @@ func (w walker) lines(n ast.Node) []Node {
 // same limit and shows such a paragraph as written, mentions included.
 const maxMarks = 300
 
+// longRun is how long a run without a space, tab or line break may be, in
+// characters, before its paragraph is kept as written too: the clients'
+// inline lexers are slow on long runs of some marks (!, a@a), whatever their
+// count. Clients have the same limit.
+const longRun = 2000
+
 // asWritten is a paragraph with more marks than that, kept as written.
 type asWritten struct{ ast.BaseBlock }
 
@@ -178,16 +184,23 @@ func (n *asWritten) Dump(src []byte, level int) {
 type tooManyMarks struct{}
 
 func (tooManyMarks) Transform(p *ast.Paragraph, r text.Reader, _ parser.Context) {
-	marks := 0
+	marks, run, longest := 0, 0, 0
 	for i := 0; i < p.Lines().Len(); i++ {
 		seg := p.Lines().At(i)
-		for _, c := range seg.Value(r.Source()) {
+		for _, c := range string(seg.Value(r.Source())) {
 			if c == '*' || c == '_' || c == '~' {
 				marks++
 			}
+			if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+				run = 0
+			} else {
+				run++
+				longest = max(longest, run)
+			}
 		}
+		run = 0 // a line ends the run
 	}
-	if marks <= maxMarks || p.Parent() == nil {
+	if marks <= maxMarks && longest < longRun || p.Parent() == nil {
 		return
 	}
 	n := &asWritten{}

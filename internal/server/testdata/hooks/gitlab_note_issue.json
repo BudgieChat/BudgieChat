@@ -1,0 +1,29 @@
+{
+  "object_kind": "note",
+  "event_type": "note",
+  "user": {
+    "id": 1,
+    "name": "Administrator",
+    "username": "root"
+  },
+  "project_id": 5,
+  "project": {
+    "id": 5,
+    "name": "Gitlab Test",
+    "web_url": "http://example.com/gitlab-org/gitlab-test",
+    "path_with_namespace": "gitlab-org/gitlab-test"
+  },
+  "object_attributes": {
+    "id": 1241,
+    "note": "Hello world",
+    "noteable_type": "Issue",
+    "action": "create",
+    "url": "http://example.com/gitlab-org/gitlab-test/issues/17#note_1241"
+  },
+  "issue": {
+    "id": 92,
+    "title": "test",
+    "state": "closed",
+    "iid": 17
+  }
+}

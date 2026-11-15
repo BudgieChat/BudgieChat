@@ -90,11 +90,12 @@ func eventually(t *testing.T, what string, ok func() bool) {
 }
 
 type env struct {
-	t      *testing.T
-	m      *Manager
-	hub    *fakeHub
-	denied atomic.Bool
-	nextID atomic.Uint64
+	t         *testing.T
+	m         *Manager
+	hub       *fakeHub
+	denied    atomic.Bool
+	accessErr atomic.Bool // Access fails as a broken database would
+	nextID    atomic.Uint64
 }
 
 func newEnv(t *testing.T) *env {
@@ -102,8 +103,11 @@ func newEnv(t *testing.T) *env {
 	e := &env{t: t, hub: &fakeHub{sockets: map[uint64][]map[string]any{}, users: map[int64][]map[string]any{}}}
 	m, err := New(Config{UDPAddr: "127.0.0.1:0", TCPAddr: "127.0.0.1:0", Loopback: true}, Deps{
 		Hub: e.hub,
-		Access: func(ctx context.Context, ws, channel, user int64, write bool) bool {
-			return !e.denied.Load() && ws == 1
+		Access: func(ctx context.Context, ws, channel, user int64, write bool) (bool, error) {
+			if e.accessErr.Load() {
+				return false, errors.New("database is locked")
+			}
+			return !e.denied.Load() && ws == 1, nil
 		},
 		Members: func(ctx context.Context, channel int64) ([]int64, error) {
 			if channel == 666 {
@@ -791,8 +795,16 @@ func TestStatsAreLoggedForTheCurrentSessionAndSpaced(t *testing.T) {
 
 // logLines counts log lines by message.
 type logLines struct {
-	mu    sync.Mutex
-	lines []string
+	mu     sync.Mutex
+	lines  []string
+	levels map[string]slog.Level
+}
+
+// level is the level of the last line with this message.
+func (l *logLines) level(msg string) slog.Level {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.levels[msg]
 }
 
 func (l *logLines) Enabled(context.Context, slog.Level) bool { return true }
@@ -802,6 +814,10 @@ func (l *logLines) Handle(_ context.Context, r slog.Record) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.lines = append(l.lines, r.Message)
+	if l.levels == nil {
+		l.levels = map[string]slog.Level{}
+	}
+	l.levels[r.Message] = r.Level
 	return nil
 }
 func (l *logLines) count(msg string) int {
@@ -864,8 +880,8 @@ func TestAccess(t *testing.T) {
 func TestAccessLostDuringJoinEndsTheCall(t *testing.T) {
 	var calls atomic.Int32
 	e := newEnv(t)
-	e.m.deps.Access = func(context.Context, int64, int64, int64, bool) bool {
-		return calls.Add(1) == 1
+	e.m.deps.Access = func(context.Context, int64, int64, int64, bool) (bool, error) {
+		return calls.Add(1) == 1, nil
 	}
 	s := e.socket(1)
 	e.frame(s, "call_join", map[string]any{"channel_id": "7", "ref": "x"})
@@ -874,6 +890,32 @@ func TestAccessLostDuringJoinEndsTheCall(t *testing.T) {
 	}
 	if e.peer(1) != nil {
 		t.Fatal("still in the call")
+	}
+}
+
+// a database error is failed, which a client retries, not forbidden or removed
+func TestAccessErrorIsFailed(t *testing.T) {
+	e := newEnv(t)
+	e.accessErr.Store(true)
+	s := e.socket(1)
+	e.frame(s, "call_join", map[string]any{"channel_id": "7", "ref": "x"})
+	if errs := e.hub.socketEvents(s.ID, "call.error"); len(errs) != 1 || errs[0]["code"] != errFailed {
+		t.Fatalf("errors: %v", errs)
+	}
+
+	// the check after the insert
+	var calls atomic.Int32
+	e.m.deps.Access = func(context.Context, int64, int64, int64, bool) (bool, error) {
+		if calls.Add(1) == 1 {
+			return true, nil
+		}
+		return false, errors.New("database is locked")
+	}
+	e.ready(2)
+	s = e.socket(2)
+	e.frame(s, "call_join", map[string]any{"channel_id": "7", "ref": "x"})
+	if ended := e.hub.socketEvents(s.ID, "call.ended"); len(ended) != 1 || ended[0]["reason"] != endFailed {
+		t.Fatalf("ended: %v", ended)
 	}
 }
 
@@ -1144,6 +1186,119 @@ func TestPublicIPMustBeANumber(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.Close()
+}
+
+func TestPeersDoNotListenForMDNS(t *testing.T) {
+	e := newEnv(t)
+	before := runtime.NumGoroutine()
+	for u := int64(1); u <= 10; u++ {
+		e.enter(u, 7)
+	}
+	after := runtime.NumGoroutine()
+	t.Logf("goroutines: %d before, %d after 10 peers", before, after)
+	buf := make([]byte, 1<<22)
+	if s := string(buf[:runtime.Stack(buf, true)]); strings.Contains(s, "pion/mdns") {
+		t.Fatal("a peer listens for mDNS")
+	}
+}
+
+// a wall clock step (NTP on a Pi without RTC) must not age the last word
+func TestSpeechTimeIsMonotonic(t *testing.T) {
+	e := newEnv(t)
+	a := e.join(1, 7)
+	a.waitConnected()
+	eventually(t, "a speaks", func() bool {
+		a.speak(4, 20)
+		return !e.peer(1).spokeAt().IsZero()
+	})
+	if at := e.peer(1).spokeAt(); !strings.Contains(at.String(), " m=") {
+		t.Fatalf("no monotonic reading: %v", at)
+	}
+}
+
+func TestRefusedJoinsAreLimited(t *testing.T) {
+	var asked atomic.Int32
+	e := newEnv(t)
+	e.m.deps.Access = func(context.Context, int64, int64, int64, bool) (bool, error) {
+		asked.Add(1)
+		return false, nil
+	}
+	logs := &logLines{}
+	old := slog.Default()
+	slog.SetDefault(slog.New(logs))
+	defer slog.SetDefault(old)
+	s := e.socket(1)
+	e.frame(s, "call_join", map[string]any{"channel_id": "7", "ref": "x"})
+	e.frame(s, "call_join", map[string]any{"channel_id": "7", "ref": "y"})
+	errs := e.hub.socketEvents(s.ID, "call.error")
+	if len(errs) != 2 || errs[0]["code"] != errForbidden || errs[1]["code"] != errTooFast || asked.Load() != 1 {
+		t.Fatalf("errors %v, access asked %d times", errs, asked.Load())
+	}
+	if lvl := logs.level("call refused"); lvl != slog.LevelDebug {
+		t.Fatalf("call refused logged at %v", lvl)
+	}
+}
+
+// hookLog runs f once when a line with this message is logged.
+type hookLog struct {
+	logLines
+	on   string
+	once sync.Once
+	f    func()
+}
+
+func (h *hookLog) Handle(ctx context.Context, r slog.Record) error {
+	if r.Message == h.on {
+		h.once.Do(h.f)
+	}
+	return nil
+}
+
+// a removal right after the insert must not reach the client before its offer
+func TestOfferGoesOutBeforeAnEnd(t *testing.T) {
+	e := newEnv(t)
+	old := slog.Default()
+	slog.SetDefault(slog.New(&hookLog{on: "call join", f: func() { e.m.LeftChannel(1, 7) }}))
+	defer slog.SetDefault(old)
+	s := e.socket(1)
+	e.frame(s, "call_join", map[string]any{"channel_id": "7", "ref": "x"})
+	e.hub.mu.Lock()
+	var order []string
+	for _, ev := range e.hub.sockets[s.ID] {
+		order = append(order, ev["type"].(string))
+	}
+	e.hub.mu.Unlock()
+	if !slices.Equal(order, []string{"call.offer", "call.ended"}) {
+		t.Fatalf("events: %v", order)
+	}
+}
+
+func TestShareSeatWithoutVideoIsFreed(t *testing.T) {
+	e := newEnv(t)
+	a, b := e.join(1, 7), e.join(2, 7)
+	a.waitConnected()
+	b.waitConnected()
+	sharer := func() *peer {
+		e.m.mu.Lock()
+		defer e.m.mu.Unlock()
+		return e.m.rooms[7].sharer
+	}
+	e.frame(a.s, "call_share", map[string]any{"session": a.session, "on": true})
+	e.m.tick(time.Now().Add(time.Minute))
+	if sharer() != nil {
+		t.Fatal("a seat without video is kept")
+	}
+
+	// a seat with video stays
+	e.frame(b.s, "call_share", map[string]any{"session": b.session, "on": true})
+	eventually(t, "b's screen arrives", func() bool {
+		b.sendScreen(2)
+		return e.peer(2).screenIn.Load() > 0
+	})
+	e.m.tick(time.Now().Add(time.Minute))
+	if sharer() != e.peer(2) {
+		t.Fatal("a seat with video was freed")
+	}
 }
 
 func TestPortsInUse(t *testing.T) {

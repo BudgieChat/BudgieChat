@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -9,12 +10,18 @@ import (
 	"net/textproto"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/budgiechat/budgiechat/internal/auth"
 	"github.com/budgiechat/budgiechat/internal/file"
+	"github.com/budgiechat/budgiechat/internal/realtime"
+	"github.com/budgiechat/budgiechat/internal/settings"
+	"github.com/budgiechat/budgiechat/internal/testdb"
+	"github.com/budgiechat/budgiechat/push"
 )
 
 // upload sends one file and returns the status and the decoded body.
@@ -62,6 +69,7 @@ func TestUploadAndDownload(t *testing.T) {
 	t.Parallel()
 	srv, db := newServer(t)
 	admin := setup(t, srv)
+	call(t, srv, "PATCH", "/api/admin/settings", admin, map[string]any{"write.burst": 1000, "write.per_min": 6000}) // many writes in a row
 	bob, _ := join(t, srv, admin, "bob@example.com")
 	carol, _ := join(t, srv, admin, "carol@example.com")
 	secret := createChannel(t, srv, admin, "secret", "private")
@@ -90,6 +98,13 @@ func TestUploadAndDownload(t *testing.T) {
 	})
 	if code != 201 || len(m["files"].([]any)) != 2 || m["files"].([]any)[0].(map[string]any)["name"] != "notes.txt" {
 		t.Fatalf("send with files: %d %v", code, m)
+	}
+	// a message with files keeps them without a caption
+	if code, out := call(t, srv, "PATCH", "/api/messages/"+m["id"].(string), admin, map[string]any{"body": "caption"}); code != 200 {
+		t.Fatalf("add caption: %d %v", code, out)
+	}
+	if code, out := call(t, srv, "PATCH", "/api/messages/"+m["id"].(string), admin, map[string]any{"body": ""}); code != 200 || out["body"] != "" || len(out["files"].([]any)) != 2 {
+		t.Fatalf("empty the caption: %d %v", code, out)
 	}
 
 	resp, body := download(t, srv, bob, id)
@@ -239,6 +254,59 @@ func TestUploadDiskErrors(t *testing.T) {
 	db.DB().QueryRow("SELECT count(*) FROM files WHERE state = 'uploading'").Scan(&uploading)
 	if after != before || uploading != 0 {
 		t.Fatalf("reservation kept: used %d -> %d, uploading %d", before, after, uploading)
+	}
+}
+
+// A failed upload leaves nothing in tmp, and a file still uploading is not served.
+func TestUploadLeftovers(t *testing.T) {
+	t.Parallel()
+	srv, db := newServer(t)
+	admin := setup(t, srv)
+	v, _ := dataDirs.Load(srv.URL)
+	tmp := filepath.Join(v.(string), "tmp")
+	if code, _ := call(t, srv, "PATCH", "/api/admin/settings", admin, map[string]any{"upload.max_file_mb": 1}); code != 200 {
+		t.Fatalf("settings: %d", code)
+	}
+	// over the limit by one byte: the length check lets it in, the copy does not
+	if code, out := upload(t, srv, admin, "big.bin", "application/octet-stream", make([]byte, 1<<20+1)); code != 413 || out["error"] != "file_too_large" {
+		t.Fatalf("too large: %d %v", code, out)
+	}
+	if left, _ := os.ReadDir(tmp); len(left) != 0 {
+		t.Fatalf("tmp files left: %v", left)
+	}
+
+	code, out := upload(t, srv, admin, "a.txt", "text/plain", []byte("hello"))
+	if code != 201 {
+		t.Fatalf("upload: %d %v", code, out)
+	}
+	id := out["id"].(string)
+	if _, err := db.DB().Exec("UPDATE files SET state = 'uploading' WHERE id = ?", id); err != nil {
+		t.Fatal(err)
+	}
+	if resp, _ := download(t, srv, admin, id); resp.StatusCode != 404 {
+		t.Fatalf("file still uploading: %d", resp.StatusCode)
+	}
+}
+
+// A disk without room turns an upload away before it reads the body. The data
+// dir sits on a file system that always reads as full.
+func TestUploadDiskFull(t *testing.T) {
+	t.Parallel()
+	full := map[string]string{"darwin": "/dev", "linux": "/proc"}[runtime.GOOS]
+	if full == "" {
+		t.Skip("no file system that is always full on " + runtime.GOOS)
+	}
+	db := testdb.New(t)
+	st, err := settings.Load(context.Background(), db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(New(Deps{Store: db, Settings: st, Auth: auth.New(db, func(int64) int { return 30 }), Hub: realtime.NewHub(nil, nil),
+		Disk: file.Disk{Dir: filepath.Join(full, "budgie-test")}, Push: push.Log{}, SetupCode: setupCode}))
+	t.Cleanup(srv.Close)
+	admin := setup(t, srv)
+	if code, out := upload(t, srv, admin, "a.txt", "text/plain", []byte("hello")); code != 507 || out["error"] != "disk_full" {
+		t.Fatalf("full disk: %d %v", code, out)
 	}
 }
 

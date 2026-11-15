@@ -151,6 +151,12 @@ func TestReactions(t *testing.T) {
 	if code, _ := call(t, srv, "PUT", "/api/messages/"+id+"/reactions/"+url.PathEscape("a b"), bob, nil); code != 400 {
 		t.Fatalf("bad emoji: %d", code)
 	}
+	if code, _ := call(t, srv, "PUT", "/api/messages/"+id+"/reactions/"+strings.Repeat("x", 64), bob, nil); code != 204 {
+		t.Fatalf("64 byte emoji: %d", code)
+	}
+	if code, out := call(t, srv, "PUT", "/api/messages/"+id+"/reactions/"+strings.Repeat("x", 65), bob, nil); code != 400 || out["error"] != "invalid_input" {
+		t.Fatalf("65 byte emoji: %d %v", code, out)
+	}
 	random := createChannel(t, srv, admin, "random", "public")
 	other := send(t, srv, admin, random, "hi")["id"].(string)
 	if code, _ := call(t, srv, "PUT", "/api/messages/"+other+"/reactions/x", bob, nil); code != 403 {
@@ -298,5 +304,63 @@ func TestDeleteReplyUpdatesRoot(t *testing.T) {
 	db.DB().QueryRowContext(t.Context(), "SELECT count(*) FROM changes WHERE message_id = ?1", root).Scan(&n)
 	if n != 3 { // sent, reply, reply deleted
 		t.Fatalf("root changes: %d", n)
+	}
+}
+
+// An edit notifies only the people it newly mentions. Fixing a typo in a
+// message that mentions the channel must not buzz every phone again.
+func TestEditNotifiesOnlyNewMentions(t *testing.T) {
+	t.Parallel()
+	srv, db := newServer(t)
+	admin := setup(t, srv)
+	bob, bobID := join(t, srv, admin, "bob@example.com")
+	_, carolID := join(t, srv, admin, "carol@example.com")
+	general := channels(t, srv, admin)["general"]["id"].(string)
+	// how many messages the user's pending notification of #general counts, 0 for none
+	pending := func(user string) int {
+		var n int
+		db.DB().QueryRowContext(t.Context(), "SELECT coalesce(sum(msg_count), 0) FROM notify_jobs WHERE user_id = ?1 AND channel_id = ?2",
+			user, general).Scan(&n)
+		return n
+	}
+	edit := func(id, body string) {
+		t.Helper()
+		if code, out := call(t, srv, "PATCH", "/api/messages/"+id, admin, map[string]any{"body": body}); code != 200 {
+			t.Fatalf("edit to %q: %d %v", body, code, out)
+		}
+	}
+
+	m := send(t, srv, admin, general, "<@"+bobID+"> deploy at 5")
+	id := m["id"].(string)
+	if pending(bobID) != 1 || pending(carolID) != 0 {
+		t.Fatalf("after the send: bob %d, carol %d", pending(bobID), pending(carolID))
+	}
+	// still unread: the typo fix is the same notification, not a second one
+	edit(id, "<@"+bobID+"> deploy at 6")
+	if pending(bobID) != 1 {
+		t.Fatalf("bob's unread notification counts %d messages after an edit", pending(bobID))
+	}
+	// bob read it: another fix does not bring the notification back
+	if code, _ := call(t, srv, "POST", "/api/channels/"+general+"/read", bob, map[string]any{"seq": m["seq"]}); code != 204 {
+		t.Fatalf("read: %d", code)
+	}
+	edit(id, "<@"+bobID+"> deploy at 7")
+	if pending(bobID) != 0 {
+		t.Fatalf("bob was notified again by an edit: %d", pending(bobID))
+	}
+	// carol is new in the text: she is notified, bob is not
+	edit(id, "<@"+bobID+"> <@"+carolID+"> deploy at 7")
+	if pending(bobID) != 0 || pending(carolID) != 1 {
+		t.Fatalf("after mentioning carol: bob %d, carol %d", pending(bobID), pending(carolID))
+	}
+
+	// the same for a mention of the whole channel
+	all := send(t, srv, admin, general, "<!channel> lunch")
+	if code, _ := call(t, srv, "POST", "/api/channels/"+general+"/read", bob, map[string]any{"seq": all["seq"]}); code != 204 {
+		t.Fatalf("read: %d", code)
+	}
+	edit(all["id"].(string), "<!channel> lunch at noon")
+	if pending(bobID) != 0 {
+		t.Fatalf("bob was notified again by an edit of a channel mention: %d", pending(bobID))
 	}
 }

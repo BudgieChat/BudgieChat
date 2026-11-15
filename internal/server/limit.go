@@ -12,12 +12,12 @@ import (
 	"github.com/budgiechat/budgiechat/internal/settings"
 )
 
-// writeLimit gives each user a token bucket for writes: write.burst at once,
-// then write.per_min a minute. It sits behind Require, so the session is known.
+// writeLimit gives each user a token bucket for writes: burst at once, then
+// perMin a minute. It sits behind Require, so the session is known.
 // ponytail: buckets live in memory per process; several servers would need a shared counter
 type writeLimit struct {
-	st  *settings.Store
-	now func() time.Time
+	limits func(ws int64) (burst, perMin int)
+	now    func() time.Time
 
 	mu    sync.Mutex
 	users map[int64]*writeBucket
@@ -28,26 +28,52 @@ type writeBucket struct {
 	last   time.Time
 }
 
+// newWriteLimit is the message bucket: write.burst, then write.per_min.
 func newWriteLimit(st *settings.Store) *writeLimit {
-	return &writeLimit{st: st, now: time.Now, users: map[int64]*writeBucket{}}
+	limits := func(ws int64) (int, int) {
+		return settings.Get[int](st, ws, "write.burst"), settings.Get[int](st, ws, "write.per_min")
+	}
+	return &writeLimit{limits: limits, now: time.Now, users: map[int64]*writeBucket{}}
+}
+
+// newReadLimit is the bucket for read cursors and channel prefs: clients send
+// them often, so it is larger and apart from the message bucket.
+func newReadLimit() *writeLimit {
+	limits := func(int64) (int, int) { return 60, 600 }
+	return &writeLimit{limits: limits, now: time.Now, users: map[int64]*writeBucket{}}
+}
+
+// newHookLimit is the bucket of each webhook, keyed by its id: webhook.per_s at
+// once and a second after that.
+// ponytail: buckets of deleted webhooks stay until restart; evict idle ones if many come and go
+func newHookLimit(st *settings.Store) *writeLimit {
+	limits := func(ws int64) (int, int) {
+		n := settings.Get[int](st, ws, "webhook.per_s")
+		return n, n * 60
+	}
+	return &writeLimit{limits: limits, now: time.Now, users: map[int64]*writeBucket{}}
 }
 
 func (l *writeLimit) wrap(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		s := auth.FromContext(r.Context())
 		if wait := l.take(s.WorkspaceID, s.UserID); wait > 0 {
-			w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(wait.Seconds()))))
-			httpx.Error(w, http.StatusTooManyRequests, "too_many_writes", "too many writes, slow down")
+			tooMany(w, wait)
 			return
 		}
 		next(w, r)
 	}
 }
 
+func tooMany(w http.ResponseWriter, wait time.Duration) {
+	w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(wait.Seconds()))))
+	httpx.Error(w, http.StatusTooManyRequests, "too_many_writes", "too many writes, slow down")
+}
+
 // take uses one token of the user's bucket, or says how long until there is one.
 func (l *writeLimit) take(ws, userID int64) time.Duration {
-	burst := float64(settings.Get[int](l.st, ws, "write.burst"))
-	rate := float64(settings.Get[int](l.st, ws, "write.per_min")) / 60
+	n, perMin := l.limits(ws)
+	burst, rate := float64(n), float64(perMin)/60
 	now := l.now()
 	l.mu.Lock()
 	defer l.mu.Unlock()

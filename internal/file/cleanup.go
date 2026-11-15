@@ -52,26 +52,6 @@ func Reconcile(ctx context.Context, st store.Store, d Disk) (dbBytes, diskBytes 
 	return dbBytes, diskBytes, nil
 }
 
-// SkipUsedIDs moves the files id sequence past every id on disk. Restoring an
-// older database winds it back, and a new upload must not get the id, and so
-// the bytes, of a file another copy of the database knows. Run it before serving.
-func SkipUsedIDs(ctx context.Context, st store.Store, d Disk) error {
-	stored, tmp, lost, err := d.list()
-	if err != nil {
-		return err
-	}
-	var top int64
-	for _, m := range []map[int64]time.Time{stored, tmp, lost} {
-		for id := range m {
-			top = max(top, id)
-		}
-	}
-	if top == 0 {
-		return nil
-	}
-	return st.Files().SkipIDs(ctx, top)
-}
-
 // sweep handles files the db does not know. They come from a crash between a
 // commit and the file delete, or from a database restored to an older copy;
 // the second is not garbage, so nothing is deleted at once. A stored file a

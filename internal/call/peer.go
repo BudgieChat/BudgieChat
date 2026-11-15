@@ -43,6 +43,11 @@ const (
 	// TCP connections open at the same time on the media port, before any login
 	maxTCPConns  = 512
 	strangerTime = 5 * time.Second // a TCP connection without a call's first message goes
+	// one address (an IPv6 /64) gets this many of maxTCPConns, so one host cannot take them all
+	// ponytail: a crowd behind one NAT on TCP shares it; raise it if offices hit it
+	maxTCPPerSource = 32
+	// a first message with a ufrag no call has; pion's own default is 30s
+	unknownUfragTime = 500 * time.Millisecond
 	// what waits for a slow viewer on TCP, about one keyframe. Past it packets are lost;
 	// ponytail: kernel buffers come on top, so a viewer on TCP below the media rate
 	// can be some seconds late. A socket buffer cap goes here if that shows up.
@@ -100,15 +105,17 @@ func newEngine(cfg Config, udp net.PacketConn, tcp net.Listener) (*engine, error
 	}
 	se := webrtc.SettingEngine{}
 	se.SetLite(true)
+	// lite needs no client candidates, so no .local lookups and no listener per peer
+	se.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
 	se.SetICETimeouts(5*time.Second, 15*time.Second, 2*time.Second)
 	se.SetICEUDPMux(webrtc.NewICEUDPMux(nil, udp))
 	// the port is open to anyone, so a stranger's connection does not stay long
 	se.SetICETCPMux(ice.NewTCPMuxDefault(ice.TCPMuxParams{
-		Listener:                     netutil.LimitListener(tcp, maxTCPConns),
+		Listener:                     netutil.LimitListener(perSource(tcp, maxTCPPerSource), maxTCPConns),
 		ReadBufferSize:               8,
 		WriteBufferSize:              tcpWriteBuffer,
 		FirstStunBindTimeout:         strangerTime,
-		AliveDurationForConnFromStun: strangerTime,
+		AliveDurationForConnFromStun: unknownUfragTime,
 	}))
 	se.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4, webrtc.NetworkTypeUDP6, webrtc.NetworkTypeTCP4, webrtc.NetworkTypeTCP6})
 	se.SetIncludeLoopbackCandidate(cfg.Loopback)
@@ -120,6 +127,72 @@ func newEngine(cfg Config, udp net.PacketConn, tcp net.Listener) (*engine, error
 		}
 	}
 	return &engine{media: me, registry: reg, settings: se}, nil
+}
+
+// sourceLimit closes a new connection when its address already holds max open ones.
+type sourceLimit struct {
+	net.Listener
+	max  int
+	mu   sync.Mutex
+	open map[string]int
+}
+
+func perSource(l net.Listener, max int) net.Listener {
+	return &sourceLimit{Listener: l, max: max, open: map[string]int{}}
+}
+
+func (l *sourceLimit) Accept() (net.Conn, error) {
+	for {
+		c, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		key := sourceKey(c.RemoteAddr())
+		l.mu.Lock()
+		over := l.open[key] >= l.max
+		if !over {
+			l.open[key]++
+		}
+		l.mu.Unlock()
+		if over {
+			c.Close()
+			continue
+		}
+		return &sourceConn{Conn: c, l: l, key: key}, nil
+	}
+}
+
+func (l *sourceLimit) done(key string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.open[key]--; l.open[key] <= 0 {
+		delete(l.open, key)
+	}
+}
+
+// sourceKey is the ip, or its /64 for IPv6: one host often has a whole /64.
+// An IPv4-mapped address counts as IPv4.
+func sourceKey(a net.Addr) string {
+	t, ok := a.(*net.TCPAddr)
+	if !ok {
+		return a.String()
+	}
+	if v4 := t.IP.To4(); v4 != nil {
+		return v4.String()
+	}
+	return t.IP.Mask(net.CIDRMask(64, 128)).String()
+}
+
+type sourceConn struct {
+	net.Conn
+	l    *sourceLimit
+	key  string
+	once sync.Once
+}
+
+func (c *sourceConn) Close() error {
+	c.once.Do(func() { c.l.done(c.key) })
+	return c.Conn.Close()
 }
 
 // newBuffers returns a buffer factory that lets one connection have maxStreams of
@@ -223,15 +296,22 @@ type peer struct {
 	assign     [audioSlots]int64
 	statsAt    time.Time
 
-	spoke       atomic.Int64 // unix nanos of the last speech
+	spoke       atomic.Int64 // nanos since monoBase of the last speech
 	screenTrack atomic.Pointer[webrtc.TrackRemote]
 
 	voiceIn, screenIn, overLimit, queueDrops atomic.Int64
 }
 
+// monoBase keeps speech times on the monotonic clock, so a wall clock step cannot age them.
+var monoBase = time.Now()
+
+func (p *peer) speak(now time.Time) {
+	p.spoke.Store(max(1, int64(now.Sub(monoBase))))
+}
+
 func (p *peer) spokeAt() time.Time {
 	if ns := p.spoke.Load(); ns != 0 {
-		return time.Unix(0, ns)
+		return monoBase.Add(time.Duration(ns))
 	}
 	return time.Time{}
 }
@@ -411,7 +491,7 @@ func (p *peer) readVoice(track *webrtc.TrackRemote, levelID int) {
 		}
 		p.voiceIn.Add(1)
 		if voiced = nextVoiced(voiced, pkt.GetExtension(uint8(levelID)), levelID, len(pkt.Payload)); voiced >= voicedPackets {
-			p.spoke.Store(now.UnixNano())
+			p.speak(now)
 		}
 		if rt := p.room.routes.Load(); rt != nil {
 			forward(p.id, &pkt, rt.audio[p])

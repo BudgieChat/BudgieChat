@@ -19,6 +19,7 @@ type item struct {
 	Max     *int   `json:"max,omitempty"`
 	Secret  bool   `json:"secret,omitempty"` // value is "" and set says whether there is one
 	Set     bool   `json:"set,omitempty"`
+	Last4   string `json:"last4,omitempty"`
 }
 
 // HandleList is GET /api/admin/settings: every key with its value, default and bounds.
@@ -29,6 +30,9 @@ func (s *Store) HandleList(w http.ResponseWriter, r *http.Request) {
 		d := Registry[key]
 		it := item{Key: key, Value: s.value(ws, key), Default: d.Default, Min: &d.Min, Max: &d.Max, Secret: d.Secret}
 		if d.Secret {
+			if v, _ := it.Value.(string); d.Last4 && len(v) >= 4 {
+				it.Last4 = v[len(v)-4:]
+			}
 			it.Set, it.Value = it.Value != d.Default, d.Default
 		}
 		items = append(items, it)

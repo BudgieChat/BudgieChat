@@ -1,19 +1,16 @@
 package server
 
 import (
-	"encoding/json"
 	"errors"
 	"net/http"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/budgiechat/budgiechat/model"
 	"github.com/budgiechat/budgiechat/pro"
 )
 
-// fakePro takes "ok:<uid>:<expires, RFC 3339>" as a signed license for encrypted dms.
+// fakePro takes "ok:<uid>:<expires, RFC 3339>" as a signed license for focus mode.
 type fakePro struct{}
 
 func (fakePro) Verify(file []byte, uid string) (pro.License, error) {
@@ -22,7 +19,7 @@ func (fakePro) Verify(file []byte, uid string) (pro.License, error) {
 		return pro.License{}, errors.New("not a license for this workspace")
 	}
 	end, _ := time.Parse(time.RFC3339, p[2])
-	return pro.License{Workspace: uid, Plan: "pro", Features: []string{"encrypted_dms", "focus_mode"}, ExpiresAt: end}, nil
+	return pro.License{Workspace: uid, Plan: "pro", Features: []string{"focus_mode"}, ExpiresAt: end}, nil
 }
 
 // Focus is quiet for the first hour of dnd, then a break for an hour.
@@ -37,38 +34,6 @@ func (fakePro) Focus(since, now time.Time) (bool, time.Time) {
 func (fakePro) Routes(pro.Host) map[string]http.HandlerFunc {
 	ok := func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) }
 	return map[string]http.HandlerFunc{"GET /api/pro-test": ok, "POST /api/pro-test": ok}
-}
-
-// Check is a short Check of the Pro module: one key per member with their newest kid.
-
-func (fakePro) Check(env []byte, sender int64, kids map[int64]int64) (string, []model.MessageKey, error) {
-	var e struct {
-		V    int    `json:"v"`
-		Kid  string `json:"kid"`
-		CT   string `json:"ct"`
-		Keys []struct {
-			UserID string `json:"user_id"`
-			Kid    string `json:"kid"`
-			Enc    string `json:"enc"`
-		} `json:"keys"`
-	}
-	if err := json.Unmarshal(env, &e); err != nil || e.V != 1 {
-		return "", nil, errors.New("not an envelope")
-	}
-	if e.Kid != strconv.FormatInt(kids[sender], 10) || len(e.Keys) != len(kids) {
-		return "", nil, pro.ErrKeysChanged
-	}
-	var keys []model.MessageKey
-	for _, k := range e.Keys {
-		user, _ := strconv.ParseInt(k.UserID, 10, 64)
-		kid, _ := strconv.ParseInt(k.Kid, 10, 64)
-		if kids[user] != kid {
-			return "", nil, pro.ErrKeysChanged
-		}
-		keys = append(keys, model.MessageKey{UserID: user, Kid: kid, Enc: k.Enc})
-	}
-	stored, _ := json.Marshal(map[string]any{"v": 1, "kid": e.Kid, "ct": e.CT})
-	return string(stored), keys, nil
 }
 
 func TestLicenseUpload(t *testing.T) {

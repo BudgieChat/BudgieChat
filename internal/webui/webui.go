@@ -1,6 +1,6 @@
 // Package webui serves the web client that is built into the binary.
 // dist holds a placeholder page, so the server builds without the client,
-// until make web copies the chat-web build over it.
+// until make web copies the chat-clients/apps/web build over it.
 package webui
 
 import (

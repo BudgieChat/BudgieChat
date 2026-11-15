@@ -2,9 +2,11 @@ package file
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,6 +16,9 @@ import (
 	"time"
 
 	"github.com/budgiechat/budgiechat/internal/file/s3test"
+	"github.com/budgiechat/budgiechat/internal/settings"
+	"github.com/budgiechat/budgiechat/internal/testdb"
+	"github.com/budgiechat/budgiechat/model"
 )
 
 // The GET examples of AWS's SigV4 for S3 docs ("Examples: Signature
@@ -74,16 +79,16 @@ func TestS3(t *testing.T) {
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest("GET", "/api/files/7", nil)
 	req.Header.Set("Range", "bytes=6-")
-	if err := s.Serve(rec, req, key, time.Time{}); err != nil || rec.Code != 206 || rec.Body.String() != "world" ||
+	if err := s.Serve(rec, req, key, 0, time.Time{}); err != nil || rec.Code != 206 || rec.Body.String() != "world" ||
 		rec.Header().Get("Content-Range") != "bytes 6-10/11" {
 		t.Fatalf("serve: %v %d %q %v", err, rec.Code, rec.Body, rec.Header())
 	}
 	rec = httptest.NewRecorder()
 	req.Header.Set("Range", "bytes=999-")
-	if err := s.Serve(rec, req, key, time.Time{}); err != nil || rec.Code != 416 || rec.Header().Get("Content-Range") != "bytes */11" {
+	if err := s.Serve(rec, req, key, 0, time.Time{}); err != nil || rec.Code != 416 || rec.Header().Get("Content-Range") != "bytes */11" {
 		t.Fatalf("range past the end: %v %d %v", err, rec.Code, rec.Header())
 	}
-	if err := s.Serve(httptest.NewRecorder(), req, "files/nope", time.Time{}); !errors.Is(err, fs.ErrNotExist) {
+	if err := s.Serve(httptest.NewRecorder(), req, "files/nope", 0, time.Time{}); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("missing: %v", err)
 	}
 
@@ -101,6 +106,57 @@ func TestS3(t *testing.T) {
 	}
 	if err := (S3{}).Check(ctx); !errors.Is(err, ErrStorageNotSet) {
 		t.Fatalf("not set: %v", err)
+	}
+}
+
+// An s3 that takes the request and never answers gives an error, not a hang.
+// Not parallel: it shortens the shared client's timeouts.
+func TestS3Silent(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go io.Copy(io.Discard, c) // reads, never writes
+		}
+	}()
+	tr, _ := noRedirects.Transport.(*http.Transport)
+	if tr == nil || tr.ResponseHeaderTimeout == 0 {
+		t.Fatal("the s3 client has no response header timeout")
+	}
+	header := tr.ResponseHeaderTimeout
+	t.Cleanup(func() { tr.ResponseHeaderTimeout, removeTimeout = header, 30*time.Second })
+	s := S3{Endpoint: "http://" + ln.Addr().String(), Region: "auto", Bucket: "files", AccessKey: "a", SecretKey: "b"}
+	ctx := context.WithoutCancel(context.Background())
+
+	tr.ResponseHeaderTimeout = 200 * time.Millisecond
+	start := time.Now()
+	if err := s.Delete(ctx, "files/x"); err == nil || time.Since(start) > 5*time.Second {
+		t.Fatalf("delete: %v after %v", err, time.Since(start))
+	}
+
+	// Remove has its own limit per file, for whatever the header timeout does not cover
+	tr.ResponseHeaderTimeout = time.Minute
+	removeTimeout = 200 * time.Millisecond
+	db := testdb.New(t)
+	ws, user := testdb.Seed(t, db)
+	st, _ := settings.Load(ctx, db)
+	raw := func(v string) json.RawMessage { b, _ := json.Marshal(v); return b }
+	if err := st.Set(ctx, ws, user, map[string]json.RawMessage{"s3.endpoint": raw(s.Endpoint), "s3.bucket": raw("files"),
+		"s3.access_key": raw("a"), "s3.secret_key": raw("b")}); err != nil {
+		t.Fatal(err)
+	}
+	stores := Stores{Disk: Disk{Dir: t.TempDir()}, Settings: st}
+	start = time.Now()
+	stores.Remove(ctx, model.StoredFile{ID: 1, WS: ws, Storage: "s3", Key: "files/x"})
+	if time.Since(start) > 5*time.Second {
+		t.Fatalf("remove took %v", time.Since(start))
 	}
 }
 
@@ -135,10 +191,10 @@ func TestRealS3(t *testing.T) {
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest("GET", "/", nil)
 	req.Header.Set("Range", "bytes=0-4")
-	if err := s.Serve(rec, req, key, time.Time{}); err != nil || rec.Code != 206 || rec.Body.String() != "hello" {
+	if err := s.Serve(rec, req, key, 0, time.Time{}); err != nil || rec.Code != 206 || rec.Body.String() != "hello" {
 		t.Fatalf("serve: %v %d %q", err, rec.Code, rec.Body)
 	}
-	if err := s.Serve(httptest.NewRecorder(), req, s.Bucket+"/nope", time.Time{}); !errors.Is(err, fs.ErrNotExist) {
+	if err := s.Serve(httptest.NewRecorder(), req, s.Bucket+"/nope", 0, time.Time{}); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("missing: %v", err)
 	}
 }

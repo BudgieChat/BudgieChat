@@ -20,6 +20,8 @@ type Message struct {
 	Data     map[string]string `json:"data,omitempty"`
 	// RelaySecret goes to the relay in a header, with Data["workspace"] as the uid it proves
 	RelaySecret string `json:"-"`
+	// RelayKey goes to the relay in a header: the workspace's bdg_ key from Budgie Cloud
+	RelayKey string `json:"-"`
 }
 
 // Sender delivers one push. ErrBadToken means the app is gone from that device
@@ -29,6 +31,10 @@ type Sender interface {
 }
 
 var ErrBadToken = errors.New("push token is no longer valid")
+
+// ErrWrongApp is an ErrBadToken for a token of another app. A relay answers it
+// as its own failure: a typo in its topic or project says this about every token.
+var ErrWrongApp = fmt.Errorf("push token is for another app: %w", ErrBadToken)
 
 // ErrUnavailable wraps a failure worth one more try: the service is busy or down
 // for a moment (429, 5xx).

@@ -22,7 +22,13 @@ func TestArchivedAccess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if a, err := db.Channels().Access(ctx, ws, ch, admin); err != nil || a.Archived {
+		t.Fatalf("live: %+v %v", a, err)
+	}
 	db.DB().Exec("UPDATE channels SET archived_at = ? WHERE id = ?", time.Now(), ch)
+	if a, err := db.Channels().Access(ctx, ws, ch, admin); err != nil || !a.Archived {
+		t.Fatalf("archived access: %+v %v", a, err)
+	}
 	read, err1 := db.Channels().CanRead(ctx, ws, ch, admin)
 	write, err2 := db.Channels().CanWrite(ctx, ws, ch, admin)
 	if err1 != nil || err2 != nil || !read || write {

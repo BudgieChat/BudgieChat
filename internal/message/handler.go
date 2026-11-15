@@ -18,6 +18,7 @@ import (
 	"github.com/budgiechat/budgiechat/internal/file"
 	"github.com/budgiechat/budgiechat/internal/httpx"
 	"github.com/budgiechat/budgiechat/internal/license"
+	"github.com/budgiechat/budgiechat/internal/markdown"
 	"github.com/budgiechat/budgiechat/internal/notify"
 	"github.com/budgiechat/budgiechat/internal/realtime"
 	"github.com/budgiechat/budgiechat/internal/settings"
@@ -62,7 +63,7 @@ func (h *Handler) locked(f func()) {
 // publish sends message.new or message.updated to the channel members, after commit.
 // The message is read again so the event has its current state. notify says
 // which session of a user shows the notification.
-func (h *Handler) publish(ctx context.Context, ws int64, typ string, rev, messageID int64, notify map[int64]int64) {
+func (h *Handler) publish(ctx context.Context, typ string, rev, messageID int64, notify map[int64]int64) {
 	// the write is committed: a client that hangs up now must not cost the others the event
 	ctx = context.WithoutCancel(ctx)
 	m, err := h.st.Messages().Get(ctx, messageID)
@@ -74,16 +75,7 @@ func (h *Handler) publish(ctx context.Context, ws int64, typ string, rev, messag
 		slog.Warn("event not sent", "type", typ, "err", err)
 		return
 	}
-	h.hide(ws, &m)
 	h.hub.Publish(members, map[string]any{"type": typ, "rev": rev, "message": m}, notify)
-}
-
-// hide drops the envelope of an encrypted message while the workspace's Pro
-// is off: the data stays, clients show the message locked.
-func (h *Handler) hide(ws int64, m *Message) {
-	if m.E2E != nil && !h.license.On(ws, license.EncryptedDMs) {
-		m.E2E, m.Locked = nil, true
-	}
 }
 
 func (h *Handler) Send(w http.ResponseWriter, r *http.Request) {
@@ -158,7 +150,6 @@ func (h *Handler) Send(w http.ResponseWriter, r *http.Request) {
 	if rev != 0 {
 		status = http.StatusCreated
 	}
-	h.hide(s.WorkspaceID, &m)
 	httpx.JSON(w, status, m)
 }
 
@@ -240,9 +231,6 @@ func (h *Handler) List(w http.ResponseWriter, r *http.Request) {
 		msgs = msgs[:limit]
 	}
 	slices.Reverse(msgs)
-	for i := range msgs {
-		h.hide(s.WorkspaceID, &msgs[i])
-	}
 	httpx.JSON(w, http.StatusOK, map[string]any{"messages": msgs, "has_more": hasMore})
 }
 
@@ -283,13 +271,13 @@ func (h *Handler) Get(w http.ResponseWriter, r *http.Request) {
 		httpx.Internal(w, r, err)
 		return
 	}
-	names, err := h.st.Users().Names(ctx, []int64{m.UserID})
+	// the push text has no user list; the mentioned names come along
+	names, err := h.st.Users().Names(ctx, s.WorkspaceID, append(markdown.UserMentions(m.Body), m.UserID))
 	if err != nil {
 		httpx.Internal(w, r, err)
 		return
 	}
-	h.hide(s.WorkspaceID, &m)
-	httpx.JSON(w, http.StatusOK, map[string]any{"message": m, "channel": channel, "sender_name": names[m.UserID]})
+	httpx.JSON(w, http.StatusOK, map[string]any{"message": m, "channel": channel, "sender_name": names[m.UserID], "names": names})
 }
 
 func (h *Handler) Replies(w http.ResponseWriter, r *http.Request) {
@@ -335,10 +323,6 @@ func (h *Handler) Replies(w http.ResponseWriter, r *http.Request) {
 	hasMore := len(list) > limit
 	if hasMore {
 		list = list[:limit]
-	}
-	h.hide(s.WorkspaceID, &root)
-	for i := range list {
-		h.hide(s.WorkspaceID, &list[i])
 	}
 	httpx.JSON(w, http.StatusOK, map[string]any{"root": root, "replies": list, "has_more": hasMore})
 }

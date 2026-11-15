@@ -1,0 +1,40 @@
+{
+  "text": "[My Website] [🔴 Down] timeout of 48000ms exceeded",
+  "channel": "#monitoring",
+  "username": "Uptime Kuma",
+  "attachments": [
+    {
+      "color": "#e01e5a",
+      "blocks": [
+        {
+          "type": "header",
+          "text": { "type": "plain_text", "text": "My Website" }
+        },
+        {
+          "type": "section",
+          "fields": [
+            { "type": "mrkdwn", "text": "*Message*\n[My Website] [🔴 Down] timeout of 48000ms exceeded" },
+            { "type": "mrkdwn", "text": "*Time (UTC)*\n2026-11-14 10:00:00" }
+          ]
+        },
+        {
+          "type": "actions",
+          "elements": [
+            {
+              "type": "button",
+              "text": { "type": "plain_text", "text": "Visit Uptime Kuma" },
+              "value": "Uptime-Kuma",
+              "url": "https://uptime.example.com/dashboard/1"
+            },
+            {
+              "type": "button",
+              "text": { "type": "plain_text", "text": "Visit site" },
+              "value": "Site",
+              "url": "https://example.com/"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

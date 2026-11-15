@@ -82,12 +82,18 @@ func (d Disk) Open(_ context.Context, key string) (io.ReadCloser, error) {
 	return os.Open(d.path(key))
 }
 
-func (d Disk) Serve(w http.ResponseWriter, r *http.Request, key string, modtime time.Time) error {
+func (d Disk) Serve(w http.ResponseWriter, r *http.Request, key string, size int64, modtime time.Time) error {
 	f, err := os.Open(d.path(key))
 	if err != nil {
 		return err
 	}
 	defer f.Close()
+	// a file of another db copy (restore) has the same id; do not hand it out
+	if info, err := f.Stat(); err != nil {
+		return err
+	} else if info.Size() != size {
+		return fmt.Errorf("%d bytes on disk, the db says %d: %w", info.Size(), size, fs.ErrNotExist)
+	}
 	http.ServeContent(w, r, "", modtime, f)
 	return nil
 }

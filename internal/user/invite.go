@@ -1,6 +1,7 @@
 package user
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strconv"
@@ -85,7 +86,28 @@ var (
 	errBadInvite  = errors.New("bad invite")
 	errEmailTaken = errors.New("email taken")
 	errOtherEmail = errors.New("invite is for another email")
+	errNickTaken  = errors.New("nick taken")
 )
+
+// nickFree says errNickTaken when someone other than self has the nick,
+// deactivated people too. Write transactions run one at a time, so in one this
+// check holds until the write; the unique index is only the last guard.
+func nickFree(ctx context.Context, tx store.Store, ws int64, nick string, self int64) error {
+	id, err := tx.Users().ByNick(ctx, ws, nick)
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		return nil
+	case err != nil:
+		return err
+	case id != self:
+		return errNickTaken
+	}
+	return nil
+}
+
+func nickTaken(w http.ResponseWriter) {
+	httpx.Error(w, http.StatusConflict, "nick_taken", "this username is taken")
+}
 
 // AcceptInvite creates the account and logs in. A deactivated account comes back
 // with the new name, password and role, but only through an invite made for its email:
@@ -95,6 +117,7 @@ func (h *Handler) AcceptInvite(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Email       string `json:"email"`
 		DisplayName string `json:"display_name"`
+		Nick        string `json:"nick"`
 		creds
 		Device device `json:"device"`
 	}
@@ -103,7 +126,8 @@ func (h *Handler) AcceptInvite(w http.ResponseWriter, r *http.Request) {
 	}
 	req.Email = strings.TrimSpace(req.Email)
 	req.DisplayName = strings.TrimSpace(req.DisplayName)
-	msg := firstProblem(checkEmail(req.Email), checkName(req.DisplayName), req.creds.check(), req.Device.check())
+	req.Nick = normNick(req.Nick)
+	msg := firstProblem(checkEmail(req.Email), checkName(req.DisplayName), checkNick(req.Nick), req.creds.check(), req.Device.check())
 	if msg != "" {
 		httpx.Error(w, http.StatusBadRequest, "invalid_input", msg)
 		return
@@ -140,8 +164,11 @@ func (h *Handler) AcceptInvite(w http.ResponseWriter, r *http.Request) {
 
 		id, deactivated, err := tx.Users().ByEmail(ctx, in.WorkspaceID, req.Email)
 		switch {
+		// the email goes first: a clash of both says email_taken
 		case errors.Is(err, store.ErrNotFound):
-			u, err = tx.Users().Create(ctx, in.WorkspaceID, req.Email, req.DisplayName, req.cred(), in.Role)
+			if err = nickFree(ctx, tx, in.WorkspaceID, req.Nick, 0); err == nil {
+				u, err = tx.Users().Create(ctx, in.WorkspaceID, req.Email, req.DisplayName, req.Nick, req.cred(), in.Role)
+			}
 			if err == nil {
 				err = tx.Channels().JoinGeneral(ctx, in.WorkspaceID, u.ID)
 			}
@@ -149,7 +176,10 @@ func (h *Handler) AcceptInvite(w http.ResponseWriter, r *http.Request) {
 		case !deactivated || in.Email == nil:
 			err = errEmailTaken
 		default:
-			u, err = tx.Users().Reactivate(ctx, id, req.DisplayName, req.cred(), in.Role)
+			// their own old nick is not a clash
+			if err = nickFree(ctx, tx, in.WorkspaceID, req.Nick, id); err == nil {
+				u, err = tx.Users().Reactivate(ctx, id, req.DisplayName, req.Nick, req.cred(), in.Role)
+			}
 			if err == nil {
 				err = tx.Keys().Relock(ctx, id, nil)
 			}
@@ -169,6 +199,8 @@ func (h *Handler) AcceptInvite(w http.ResponseWriter, r *http.Request) {
 		inviteInvalid(w)
 	case errors.Is(err, errOtherEmail):
 		httpx.Error(w, http.StatusForbidden, "invite_email_mismatch", "this invite is for another email")
+	case errors.Is(err, errNickTaken):
+		nickTaken(w)
 	case errors.Is(err, errEmailTaken), errors.Is(err, store.ErrConflict):
 		httpx.Error(w, http.StatusConflict, "email_taken", "an account with this email already exists")
 	case err != nil:

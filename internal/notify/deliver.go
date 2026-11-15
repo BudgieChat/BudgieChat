@@ -7,8 +7,8 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/budgiechat/budgiechat/internal/push"
 	"github.com/budgiechat/budgiechat/model"
+	"github.com/budgiechat/budgiechat/push"
 	"github.com/budgiechat/budgiechat/store"
 )
 
@@ -19,6 +19,8 @@ import (
 type Deliverer struct {
 	Store  store.Store
 	Sender push.Sender
+	// RelayKey gives the workspace's key for the relay; nil when pushes do not go through it
+	RelayKey func(ws int64) string
 }
 
 var retryAfter = time.Second
@@ -41,7 +43,7 @@ func (d Deliverer) Send(ctx context.Context, p Push) {
 	}
 	for _, t := range p.Tokens {
 		d.send(ctx, t, push.Message{Platform: t.Platform, Token: t.Value, Badge: p.Badge, Collapse: collapse, Data: data,
-			RelaySecret: w.RelaySecret})
+			RelaySecret: w.RelaySecret, RelayKey: d.key(p.WS)})
 	}
 }
 
@@ -64,7 +66,7 @@ func (d Deliverer) Digest(ctx context.Context, ws, userID int64, count int) {
 	data := map[string]string{"workspace": w.UID, "kind": "digest", "count": strconv.Itoa(count)}
 	for _, t := range tokens {
 		d.send(ctx, t, push.Message{Platform: t.Platform, Token: t.Value, Badge: badge, Collapse: "d:" + w.UID, Data: data,
-			RelaySecret: w.RelaySecret})
+			RelaySecret: w.RelaySecret, RelayKey: d.key(ws)})
 	}
 }
 
@@ -86,8 +88,15 @@ func (d Deliverer) Clear(ctx context.Context, ws, userID, channelID, rootID int6
 	}
 	for _, t := range tokens {
 		d.send(ctx, t, push.Message{Platform: t.Platform, Token: t.Value, Badge: badge, Clear: true, Collapse: collapseID(w.UID, channelID, rootID),
-			Data: map[string]string{"workspace": w.UID}, RelaySecret: w.RelaySecret})
+			Data: map[string]string{"workspace": w.UID}, RelaySecret: w.RelaySecret, RelayKey: d.key(ws)})
 	}
+}
+
+func (d Deliverer) key(ws int64) string {
+	if d.RelayKey == nil {
+		return ""
+	}
+	return d.RelayKey(ws)
 }
 
 // workspace has the uid that every push carries and the secret that proves it to the relay.
@@ -101,6 +110,11 @@ func (d Deliverer) workspace(ctx context.Context, ws int64) (model.Workspace, bo
 }
 
 func (d Deliverer) send(ctx context.Context, t Token, m push.Message) {
+	// old rows may hold junk the PUT now refuses; skip it but keep the row
+	if !t.Valid() {
+		slog.Warn("push skipped, bad token", "session", t.SessionID)
+		return
+	}
 	err := d.Sender.Send(ctx, m)
 	if errors.Is(err, push.ErrUnavailable) {
 		// one more try; pushes go one at a time, so not more and not later
@@ -110,8 +124,8 @@ func (d Deliverer) send(ctx context.Context, t Token, m push.Message) {
 		case <-ctx.Done():
 		}
 	}
-	if errors.Is(err, push.ErrQuota) {
-		return // the relay sender logged it once for the day
+	if errors.Is(err, push.ErrQuota) || errors.Is(err, push.ErrNoKey) || errors.Is(err, push.ErrPaused) {
+		return // the relay sender logged it
 	}
 	if errors.Is(err, push.ErrBadToken) {
 		// only if it is still the same token; the app may have sent a new one

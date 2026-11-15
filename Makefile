@@ -1,7 +1,7 @@
 # testdb, webui and the fake mail and s3 servers are not counted in coverage
 COVERPKG = $(shell go list ./internal/... | grep -v -e /internal/testdb -e /internal/webui -e /internal/mail/mailtest -e /internal/file/s3test | paste -sd, -)
 
-.PHONY: dev test web release tidy
+.PHONY: dev test vuln web release tidy committed go.work
 
 dev:
 	go run ./cmd/chat
@@ -10,16 +10,23 @@ test:
 	go test -race -coverpkg=$(COVERPKG) -coverprofile=cover.out ./...
 	@go tool cover -func=cover.out | awk '/^total:/ { print "coverage " $$3; if ($$3+0 < 90) { print "coverage is below 90%"; exit 1 } }'
 
-# builds ../chat-web into the binary; do not commit the result
+# known vulnerabilities in code both builds actually call; fails on a hit.
+# built with our toolchain, an older one cannot load the go1.27 code
+vuln: go.work
+	GOTOOLCHAIN=$$(go env GOVERSION) go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+	GOTOOLCHAIN=$$(go env GOVERSION) go run golang.org/x/vuln/cmd/govulncheck@latest -tags pro ./...
+
+# builds ../chat-clients/apps/web into the binary; do not commit the result
+WEB = ../chat-clients/apps/web
 web:
-	cd ../chat-web && npm ci && npm run build
+	cd $(WEB) && npm ci && npm run build
 	rm -rf internal/webui/dist
-	cp -R ../chat-web/dist internal/webui/dist
+	cp -R $(WEB)/dist internal/webui/dist
 
 # joins ../chat-pro, the closed Pro module; not in git. The toolchain line keeps
-# workspace builds on go.mod's toolchain.
+# workspace builds on go.mod's toolchain. Phony, so a release always writes it fresh.
 go.work:
-	printf 'go 1.26.0\n\ntoolchain go1.27.2\n\nuse (\n\t.\n\t../chat-pro\n)\n' > go.work
+	printf 'go 1.26.0\n\ntoolchain go1.27.4\n\nuse (\n\t.\n\t../chat-pro\n)\n' > go.work
 
 # go mod tidy reads every build tag and would look for the closed module online
 tidy:
@@ -33,7 +40,13 @@ tidy:
 #   make release VERSION=1.2.3 RELEASE_KEY=/safe/place/release.key
 PRO_REV = $(shell git -C ../chat-pro rev-parse --short HEAD 2>/dev/null)
 
-release: web go.work
+# a release is built from commits only; untracked files (.claude/) and the web
+# build that make web copies in do not count
+committed:
+	@test -z "$$(git status --porcelain --untracked-files=no -- . ':!internal/webui/dist')" || (echo "chat-backend has uncommitted changes" && exit 1)
+	@test -z "$$(git -C ../chat-clients status --porcelain --untracked-files=no -- apps/web packages/core)" || (echo "chat-clients has uncommitted changes in apps/web or packages/core" && exit 1)
+
+release: committed vuln web go.work
 	@echo "$(VERSION)" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$$' || (echo "usage: make release VERSION=1.2.3 RELEASE_KEY=<file>" && exit 1)
 	@test -f "$(RELEASE_KEY)" || (echo "usage: make release VERSION=1.2.3 RELEASE_KEY=<file>" && exit 1)
 	@test -z "$$(git -C ../chat-pro status --porcelain)" || (echo "chat-pro has uncommitted changes" && exit 1)

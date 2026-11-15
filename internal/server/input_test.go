@@ -13,6 +13,7 @@ func TestBadInput(t *testing.T) {
 	t.Parallel()
 	srv, _ := newServer(t)
 	admin := setup(t, srv)
+	call(t, srv, "PATCH", "/api/admin/settings", admin, map[string]any{"write.burst": 1000, "write.per_min": 6000}) // many writes in a row
 	general := channels(t, srv, admin)["general"]["id"].(string)
 	msg := send(t, srv, admin, general, "hi")["id"].(string)
 	do := func(method, path, body string) (int, map[string]any) {

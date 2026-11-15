@@ -139,8 +139,8 @@ func TestAPNs(t *testing.T) {
 	if g := <-reqs; g.body["clear"] != true || g.body["aps"].(map[string]any)["sound"] != nil {
 		t.Fatalf("clear payload: %v", g.body)
 	}
-	for token, want := range map[string]error{"gone": ErrBadToken, "bad": ErrBadToken, "other-app": ErrBadToken, "busy": ErrUnavailable} {
-		if err := a.Send(ctx, Message{Token: token}); !errors.Is(err, want) {
+	for token, want := range map[string]error{"gone": ErrBadToken, "bad": ErrBadToken, "other-app": ErrWrongApp, "busy": ErrUnavailable} {
+		if err := a.Send(ctx, Message{Token: token}); !errors.Is(err, want) || want == ErrWrongApp && !errors.Is(err, ErrBadToken) {
 			t.Errorf("%s: %v", token, err)
 		}
 		<-reqs
@@ -161,7 +161,7 @@ func TestFCM(t *testing.T) {
 		r    *http.Request
 		body map[string]any
 	}
-	reqs := make(chan got, 4)
+	reqs := make(chan got, 8)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
 		json.NewDecoder(r.Body).Decode(&body)
@@ -178,6 +178,14 @@ func TestFCM(t *testing.T) {
 		case "bad-request":
 			w.WriteHeader(http.StatusBadRequest)
 			io.WriteString(w, `{"error":{"status":"INVALID_ARGUMENT"}}`)
+		case "malformed":
+			w.WriteHeader(http.StatusBadRequest)
+			io.WriteString(w, `{"error":{"code":400,"message":"The registration token is not a valid FCM registration token","status":"INVALID_ARGUMENT",`+
+				`"details":[{"@type":"type.googleapis.com/google.firebase.fcm.v1.FcmError","errorCode":"INVALID_ARGUMENT"},`+
+				`{"@type":"type.googleapis.com/google.rpc.BadRequest","fieldViolations":[{"field":"message.token","description":"Invalid registration token"}]}]}}`)
+		case "other-app":
+			w.WriteHeader(http.StatusForbidden)
+			io.WriteString(w, `{"error":{"status":"PERMISSION_DENIED","details":[{"errorCode":"SENDER_ID_MISMATCH"}]}}`)
 		}
 	}))
 	defer srv.Close()
@@ -201,6 +209,15 @@ func TestFCM(t *testing.T) {
 	}
 	if err := f.Send(ctx, Message{Token: "gone"}); !errors.Is(err, ErrBadToken) {
 		t.Fatalf("gone: %v", err)
+	}
+	<-reqs
+	// a malformed token is dropped like a dead one, not sent again on every push
+	if err := f.Send(ctx, Message{Token: "malformed"}); !errors.Is(err, ErrBadToken) {
+		t.Fatalf("malformed: %v", err)
+	}
+	<-reqs
+	if err := f.Send(ctx, Message{Token: "other-app"}); !errors.Is(err, ErrWrongApp) || !errors.Is(err, ErrBadToken) {
+		t.Fatalf("other-app: %v", err)
 	}
 	<-reqs
 	if err := f.Send(ctx, Message{Token: "broken"}); !errors.Is(err, ErrUnavailable) {
@@ -261,5 +278,37 @@ func TestAPNsErrorHasNoToken(t *testing.T) {
 		if err == nil || strings.Contains(err.Error(), tok) {
 			t.Fatalf("%s: %v", tok, err)
 		}
+	}
+}
+
+// a late ExpiredProviderToken for an old jwt must not throw away the new one:
+// Apple refuses a jwt made again too soon
+func TestLateExpiredAnswerKeepsTheNewJWT(t *testing.T) {
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	got, release := make(chan struct{}), make(chan struct{})
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got <- struct{}{}
+		<-release
+		w.WriteHeader(http.StatusForbidden)
+		io.WriteString(w, `{"reason":"ExpiredProviderToken"}`)
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+	a := &APNs{Host: srv.URL, Topic: "t", KeyID: "K", TeamID: "T", Key: key, Client: srv.Client()}
+	done := make(chan error)
+	go func() { done <- a.Send(context.Background(), Message{Token: "abc"}) }()
+	<-got
+	// meanwhile another answer refused the old jwt and a new one was made
+	a.mu.Lock()
+	a.jwt = ""
+	a.mu.Unlock()
+	fresh, _ := a.token(time.Now())
+	close(release)
+	if err := <-done; !errors.Is(err, ErrUnavailable) {
+		t.Fatal(err)
+	}
+	if j, _ := a.token(time.Now()); j != fresh {
+		t.Fatal("the new jwt was thrown away")
 	}
 }

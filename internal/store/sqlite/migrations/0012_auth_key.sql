@@ -13,7 +13,7 @@ UPDATE workspaces SET secret = lower(hex(randomblob(32)));
 -- and its id is the kid. locked is both secret keys sealed with the key the
 -- current password gives; null when no password of now opens it.
 CREATE TABLE user_keys (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    id INTEGER PRIMARY KEY,
     user_id INTEGER NOT NULL REFERENCES users ON DELETE CASCADE,
     box TEXT NOT NULL,
     sign TEXT NOT NULL,

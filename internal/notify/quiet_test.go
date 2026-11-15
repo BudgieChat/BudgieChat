@@ -23,6 +23,7 @@ func TestQuietAt(t *testing.T) {
 	}{
 		{"no dnd", nil, quiet, Loud, time.Time{}},
 		{"ended", &model.DND{Since: ago, Until: &ago}, nil, Loud, time.Time{}},
+		{"ends right now", &model.DND{Since: ago, Until: &now}, nil, Loud, time.Time{}},
 		{"plain, until later", &model.DND{Since: ago, Until: &later}, quiet, Mute, time.Time{}},
 		{"plain, until turned off", &model.DND{Since: ago}, nil, Mute, time.Time{}},
 		{"focus without pro is plain", &model.DND{Since: ago, Focus: true}, nil, Mute, time.Time{}},

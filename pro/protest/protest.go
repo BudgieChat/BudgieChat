@@ -6,22 +6,25 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/budgiechat/budgiechat/internal/auth"
 	"github.com/budgiechat/budgiechat/internal/file"
 	"github.com/budgiechat/budgiechat/internal/license"
-	"github.com/budgiechat/budgiechat/internal/push"
 	"github.com/budgiechat/budgiechat/internal/realtime"
 	"github.com/budgiechat/budgiechat/internal/server"
 	"github.com/budgiechat/budgiechat/internal/settings"
 	"github.com/budgiechat/budgiechat/internal/testdb"
 	"github.com/budgiechat/budgiechat/pro"
+	"github.com/budgiechat/budgiechat/push"
 	"github.com/budgiechat/budgiechat/store"
 )
 
@@ -39,7 +42,7 @@ type Server struct {
 type licensed struct{ pro.Pro }
 
 func (licensed) Verify(_ []byte, uid string) (pro.License, error) {
-	return pro.License{Workspace: uid, Plan: "pro", Features: []string{license.EncryptedDMs, license.FocusMode},
+	return pro.License{Workspace: uid, Plan: "pro", Features: []string{license.FocusMode},
 		ExpiresAt: time.Now().Add(365 * 24 * time.Hour)}, nil
 }
 
@@ -102,7 +105,7 @@ var device = map[string]string{"platform": "macos", "name": "test"}
 func (s *Server) Setup() (token, id string) {
 	s.t.Helper()
 	body := creds()
-	for k, v := range map[string]any{"workspace_name": "W", "email": "admin@x.co", "display_name": "Admin",
+	for k, v := range map[string]any{"workspace_name": "W", "email": "admin@x.co", "display_name": "Admin", "nick": "ann",
 		"device": device, "setup_code": setupCode} {
 		body[k] = v
 	}
@@ -124,7 +127,7 @@ func (s *Server) Join(admin, email string) (token, id string) {
 	s.t.Helper()
 	_, inv := s.Call("POST", "/api/invites", admin, map[string]any{})
 	body := creds()
-	body["email"], body["display_name"], body["device"] = email, email, device
+	body["email"], body["display_name"], body["nick"], body["device"] = email, email, nickOf(email), device
 	code, out := s.Call("POST", "/api/invites/"+inv["token"].(string)+"/accept", "", body)
 	if code != 201 {
 		s.t.Fatalf("join: %d %v", code, out)
@@ -157,4 +160,10 @@ func (s *Server) Kid(token, id string) string {
 	}
 	s.t.Fatalf("no key for %s", id)
 	return ""
+}
+
+// nickOf is a nick that stays the same for an email and differs between emails.
+func nickOf(email string) string {
+	sum := sha256.Sum256([]byte(strings.ToLower(email)))
+	return "u" + hex.EncodeToString(sum[:5])
 }

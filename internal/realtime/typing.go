@@ -14,8 +14,10 @@ func (h *Hub) setView(ctx context.Context, cn *conn, key viewKey) {
 	h.mu.RLock()
 	left := cn.left
 	h.mu.RUnlock()
-	if key.channel != 0 && !h.Access(ctx, cn.ws, key.channel, cn.user, false) {
-		key = viewKey{}
+	if key.channel != 0 {
+		if ok, err := h.Access(ctx, cn.ws, key.channel, cn.user, false); err != nil || !ok {
+			key = viewKey{}
+		}
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -72,7 +74,10 @@ type typingEvent struct {
 // typing goes only to sockets that show the same channel or thread, never to the typer.
 // Apps send it every 3 seconds; handle drops it when it comes faster. Only members can send it.
 func (h *Hub) typing(ctx context.Context, cn *conn, key viewKey) {
-	if key.channel == 0 || !h.Access(ctx, cn.ws, key.channel, cn.user, true) {
+	if key.channel == 0 {
+		return
+	}
+	if ok, err := h.Access(ctx, cn.ws, key.channel, cn.user, true); err != nil || !ok {
 		return
 	}
 	b, _ := json.Marshal(typingEvent{Type: "typing", ChannelID: key.channel, RootID: key.root, UserID: cn.user})

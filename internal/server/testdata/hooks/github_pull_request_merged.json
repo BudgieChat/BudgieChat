@@ -1,0 +1,35 @@
+{
+  "action": "closed",
+  "number": 2,
+  "pull_request": {
+    "html_url": "https://github.com/Codertocat/Hello-World/pull/2",
+    "number": 2,
+    "state": "closed",
+    "title": "Update the README with new information.",
+    "user": {
+      "login": "Codertocat"
+    },
+    "body": "This is a pretty simple change that we need to pull into master.",
+    "merged_at": null,
+    "head": {
+      "ref": "changes"
+    },
+    "base": {
+      "ref": "master"
+    },
+    "merged": true,
+    "merged_by": null
+  },
+  "repository": {
+    "id": 186853002,
+    "name": "Hello-World",
+    "full_name": "Codertocat/Hello-World",
+    "private": false,
+    "html_url": "https://github.com/Codertocat/Hello-World"
+  },
+  "sender": {
+    "login": "Codertocat",
+    "html_url": "https://github.com/Codertocat",
+    "type": "User"
+  }
+}

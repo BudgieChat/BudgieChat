@@ -1,0 +1,28 @@
+{
+  "object_kind": "merge_request",
+  "event_type": "merge_request",
+  "user": {
+    "id": 1,
+    "name": "Alex Garcia",
+    "username": "agarcia"
+  },
+  "project": {
+    "id": 2,
+    "name": "Flight Management",
+    "web_url": "http://gitlab.example.com/flightjs/flight-management",
+    "path_with_namespace": "flightjs/flight-management"
+  },
+  "object_attributes": {
+    "description": "This merge request adds input validation to the booking form.",
+    "draft": false,
+    "id": 93,
+    "iid": 16,
+    "merge_status": "checking",
+    "source_branch": "feature/booking-validation",
+    "target_branch": "main",
+    "title": "Add input validation to booking form",
+    "state": "opened",
+    "url": "http://gitlab.example.com/flightjs/flight-management/-/merge_requests/16",
+    "action": "open"
+  }
+}

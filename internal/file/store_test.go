@@ -13,6 +13,8 @@ import (
 	"github.com/budgiechat/budgiechat/internal/settings"
 	"github.com/budgiechat/budgiechat/internal/store/sqlite"
 	"github.com/budgiechat/budgiechat/internal/testdb"
+	"github.com/budgiechat/budgiechat/model"
+	"github.com/budgiechat/budgiechat/store"
 )
 
 func used(t *testing.T, db *sqlite.Store, ws int64) int64 {
@@ -172,25 +174,41 @@ func TestStaleUploadOutlivesBodyDeadline(t *testing.T) {
 	}
 }
 
-// A restored older database winds the id sequence back: ids on disk are not
-// handed out again, and an upload never writes over another file.
-func TestRestoredDBSkipsIDsOnDisk(t *testing.T) {
+// clashing puts another file at the place of every file it reserves, as a
+// restored older database whose ids are on disk already would.
+type clashing struct {
+	store.Store
+	d   Disk
+	ids *[]int64
+}
+
+func (c clashing) Files() store.FileStore { return clashFiles{c.Store.Files(), c} }
+
+type clashFiles struct {
+	store.FileStore
+	c clashing
+}
+
+func (f clashFiles) Reserve(ctx context.Context, ws, userID int64, kind, name, mime string, size, quota int64,
+	storage string, newKey func(int64) string) (model.StoredFile, error) {
+	sf, err := f.FileStore.Reserve(ctx, ws, userID, kind, name, mime, size, quota, storage, newKey)
+	if err == nil {
+		os.MkdirAll(filepath.Dir(f.c.d.path(sf.Key)), 0o750)
+		os.WriteFile(f.c.d.path(sf.Key), []byte("not ours"), 0o600)
+		*f.c.ids = append(*f.c.ids, sf.ID)
+	}
+	return sf, err
+}
+
+// An upload never writes over a file that is on disk already.
+func TestUploadKeepsFilesOnDisk(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	db := testdb.New(t)
 	ws, user := testdb.Seed(t, db)
 	d := Disk{Dir: t.TempDir()}
-	for _, p := range []string{d.path(Key(7)), d.lost(9)} {
-		os.MkdirAll(filepath.Dir(p), 0o750)
-		os.WriteFile(p, []byte("newer db"), 0o600)
-	}
-	if err := SkipUsedIDs(ctx, db, d); err != nil {
-		t.Fatal(err)
-	}
-	f, err := db.Files().Reserve(ctx, ws, user, "attachment", "a.txt", "text/plain", 5, 0, "disk", Key)
-	if err != nil || f.ID != 10 {
-		t.Fatalf("reserve after skip: %d %v", f.ID, err)
-	}
+	os.MkdirAll(filepath.Dir(d.path(Key(7))), 0o750)
+	os.WriteFile(d.path(Key(7)), []byte("newer db"), 0o600)
 
 	os.WriteFile(d.tmp(7), []byte("in between"), 0o600)
 	if err := d.Put(ctx, Key(7), d.tmp(7), 0); !errors.Is(err, fs.ErrExist) {
@@ -201,15 +219,17 @@ func TestRestoredDBSkipsIDsOnDisk(t *testing.T) {
 	}
 
 	// on a clash anyway the upload fails, and the other file stays
-	os.MkdirAll(filepath.Dir(d.path(Key(11))), 0o750)
-	os.WriteFile(d.path(Key(11)), []byte("not ours"), 0o600)
-	if _, err := Save(ctx, db, Stores{Disk: d}, ws, user, "attachment", "b.txt", "text/plain", []byte("x"), 0); err == nil {
+	var ids []int64
+	if _, err := Save(ctx, clashing{db, d, &ids}, Stores{Disk: d}, ws, user, "attachment", "b.txt", "text/plain", []byte("x"), 0); err == nil {
 		t.Fatal("save over a taken id worked")
 	}
-	if b, _ := os.ReadFile(d.path(Key(11))); string(b) != "not ours" {
+	if len(ids) != 1 {
+		t.Fatalf("reserved %v", ids)
+	}
+	if b, _ := os.ReadFile(d.path(Key(ids[0]))); string(b) != "not ours" {
 		t.Fatalf("failed save removed another file: %q", b)
 	}
-	if _, err := os.Stat(d.tmp(11)); !errors.Is(err, fs.ErrNotExist) {
+	if _, err := os.Stat(d.tmp(ids[0])); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("tmp file left: %v", err)
 	}
 }

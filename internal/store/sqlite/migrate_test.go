@@ -118,9 +118,9 @@ func TestMigrateData(t *testing.T) {
 		"INSERT INTO schema_migrations (version) VALUES ('0001_init')",
 		"INSERT INTO threads (root_id, channel_id, last_reply_id, last_reply_at) VALUES (1, 1, 10, 0)",
 		"INSERT INTO thread_follows (root_id, user_id, last_read_id) VALUES (1, 1, 10), (1, 2, 5), (1, 3, 0)",
-		"INSERT INTO messages (workspace_id, channel_id, user_id, seq, client_id, body) VALUES (1, 1, 1, 1, x'00', 'toplantı sonrası')",
-		"INSERT INTO workspaces (name) VALUES ('a'), ('b')",
-		"INSERT INTO users (workspace_id, email, display_name, password_hash, role) VALUES (1, 'a@x.co', 'A', '$2a$10$old', 'admin')",
+		"INSERT INTO messages (id, workspace_id, channel_id, user_id, seq, client_id, body) VALUES (1, 1, 1, 1, 1, x'00', 'toplantı sonrası')",
+		"INSERT INTO workspaces (id, name) VALUES (1, 'a'), (2, 'b')",
+		"INSERT INTO users (id, workspace_id, email, display_name, password_hash, role) VALUES (1, 1, 'a@x.co', 'A', '$2a$10$old', 'admin')",
 	} {
 		if _, err := raw.ExecContext(ctx, q); err != nil {
 			t.Fatal(err)
@@ -182,7 +182,7 @@ func TestMigrateRebuild(t *testing.T) {
 	}
 	defer s.Close()
 	ws, _ := s.Workspaces().Create(ctx, "w")
-	u, err := s.Users().Create(ctx, ws, "a@x.co", "A", "x", "admin")
+	u, err := s.Users().Create(ctx, ws, "a@x.co", "A", "", "x", "admin")
 	if err == nil {
 		err = s.Sessions().Create(ctx, u.ID, []byte("t"), "macos", "mac")
 	}
@@ -197,7 +197,7 @@ func TestMigrateRebuild(t *testing.T) {
 	}
 	fsys["migrations/9101_guest.sql"] = &fstest.MapFile{Data: []byte(`
 		CREATE TABLE users_new (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			id INTEGER PRIMARY KEY,
 			workspace_id INTEGER NOT NULL REFERENCES workspaces,
 			email TEXT NOT NULL,
 			display_name TEXT NOT NULL,
@@ -213,14 +213,17 @@ func TestMigrateRebuild(t *testing.T) {
 			pins TEXT,
 			bot BOOLEAN NOT NULL DEFAULT 0,
 			dnd_since TIMESTAMP,
-			dnd_focus BOOLEAN NOT NULL DEFAULT 0
+			dnd_focus BOOLEAN NOT NULL DEFAULT 0,
+			nick TEXT,
+			title TEXT
 		);
 		INSERT INTO users_new SELECT * FROM users;
 		DROP TABLE users;
 		ALTER TABLE users_new RENAME TO users;
 		CREATE UNIQUE INDEX users_email_key ON users (workspace_id, lower(email));
 		CREATE INDEX users_avatar_file_id_idx ON users (avatar_file_id) WHERE avatar_file_id IS NOT NULL;
-		CREATE UNIQUE INDEX users_bot_key ON users (workspace_id) WHERE bot;`)}
+		CREATE UNIQUE INDEX users_bot_key ON users (workspace_id) WHERE bot;
+		CREATE UNIQUE INDEX users_nick_key ON users (workspace_id, lower(nick)) WHERE nick IS NOT NULL;`)}
 	if err := migrateFS(ctx, s, fsys); err != nil {
 		t.Fatal(err)
 	}

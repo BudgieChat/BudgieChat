@@ -135,10 +135,10 @@ func (h *Handler) sendRef(ctx context.Context, s auth.Session, channelID, rootID
 	if err != nil {
 		return m, 0, nil, err
 	}
-	h.publish(ctx, s.WorkspaceID, "message.new", rev, m.ID, to)
+	h.publish(ctx, "message.new", rev, m.ID, to)
 	if rootID != 0 {
 		// the root changed too: its reply count
-		h.publish(ctx, s.WorkspaceID, "message.updated", rev, rootID, nil)
+		h.publish(ctx, "message.updated", rev, rootID, nil)
 	}
 	return m, rev, to, nil
 }

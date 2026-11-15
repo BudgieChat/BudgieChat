@@ -4,16 +4,9 @@
 package pro
 
 import (
-	"errors"
 	"net/http"
 	"time"
-
-	"github.com/budgiechat/budgiechat/model"
 )
-
-// ErrKeysChanged: an envelope's kid for a member is not their newest one; the
-// client reads the members' keys again and seals the message again.
-var ErrKeysChanged = errors.New("a member's key changed")
 
 // License is a license file once its signature checked out.
 type License struct {
@@ -30,12 +23,6 @@ type Pro interface {
 	// Verify checks a license file Budgie signed, and that it is for the workspace uid.
 	// It does not look at the dates; the server does, with a grace period.
 	Verify(file []byte, uid string) (License, error)
-
-	// Check reads the envelope of an encrypted dm message or edit from sender.
-	// kids is the newest kid of every member with a key. It returns the
-	// envelope to store, without its keys, and the keys. The server does not
-	// check the signature: clients do, it cannot forge one anyway.
-	Check(env []byte, sender int64, kids map[int64]int64) (stored string, keys []model.MessageKey, err error)
 
 	// Focus is focus mode's rule for a do not disturb that began at since:
 	// quiet says notifications wait at now, until is when this phase ends.

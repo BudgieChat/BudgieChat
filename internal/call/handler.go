@@ -17,16 +17,29 @@ func (m *Manager) List(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s := auth.FromContext(r.Context())
-	m.mu.Lock()
-	all := make([]update, 0, len(m.rooms))
+	var all []update
 	workspaces := map[int64]int64{}
-	for channel, room := range m.rooms {
-		all = append(all, room.update())
-		workspaces[channel] = room.ws
-	}
-	m.mu.Unlock()
+	func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		all = make([]update, 0, len(m.rooms))
+		for channel, room := range m.rooms {
+			all = append(all, room.update())
+			workspaces[channel] = room.ws
+		}
+	}()
+	var failed error
 	visible := slices.DeleteFunc(all, func(u update) bool {
-		return workspaces[u.ChannelID] != s.WorkspaceID || !m.deps.Access(r.Context(), s.WorkspaceID, u.ChannelID, s.UserID, true)
+		if failed != nil || workspaces[u.ChannelID] != s.WorkspaceID {
+			return true
+		}
+		ok, err := m.deps.Access(r.Context(), s.WorkspaceID, u.ChannelID, s.UserID, true)
+		failed = err
+		return !ok
 	})
+	if failed != nil {
+		httpx.Internal(w, r, failed)
+		return
+	}
 	httpx.JSON(w, http.StatusOK, map[string]any{"enabled": true, "calls": visible})
 }

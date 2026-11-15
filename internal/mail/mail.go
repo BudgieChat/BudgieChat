@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -42,6 +43,9 @@ func FromSettings(st *settings.Store, ws int64) Config {
 	}
 }
 
+// TestRoots is for mailtest's certificate; nil means the system's roots.
+var TestRoots *x509.CertPool
+
 // Send sends one mail. It gives up after 20 seconds, or earlier if ctx ends.
 func Send(ctx context.Context, c Config, to, subject, body string) error {
 	if c.Host == "" || c.From == "" {
@@ -61,7 +65,7 @@ func Send(ctx context.Context, c Config, to, subject, body string) error {
 	}
 	deadline, _ := ctx.Deadline()
 	conn.SetDeadline(deadline)
-	tlsConf := &tls.Config{ServerName: c.Host}
+	tlsConf := &tls.Config{ServerName: c.Host, RootCAs: TestRoots}
 	if c.Port == 465 {
 		conn = tls.Client(conn, tlsConf)
 	}
@@ -71,7 +75,11 @@ func Send(ctx context.Context, c Config, to, subject, body string) error {
 		return err
 	}
 	defer cl.Close()
-	if ok, _ := cl.Extension("STARTTLS"); ok && c.Port != 465 {
+	if c.Port != 465 {
+		// no plain text fallback: someone in between could drop the offer
+		if ok, _ := cl.Extension("STARTTLS"); !ok {
+			return errors.New("the smtp server does not offer STARTTLS; use port 465 or a server with STARTTLS")
+		}
 		if err := cl.StartTLS(tlsConf); err != nil {
 			return err
 		}

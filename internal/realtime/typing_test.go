@@ -10,8 +10,8 @@ func TestTyping(t *testing.T) {
 	ctx := context.Background()
 	h := newHub()
 	// user 9 is in no channel; channel 5 is open to the rest
-	h.Access = func(_ context.Context, _, channelID, userID int64, _ bool) bool {
-		return channelID == 5 && userID != 9
+	h.Access = func(_ context.Context, _, channelID, userID int64, _ bool) (bool, error) {
+		return channelID == 5 && userID != 9, nil
 	}
 	ada, _ := fake(h, 1, 1, 100, 16)
 	adaPhone, _ := fake(h, 1, 1, 101, 16)
@@ -41,8 +41,8 @@ func TestTyping(t *testing.T) {
 	if got := events(bob); len(got) != 0 {
 		t.Fatalf("typing faster than typingEvery: %v", got)
 	}
-	h.Access = func(_ context.Context, _, channelID, userID int64, _ bool) bool {
-		return channelID == 5 && userID != 9
+	h.Access = func(_ context.Context, _, channelID, userID int64, _ bool) (bool, error) {
+		return channelID == 5 && userID != 9, nil
 	}
 
 	h.handle(ctx, bob, []byte(`{"type":"typing","channel_id":"5","root_id":"70"}`))
@@ -73,14 +73,14 @@ func TestViewRacingRemoval(t *testing.T) {
 	bob, _ := fake(h, 1, 2, 200, 16)
 	ada, _ := fake(h, 1, 1, 100, 16)
 	member := true
-	h.Access = func(_ context.Context, _, _, userID int64, _ bool) bool {
+	h.Access = func(_ context.Context, _, _, userID int64, _ bool) (bool, error) {
 		ok := userID != 2 || member
 		if userID == 2 && member {
 			// the check is done; bob is removed before the register
 			member = false
 			h.LeftChannel(2, 5)
 		}
-		return ok
+		return ok, nil
 	}
 	h.handle(ctx, bob, []byte(`{"type":"view","channel_id":"5"}`))
 	h.handle(ctx, ada, []byte(`{"type":"typing","channel_id":"5"}`))

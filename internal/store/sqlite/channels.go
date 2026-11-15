@@ -67,11 +67,13 @@ func (s channels) Public(ctx context.Context, ws, userID int64) ([]model.PublicC
 
 func (s channels) Create(ctx context.Context, ws int64, kind, name string, by int64) (int64, error) {
 	var id int64
-	// a public name shows to everyone, so nobody takes it; private names never clash
-	err := s.wr().QueryRowContext(ctx, `INSERT INTO channels (workspace_id, kind, name, created_by)
-		SELECT ?1, ?2, ?3, ?4 WHERE NOT EXISTS (SELECT 1 FROM channels
-			WHERE workspace_id = ?1 AND kind = 'public' AND lower(name) = lower(?3))
-		RETURNING id`, ws, kind, name, by).Scan(&id)
+	err := s.atomic(ctx, func(s *Store) error {
+		// a public name shows to everyone, so nobody takes it; private names never clash
+		return s.wr().QueryRowContext(ctx, `INSERT INTO channels (id, workspace_id, kind, name, created_by)
+			SELECT ?5, ?1, ?2, ?3, ?4 WHERE NOT EXISTS (SELECT 1 FROM channels
+				WHERE workspace_id = ?1 AND kind = 'public' AND lower(name) = lower(?3))
+			RETURNING id`, ws, kind, name, by, s.newID()).Scan(&id)
+	})
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, store.ErrConflict
 	}
@@ -129,8 +131,9 @@ func (s channels) MemberIDs(ctx context.Context, channelID int64) ([]int64, erro
 func (s channels) Access(ctx context.Context, ws, channelID, userID int64) (model.ChannelAccess, error) {
 	var a model.ChannelAccess
 	err := s.rd().QueryRowContext(ctx, `SELECT c.kind, c.created_by,
-		EXISTS (SELECT 1 FROM channel_members m WHERE m.channel_id = c.id AND m.user_id = ?3), c.encrypted, coalesce(c.name, '')
-		FROM channels c WHERE c.id = ?1 AND c.workspace_id = ?2`, channelID, ws, userID).Scan(&a.Kind, &a.CreatedBy, &a.Member, &a.Encrypted, &a.Name)
+		EXISTS (SELECT 1 FROM channel_members m WHERE m.channel_id = c.id AND m.user_id = ?3), c.encrypted, coalesce(c.name, ''),
+		c.archived_at IS NOT NULL
+		FROM channels c WHERE c.id = ?1 AND c.workspace_id = ?2`, channelID, ws, userID).Scan(&a.Kind, &a.CreatedBy, &a.Member, &a.Encrypted, &a.Name, &a.Archived)
 	return a, fail(err)
 }
 
@@ -139,8 +142,8 @@ func (s channels) OpenDM(ctx context.Context, ws int64, key string, by int64, me
 	created := false
 	err := s.atomic(ctx, func(s *Store) error {
 		// the conflict target must match the partial unique index, WHERE included
-		err := s.wr().QueryRowContext(ctx, `INSERT INTO channels (workspace_id, kind, dm_key, created_by) VALUES (?, 'dm', ?, ?)
-			ON CONFLICT (workspace_id, dm_key) WHERE dm_key IS NOT NULL DO NOTHING RETURNING id`, ws, key, by).Scan(&id)
+		err := s.wr().QueryRowContext(ctx, `INSERT INTO channels (id, workspace_id, kind, dm_key, created_by) VALUES (?, ?, 'dm', ?, ?)
+			ON CONFLICT (workspace_id, dm_key) WHERE dm_key IS NOT NULL DO NOTHING RETURNING id`, s.newID(), ws, key, by).Scan(&id)
 		if errors.Is(err, sql.ErrNoRows) {
 			return s.rd().QueryRowContext(ctx, "SELECT id FROM channels WHERE workspace_id = ? AND dm_key = ?", ws, key).Scan(&id)
 		}

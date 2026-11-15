@@ -39,6 +39,7 @@ type record struct {
 	startedAt   time.Time
 	leftAt      time.Time // when the last person so far went
 	people      map[int64]struct{}
+	together    bool // two people were in the room at once
 }
 
 // direct is a dm of two people.
@@ -52,11 +53,15 @@ func (c *record) left(p *peer, now time.Time) {
 }
 
 // openRecordLocked goes on with the call nobody has come back to yet, or starts one.
-// A dm of two gets its one line at the end, a dm with yourself none.
+// A dm of two gets its one line at the end, a dm with yourself none. In a dm of two
+// the other one calling back into an unanswered call is a new call, so both are missed.
 func (m *Manager) openRecordLocked(ws, channel, by int64, dmSize int, now time.Time) *record {
 	if c := m.waiting[channel]; c != nil {
 		delete(m.waiting, channel)
-		return c
+		if _, same := c.people[by]; !c.direct() || c.together || same {
+			return c
+		}
+		m.endRecordLocked(c)
 	}
 	c := &record{ws: ws, channel: channel, dmSize: dmSize, by: by, startedAt: now, people: map[int64]struct{}{}}
 	if !c.direct() && dmSize != 1 {
@@ -67,7 +72,7 @@ func (m *Manager) openRecordLocked(ws, channel, by int64, dmSize int, now time.T
 
 // closeRecordLocked runs when the room is empty. An empty reason is call_leave: the
 // last person of a dm of two left on purpose, so nobody has to wait for a missed call.
-// Everything else can still come back. During a shutdown what waits is lost.
+// Everything else can still come back; Close ends what waits.
 func (m *Manager) closeRecordLocked(c *record, reason string) {
 	if c.direct() && reason == "" {
 		m.endRecordLocked(c)
@@ -91,7 +96,7 @@ func (m *Manager) endRecordLocked(c *record) {
 	}
 	seconds, people := int(c.leftAt.Sub(c.startedAt).Seconds()), len(c.people)
 	m.queueLineLocked(c, model.CallLine{Event: "ended", By: c.by, Seconds: &seconds, People: &people,
-		Missed: c.direct() && people == 1})
+		Missed: c.direct() && !c.together})
 }
 
 // queueLineLocked hands the line to lineLoop, in the order the calls went: the lock
@@ -108,14 +113,30 @@ func (m *Manager) queueLineLocked(c *record, body model.CallLine) {
 }
 
 // lineLoop writes the lines; what is queued at Close goes out while there is time.
+// From Close on every write, also one already running, shares drainWithin.
 func (m *Manager) lineLoop() {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	within := drainWithin
+	go func() {
+		select {
+		case <-m.stop:
+		case <-ctx.Done():
+			return
+		}
+		t := time.NewTimer(within)
+		defer t.Stop()
+		select {
+		case <-t.C:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
 	for {
 		select {
 		case l := <-m.lines:
-			m.writeLine(context.Background(), l)
+			m.writeLine(ctx, l)
 		case <-m.stop:
-			ctx, cancel := context.WithTimeout(context.Background(), drainWithin)
-			defer cancel()
 			for ctx.Err() == nil {
 				select {
 				case l := <-m.lines:

@@ -30,10 +30,17 @@ func TestGetMessage(t *testing.T) {
 	t.Parallel()
 	srv, _ := newServer(t)
 	admin := setup(t, srv)
-	bob, _ := join(t, srv, admin, "bob@example.com")
+	bob, bobID := join(t, srv, admin, "bob@example.com")
 	secret := createChannel(t, srv, admin, "secret", "private")
 	news := createChannel(t, srv, admin, "news", "public")
 	hidden := send(t, srv, admin, secret, "the plan")["id"].(string)
+	ping := send(t, srv, admin, news, "<@"+bobID+"> look")["id"].(string)
+
+	// the push text writes a mention with the name, not the id in the body
+	if code, out := call(t, srv, "GET", "/api/messages/"+ping, admin, nil); code != 200 ||
+		out["names"] == nil || out["names"].(map[string]any)[bobID] != "Bob" {
+		t.Fatalf("mention names: %d %v", code, out)
+	}
 	open := send(t, srv, admin, news, "hello")["id"].(string)
 
 	code, out := call(t, srv, "GET", "/api/messages/"+hidden, admin, nil)
@@ -87,6 +94,13 @@ func TestSendAndList(t *testing.T) {
 	if msgs := out["messages"].([]any); len(msgs) != 2 || out["has_more"] != false || msgs[1].(map[string]any)["seq"] != 2.0 {
 		t.Fatalf("first page: %v", out)
 	}
+	// a page that holds exactly what is left has no more
+	if _, out := call(t, srv, "GET", path+"?limit=5", admin, nil); len(out["messages"].([]any)) != 5 || out["has_more"] != false {
+		t.Fatalf("exactly limit: %v", out)
+	}
+	if _, out := call(t, srv, "GET", path+"?limit=4", admin, nil); len(out["messages"].([]any)) != 4 || out["has_more"] != true {
+		t.Fatalf("one over limit: %v", out)
+	}
 
 	for _, q := range []string{"?limit=0", "?limit=x", "?before=999999"} {
 		if code, _ := call(t, srv, "GET", path+q, admin, nil); code != 400 {
@@ -114,6 +128,26 @@ func TestSendRejects(t *testing.T) {
 	}
 	if code, _ := call(t, srv, "POST", path, admin, map[string]any{"client_id": clientID(), "body": strings.Repeat("ç", 500)}); code != 201 {
 		t.Fatalf("500 characters: %d", code)
+	}
+}
+
+// A client_id is one message: sent again to another channel it is refused, not
+// answered with the first message.
+func TestRetryInAnotherChannel(t *testing.T) {
+	t.Parallel()
+	srv, _ := newServer(t)
+	admin := setup(t, srv)
+	general := channels(t, srv, admin)["general"]["id"].(string)
+	other := createChannel(t, srv, admin, "other", "public")
+	body := map[string]any{"client_id": clientID(), "body": "hello"}
+	if code, out := call(t, srv, "POST", "/api/channels/"+general+"/messages", admin, body); code != 201 {
+		t.Fatalf("send: %d %v", code, out)
+	}
+	if code, out := call(t, srv, "POST", "/api/channels/"+other+"/messages", admin, body); code != 403 || out["error"] != "not_a_member" {
+		t.Fatalf("same client_id in another channel: %d %v", code, out)
+	}
+	if _, out := call(t, srv, "GET", "/api/channels/"+other+"/messages", admin, nil); len(out["messages"].([]any)) != 0 {
+		t.Fatalf("other channel: %v", out)
 	}
 }
 
@@ -189,6 +223,15 @@ func TestThreadReplies(t *testing.T) {
 	}
 	if code, _ := call(t, srv, "POST", path, bob, map[string]any{"client_id": clientID(), "body": "x", "parent_id": first["id"]}); code != 400 {
 		t.Fatalf("reply to a reply: %d", code)
+	}
+
+	// a deleted root takes no new replies
+	gone := send(t, srv, admin, general, "old news")["id"].(string)
+	if code, _ := call(t, srv, "DELETE", "/api/messages/"+gone, admin, nil); code != 204 {
+		t.Fatalf("delete root: %d", code)
+	}
+	if code, out := call(t, srv, "POST", path, bob, map[string]any{"client_id": clientID(), "body": "x", "parent_id": gone}); code != 400 || out["error"] != "invalid_input" {
+		t.Fatalf("reply to a deleted root: %d %v", code, out)
 	}
 
 	// a private thread does not exist for outsiders

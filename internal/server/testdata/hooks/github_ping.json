@@ -1,0 +1,26 @@
+{
+  "zen": "Anything added dilutes everything else.",
+  "hook_id": 109948940,
+  "hook": {
+    "type": "Repository",
+    "id": 109948940,
+    "events": [
+      "*"
+    ],
+    "config": {
+      "url": "https://smee.io/YEbF2t8kjvPAn7Ck"
+    }
+  },
+  "repository": {
+    "id": 186853261,
+    "name": "Hello-World",
+    "full_name": "Octocoders/Hello-World",
+    "private": false,
+    "html_url": "https://github.com/Octocoders/Hello-World"
+  },
+  "sender": {
+    "login": "Codertocat",
+    "html_url": "https://github.com/Codertocat",
+    "type": "User"
+  }
+}

@@ -19,14 +19,11 @@ import (
 	"github.com/budgiechat/budgiechat/store"
 )
 
-// EncryptedDMs is the feature of encrypted direct messages.
-const EncryptedDMs = "encrypted_dms"
-
 // FocusMode is the feature of do not disturb's focus cycle.
 const FocusMode = "focus_mode"
 
 // Grace is how long Pro stays on after a license ends, so a late payment does
-// not lock people out of their messages overnight.
+// not turn it off overnight.
 const Grace = 10 * 24 * time.Hour
 
 type Store struct {

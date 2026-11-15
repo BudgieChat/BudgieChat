@@ -46,6 +46,9 @@ func Run(t *testing.T, open func(t *testing.T) store.Store) {
 		"E2E":       testE2E,
 		"Recovery":  testRecovery,
 		"Reminders": testReminders,
+		"IDs":       testIDs,
+		"Revs":      testRevs,
+		"Webhooks":  testWebhooks,
 	}
 	for name, f := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -69,7 +72,7 @@ func seed(t *testing.T, st store.Store) (ws, admin, ch int64) {
 	t.Helper()
 	ws, err := st.Workspaces().Create(ctx, "w")
 	must(t, err)
-	u, err := st.Users().Create(ctx, ws, "admin@x.co", "Admin", "x", "admin")
+	u, err := st.Users().Create(ctx, ws, "admin@x.co", "Admin", "", "x", "admin")
 	must(t, err)
 	ch, err = st.Channels().Create(ctx, ws, "public", "general", u.ID)
 	must(t, err)
@@ -79,7 +82,7 @@ func seed(t *testing.T, st store.Store) (ws, admin, ch int64) {
 
 func user(t *testing.T, st store.Store, ws int64, email string) int64 {
 	t.Helper()
-	u, err := st.Users().Create(ctx, ws, email, "U", "x", "member")
+	u, err := st.Users().Create(ctx, ws, email, "U", "", "x", "member")
 	must(t, err)
 	return u.ID
 }
@@ -137,7 +140,7 @@ func testUsers(t *testing.T, st store.Store) {
 	if err := st.Workspaces().SetLicense(ctx, 1<<40, "x"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("license of an unknown workspace: %v", err)
 	}
-	if _, err := st.Users().Create(ctx, ws, "ADMIN@x.co", "A", "x", "member"); !errors.Is(err, store.ErrConflict) {
+	if _, err := st.Users().Create(ctx, ws, "ADMIN@x.co", "A", "", "x", "member"); !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("same email in other case: %v", err)
 	}
 	l, err := st.Users().Login(ctx, "Admin@X.co")
@@ -167,7 +170,7 @@ func testUsers(t *testing.T, st store.Store) {
 	}
 	// a session left by a login racing the deactivation does not come back
 	must(t, st.Sessions().Create(ctx, bob, []byte("left over"), "macos", "mac"))
-	u, err := st.Users().Reactivate(ctx, bob, "Bob 2", "h", "admin")
+	u, err := st.Users().Reactivate(ctx, bob, "Bob 2", "", "h", "admin")
 	if err != nil || u.Deactivated || u.DisplayName != "Bob 2" || u.Role != "admin" {
 		t.Fatalf("reactivate: %+v %v", u, err)
 	}
@@ -186,21 +189,24 @@ func testUsers(t *testing.T, st store.Store) {
 	// name and dnd change only when asked; a nil dnd with setDND ends it
 	name, since := "Ada", time.Now().Truncate(time.Millisecond)
 	until := since.Add(time.Hour)
-	must(t, st.Users().Update(ctx, admin, &name, true, &model.DND{Since: since, Until: &until, Focus: true}))
-	must(t, st.Users().Update(ctx, admin, nil, false, nil))
+	must(t, st.Users().Update(ctx, admin, &name, nil, false, nil, true, &model.DND{Since: since, Until: &until, Focus: true}))
+	must(t, st.Users().Update(ctx, admin, nil, nil, false, nil, false, nil))
 	if got, _ := st.Users().Get(ctx, admin); got.DisplayName != "Ada" || got.DND == nil || !got.DND.Since.Equal(since) ||
 		got.DND.Until == nil || !got.DND.Until.Equal(until) || !got.DND.Focus {
 		t.Fatalf("update: %+v %+v", got, got.DND)
 	}
-	must(t, st.Users().Update(ctx, admin, nil, true, &model.DND{Since: since}))
+	must(t, st.Users().Update(ctx, admin, nil, nil, false, nil, true, &model.DND{Since: since}))
 	if got, _ := st.Users().Get(ctx, admin); got.DND == nil || got.DND.Until != nil || got.DND.Focus {
 		t.Fatalf("dnd until turned off: %+v", got.DND)
 	}
-	must(t, st.Users().Update(ctx, admin, nil, true, nil))
+	must(t, st.Users().Update(ctx, admin, nil, nil, false, nil, true, nil))
 	if got, _ := st.Users().Get(ctx, admin); got.DND != nil {
 		t.Fatalf("dnd not ended: %v", got.DND)
 	}
-	if names, _ := st.Users().Names(ctx, []int64{admin, bob}); names[admin] != "Ada" || names[bob] != "Bob 2" {
+	// a name from another workspace never comes back, even when its id is asked for
+	_, stranger, _ := seed(t, st)
+	if names, _ := st.Users().Names(ctx, ws, []int64{admin, bob, stranger}); names[admin] != "Ada" || names[bob] != "Bob 2" ||
+		len(names) != 2 {
 		t.Fatalf("names %v", names)
 	}
 
@@ -461,7 +467,7 @@ func testRecovery(t *testing.T, st store.Store) {
 	must(t, st.Users().Deactivate(ctx, ws, bob))
 	sees(ada, 1)
 	for _, id := range []int64{bob, carol} {
-		if _, err := st.Users().Reactivate(ctx, id, "x", "", "member"); err != nil {
+		if _, err := st.Users().Reactivate(ctx, id, "x", "", "", "member"); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -584,7 +590,7 @@ func testInvites(t *testing.T, st store.Store) {
 	}
 
 	// a member's invite (no endpoint makes one) and a deactivated admin's do not work
-	other, err := st.Users().Create(ctx, ws, "admin2@x.co", "Admin 2", "x", "admin")
+	other, err := st.Users().Create(ctx, ws, "admin2@x.co", "Admin 2", "", "x", "admin")
 	must(t, err)
 	member := user(t, st, ws, "member@x.co")
 	must(t, st.Invites().Create(ctx, ws, []byte("by-member"), "admin", nil, member, now.Add(time.Hour)))
@@ -608,7 +614,7 @@ func testInvites(t *testing.T, st store.Store) {
 		t.Fatalf("list after deactivate: %+v", list)
 	}
 	// an admin who comes back does not bring back their old links
-	if _, err := st.Users().Reactivate(ctx, other.ID, "Admin 2", "x", "admin"); err != nil {
+	if _, err := st.Users().Reactivate(ctx, other.ID, "Admin 2", "", "x", "admin"); err != nil {
 		t.Fatal(err)
 	}
 	if ok, _ := st.Invites().Valid(ctx, []byte("by-other"), now); ok {
@@ -1183,14 +1189,14 @@ func testJobs(t *testing.T, st store.Store) {
 		t.Fatalf("release: %+v", due)
 	}
 	since := now.Add(-time.Minute)
-	must(t, st.Users().Update(ctx, bob, nil, true, &model.DND{Since: since, Focus: true}))
+	must(t, st.Users().Update(ctx, bob, nil, nil, false, nil, true, &model.DND{Since: since, Focus: true}))
 	if due, _ := st.Notify().Due(ctx, now, 10); len(due) != 1 || due[0].DND == nil || !due[0].DND.Since.Equal(since) || !due[0].DND.Focus {
 		t.Fatalf("dnd of a due job: %+v", due)
 	}
 	if list, _, _ := st.Notify().Recipients(ctx, ch, m.ID, 0, []int64{bob}); len(list) != 1 || list[0].DND == nil || !list[0].DND.Focus {
 		t.Fatalf("dnd of a recipient: %+v", list)
 	}
-	must(t, st.Users().Update(ctx, bob, nil, true, nil))
+	must(t, st.Users().Update(ctx, bob, nil, nil, false, nil, true, nil))
 	must(t, st.Notify().Drop(ctx, key))
 
 	list, dm, err := st.Notify().Recipients(ctx, ch, m.ID, 0, []int64{bob})
@@ -2019,5 +2025,229 @@ func testCallLines(t *testing.T, st store.Store) {
 	job(last)
 	if got := back(last); got != before.ID {
 		t.Fatalf("job went to %d, past the line to %d", got, before.ID)
+	}
+}
+
+// Every new row gets an app made id: above 1<<40 and above the table's row before.
+// Each insert of a table is used once at least.
+func testIDs(t *testing.T, st store.Store) {
+	ws, admin, ch := seed(t, st)
+	root, err := st.Messages().InsertTop(ctx, ws, ch, admin, clientID(), "root")
+	must(t, err)
+	n := 0
+	token := func() []byte { n++; return fmt.Appendf(nil, "ids-%d", n) }
+	newID := func(id int64, err error) int64 {
+		t.Helper()
+		must(t, err)
+		return id
+	}
+	tables := map[string][]func() int64{
+		"workspaces": {
+			func() int64 { return newID(st.Workspaces().Create(ctx, "a")) },
+			func() int64 { return newID(st.Workspaces().Create(ctx, "b")) },
+		},
+		"users": {
+			func() int64 { return user(t, st, ws, string(token())+"@x.co") },
+			func() int64 { u, err := st.Users().Bot(ctx, ws); return newID(u.ID, err) },
+			func() int64 { return user(t, st, ws, string(token())+"@x.co") },
+			func() int64 {
+				h, err := st.Channels().CreateHook(ctx, ws, ch, "hook", token(), nil, admin)
+				return newID(h.UserID, err)
+			},
+		},
+		"sessions": {
+			func() int64 {
+				h := token()
+				must(t, st.Sessions().Create(ctx, admin, h, "web", ""))
+				se, _, err := st.Sessions().Lookup(ctx, h)
+				return newID(se.ID, err)
+			},
+		},
+		"invites": {
+			func() int64 {
+				h := token()
+				must(t, st.Invites().Create(ctx, ws, h, "member", nil, admin, time.Now().Add(time.Hour)))
+				in, err := st.Invites().Use(ctx, h, time.Now())
+				return newID(in.ID, err)
+			},
+		},
+		"channels": {
+			func() int64 { return newID(st.Channels().Create(ctx, ws, "private", string(token()), admin)) },
+			func() int64 {
+				id, _, err := st.Channels().OpenDM(ctx, ws, string(token()), admin, []int64{admin})
+				return newID(id, err)
+			},
+		},
+		"messages": {
+			func() int64 {
+				m, err := st.Messages().InsertTop(ctx, ws, ch, admin, clientID(), "x")
+				return newID(m.ID, err)
+			},
+			func() int64 {
+				m, err := st.Messages().InsertReply(ctx, ws, ch, root.ID, admin, clientID(), "x")
+				return newID(m.ID, err)
+			},
+			func() int64 {
+				m, err := st.Messages().InsertCall(ctx, ws, ch, admin, `{"event":"started"}`, false)
+				return newID(m.ID, err)
+			},
+		},
+		"files": {
+			func() int64 {
+				f, err := st.Files().Reserve(ctx, ws, admin, "attachment", "a", "text/plain", 1, 0, "disk", diskKey)
+				return newID(f.ID, err)
+			},
+		},
+		"user_keys": {
+			func() int64 { return newID(st.Keys().Add(ctx, admin, "box", "sign", "l")) },
+		},
+		"reminders": {
+			func() int64 {
+				r, err := st.Reminders().Create(ctx, admin, root.ID, time.Now().Add(time.Hour))
+				return newID(r.ID, err)
+			},
+		},
+		"webhooks": {
+			func() int64 {
+				h, err := st.Channels().CreateHook(ctx, ws, ch, "hook", token(), nil, admin)
+				return newID(h.ID, err)
+			},
+		},
+	}
+	// the bot is made once; any other insert runs twice
+	for name, inserts := range tables {
+		if name != "users" {
+			inserts = append(inserts, inserts...)
+		}
+		var prev int64
+		for _, insert := range inserts {
+			id := insert()
+			if id <= 1<<40 || id <= prev {
+				t.Errorf("%s: id %d after %d", name, id, prev)
+			}
+			prev = id
+		}
+	}
+	// ids grow across tables too, in the order the rows were written
+	a, _ := st.Workspaces().Create(ctx, "c")
+	b := user(t, st, ws, "ids3@x.co")
+	if b <= a {
+		t.Errorf("user %d after workspace %d", b, a)
+	}
+}
+
+// revs count per workspace, from 1, one per message of a change.
+func testRevs(t *testing.T, st store.Store) {
+	wsA, adminA, chA := seed(t, st)
+	wsB, adminB, chB := seed(t, st)
+	ma, err := st.Messages().InsertTop(ctx, wsA, chA, adminA, clientID(), "a")
+	must(t, err)
+	mb, err := st.Messages().InsertTop(ctx, wsB, chB, adminB, clientID(), "b")
+	must(t, err)
+	record := func(ws, ch int64, ids ...int64) int64 {
+		t.Helper()
+		rev, err := st.Messages().RecordChange(ctx, ws, ch, ids...)
+		must(t, err)
+		return rev
+	}
+	got := []int64{record(wsA, chA, ma.ID), record(wsB, chB, mb.ID), record(wsA, chA, ma.ID),
+		record(wsA, chA, ma.ID, ma.ID), record(wsB, chB, mb.ID), record(wsA, chA)}
+	if want := []int64{1, 1, 2, 4, 2, 0}; !slices.Equal(got, want) {
+		t.Fatalf("revs %v, want %v", got, want)
+	}
+	for _, c := range []struct{ ws, oldest, newest int64 }{{wsA, 1, 4}, {wsB, 1, 2}} {
+		if old, newest, err := st.Messages().ChangeRange(ctx, c.ws); err != nil || *old != c.oldest || *newest != c.newest {
+			t.Fatalf("range of %d: %v %v %v", c.ws, *old, *newest, err)
+		}
+	}
+	// a page of one workspace never holds the other's changes
+	list, err := st.Messages().Changes(ctx, wsB, 0, adminB, 10)
+	must(t, err)
+	if len(list) != 1 || list[0].Rev != 2 || list[0].Message.ID != mb.ID {
+		t.Fatalf("changes of b: %+v", list)
+	}
+}
+
+func testWebhooks(t *testing.T, st store.Store) {
+	ws, admin, ch := seed(t, st)
+	other, otherAdmin, otherCh := seed(t, st)
+	budgie, err := st.Users().Bot(ctx, ws)
+	must(t, err)
+
+	secret := "s"
+	a, err := st.Channels().CreateHook(ctx, ws, ch, "GitHub", []byte("ha"), &secret, admin)
+	must(t, err)
+	b, err := st.Channels().CreateHook(ctx, ws, ch, "Sentry", []byte("hb"), nil, admin)
+	must(t, err)
+	if a.WorkspaceID != ws || a.ChannelID != ch || a.Name != "GitHub" || a.Secret == nil || *a.Secret != "s" ||
+		a.CreatedBy != admin || a.CreatedAt.IsZero() || b.Secret != nil {
+		t.Fatalf("created: %+v %+v", a, b)
+	}
+	// budgie stays the one bot Bot returns
+	if got, err := st.Users().Bot(ctx, ws); err != nil || got.ID != budgie.ID || got.DisplayName != "Budgie" {
+		t.Fatalf("bot with webhooks: %+v %v", got, err)
+	}
+	ua, err1 := st.Users().Get(ctx, a.UserID)
+	ub, err2 := st.Users().Get(ctx, b.UserID)
+	if err1 != nil || err2 != nil || !ua.Bot || !ub.Bot || ua.ID == ub.ID || ua.ID == budgie.ID || ub.ID == budgie.ID {
+		t.Fatalf("webhook users: %+v %+v %v %v", ua, ub, err1, err2)
+	}
+	if n, _ := st.Users().CountActive(ctx, ws, []int64{admin, a.UserID, b.UserID}); n != 1 {
+		t.Fatalf("active with webhook users: %d", n)
+	}
+	if _, err := st.Users().Login(ctx, ua.Email); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("login as a webhook %q: %v", ua.Email, err)
+	}
+
+	if got, err := st.Channels().Hook(ctx, []byte("ha")); err != nil || got.ID != a.ID || got.UserID != a.UserID || got.Name != "GitHub" {
+		t.Fatalf("hook: %+v %v", got, err)
+	}
+	must(t, st.Channels().SetHookToken(ctx, ws, a.ID, []byte("ha2")))
+	if _, err := st.Channels().Hook(ctx, []byte("ha")); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("old token: %v", err)
+	}
+	if got, err := st.Channels().Hook(ctx, []byte("ha2")); err != nil || got.ID != a.ID {
+		t.Fatalf("new token: %+v %v", got, err)
+	}
+
+	// another workspace cannot touch them
+	if err := st.Channels().SetHookToken(ctx, other, a.ID, []byte("x")); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("token from another workspace: %v", err)
+	}
+	if err := st.Channels().DeleteHook(ctx, other, a.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("delete from another workspace: %v", err)
+	}
+	if got, err := st.Channels().Hook(ctx, []byte("ha2")); err != nil || got.ID != a.ID {
+		t.Fatalf("after another workspace tried: %+v %v", got, err)
+	}
+	c, err := st.Channels().CreateHook(ctx, other, otherCh, "Other", []byte("hc"), nil, otherAdmin)
+	must(t, err)
+	// a webhook made before budgie does not become budgie either
+	if got, err := st.Users().Bot(ctx, other); err != nil || got.ID == c.UserID || got.DisplayName != "Budgie" || got.Email != "" {
+		t.Fatalf("bot after a webhook: %+v %v", got, err)
+	}
+	if list, _ := st.Channels().Hooks(ctx, ws); len(list) != 2 || list[0].ID != a.ID || list[1].ID != b.ID || list[1].Name != "Sentry" {
+		t.Fatalf("hooks: %+v", list)
+	}
+	if list, _ := st.Channels().Hooks(ctx, other); len(list) != 1 || list[0].ID != c.ID {
+		t.Fatalf("other hooks: %+v", list)
+	}
+
+	// the user stays, so old messages keep the name
+	must(t, st.Channels().DeleteHook(ctx, ws, a.ID))
+	if _, err := st.Channels().Hook(ctx, []byte("ha2")); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("deleted hook: %v", err)
+	}
+	if list, _ := st.Channels().Hooks(ctx, ws); len(list) != 1 || list[0].ID != b.ID {
+		t.Fatalf("hooks after delete: %+v", list)
+	}
+	if u, err := st.Users().Get(ctx, a.UserID); err != nil || u.DisplayName != "GitHub" || !u.Bot {
+		t.Fatalf("user of a deleted hook: %+v %v", u, err)
+	}
+	if err := st.Channels().DeleteHook(ctx, ws, a.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("delete twice: %v", err)
+	}
+	if acc, err := st.Channels().Access(ctx, ws, ch, admin); err != nil || acc.Archived {
+		t.Fatalf("live channel: %+v %v", acc, err)
 	}
 }

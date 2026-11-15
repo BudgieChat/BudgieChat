@@ -73,8 +73,8 @@ type Hub struct {
 	awayAfter func(ws int64) time.Duration
 
 	// Access says if a user may read (or write) a channel. The hub does not know
-	// channels, so the server sets it before serving.
-	Access func(ctx context.Context, ws, channelID, userID int64, write bool) bool
+	// channels, so the server sets it before serving. The hub takes an error as a no.
+	Access func(ctx context.Context, ws, channelID, userID int64, write bool) (bool, error)
 	// Recheck says if the request's session still works. A socket asks it once
 	// it is registered: a Kick that ran between auth and then has missed it. Nil skips.
 	Recheck func(r *http.Request) bool
@@ -418,22 +418,29 @@ func (h *Hub) live(cn *conn) bool {
 // Kick closes the sockets of a user, all but keepSession (0 keeps none).
 // Logout, deactivate and password reset use it, so a dead session hears nothing more.
 func (h *Hub) Kick(userID, keepSession int64) {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	for cn := range h.users[userID] {
-		if cn.session != keepSession {
-			cn.close(closeEnded, "session ended")
-		}
-	}
+	h.end(userID, func(cn *conn) bool { return cn.session != keepSession })
 }
 
 // KickSession closes the sockets of one session.
 func (h *Hub) KickSession(userID, sessionID int64) {
+	h.end(userID, func(cn *conn) bool { return cn.session == sessionID })
+}
+
+// end closes the user's sockets that match. Their call ends at once: the close
+// handshake can take seconds, and remove tells Calls only after it.
+func (h *Hub) end(userID int64, match func(*conn) bool) {
+	var gone []Socket
 	h.mu.RLock()
-	defer h.mu.RUnlock()
 	for cn := range h.users[userID] {
-		if cn.session == sessionID {
+		if match(cn) {
 			cn.close(closeEnded, "session ended")
+			gone = append(gone, cn.socket())
+		}
+	}
+	h.mu.RUnlock()
+	if h.Calls != nil {
+		for _, s := range gone {
+			h.Calls.SocketGone(s, true)
 		}
 	}
 }

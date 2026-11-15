@@ -54,15 +54,18 @@ type WorkspaceStore interface {
 
 type UserStore interface {
 	Get(ctx context.Context, id int64) (model.User, error)
-	// Create fails with ErrConflict when the email is taken in the workspace, in any case.
-	Create(ctx context.Context, ws int64, email, name, passwordHash, role string) (model.User, error)
+	// Create fails with ErrConflict when the email or nick is taken in the workspace, in any case.
+	// An empty nick is stored as null.
+	Create(ctx context.Context, ws int64, email, name, nick, passwordHash, role string) (model.User, error)
 	// List returns everyone, deactivated people too, so old messages keep their names.
 	List(ctx context.Context, ws int64) ([]model.User, error)
 	// Login finds an account by email, in any case, in every workspace.
 	Login(ctx context.Context, email string) (model.Login, error)
 	ByEmail(ctx context.Context, ws int64, email string) (id int64, deactivated bool, err error)
+	// ByNick finds who has the nick, in any case, deactivated people too. ErrNotFound for nobody.
+	ByNick(ctx context.Context, ws int64, nick string) (int64, error)
 	// Reactivate also drops sessions left from before the deactivation.
-	Reactivate(ctx context.Context, id int64, name, passwordHash, role string) (model.User, error)
+	Reactivate(ctx context.Context, id int64, name, nick, passwordHash, role string) (model.User, error)
 	// SetPassword also drops a reset link the user has.
 	SetPassword(ctx context.Context, ws, id int64, passwordHash string) error
 	// SetReset gives the user a reset token that works until then; a new one replaces
@@ -76,13 +79,14 @@ type UserStore interface {
 	// Deactivate keeps the first deactivation time, deletes the user's unused
 	// invites and closes their requests for old message keys. ErrNotFound for the bot.
 	Deactivate(ctx context.Context, ws, id int64) error
-	// Update changes the name when name is set, and the dnd when setDND is; a nil dnd ends it.
-	Update(ctx context.Context, id int64, name *string, setDND bool, dnd *model.DND) error
+	// Update changes the name and nick when they are set, the title when setTitle is
+	// (nil clears it), and the dnd when setDND is; a nil dnd ends it.
+	Update(ctx context.Context, id int64, name, nick *string, setTitle bool, title *string, setDND bool, dnd *model.DND) error
 	AvatarID(ctx context.Context, id int64) (*int64, error)
 	SetAvatar(ctx context.Context, id int64, fileID *int64) error
 	// CountActive counts the ids that are active users of the workspace.
 	CountActive(ctx context.Context, ws int64, ids []int64) (int, error)
-	Names(ctx context.Context, ids []int64) (map[int64]string, error)
+	Names(ctx context.Context, ws int64, ids []int64) (map[int64]string, error)
 	// Bot is the workspace's budgie user, made the first time. It cannot log in
 	// and CountActive does not count it, so no one can add it to a channel or dm.
 	Bot(ctx context.Context, ws int64) (model.User, error)
@@ -123,12 +127,13 @@ type KeyStore interface {
 	DismissKeyRequest(ctx context.Context, channelID, userID, member int64) (closed bool, err error)
 	// Held is the dm's encrypted messages, with their keys, that holder has a
 	// key of and user has none at kid from the sender or from holder, after
-	// message id after, oldest first. Whole messages: the holder's client checks
+	// message id after, oldest first. Only messages the sender sealed to user:
+	// one sent while user was off does not come back this way. Whole messages: the holder's client checks
 	// each signature before it gives a key away.
 	Held(ctx context.Context, channelID, holder, user, kid, after int64, limit int) ([]model.Message, error)
 	// AddMessageKeys adds user's keys at kid that givenBy gave back, by message
-	// id, for the dm's encrypted messages; others and ones givenBy already gave
-	// are skipped. It returns how many were added.
+	// id, for the dm's encrypted messages the sender sealed to user; others and
+	// ones givenBy already gave are skipped. It returns how many were added.
 	AddMessageKeys(ctx context.Context, channelID, userID, kid, givenBy int64, keys map[int64]string) (int, error)
 	// Gave says whether giver gave back any key of user at kid in the dm.
 	Gave(ctx context.Context, channelID, giver, user, kid int64) (bool, error)
@@ -146,6 +151,9 @@ type SessionStore interface {
 	// ClearPushToken takes token away from the other sessions of the workspace.
 	ClearPushToken(ctx context.Context, ws int64, token string, except int64) error
 	SetPushToken(ctx context.Context, id int64, token *string) error
+	// TrimPushTokens keeps the tokens of session id and of the user's n-1 newest
+	// other sessions, and clears the rest.
+	TrimPushTokens(ctx context.Context, id int64, n int) error
 	// PushTokens are the tokens of the user's ios and android sessions.
 	PushTokens(ctx context.Context, userID int64) ([]model.Token, error)
 	// DropPushToken removes a dead token, only if the session still has it.
@@ -197,6 +205,15 @@ type ChannelStore interface {
 	CanRead(ctx context.Context, ws, channelID, userID int64) (bool, error)
 	// CanWrite: members of a channel that is not archived. In a dm with a bot only the bot writes.
 	CanWrite(ctx context.Context, ws, channelID, userID int64) (bool, error)
+	// CreateHook makes the webhook's bot user and the webhook together.
+	CreateHook(ctx context.Context, ws, channelID int64, name string, tokenHash []byte, secret *string, by int64) (model.Webhook, error)
+	// Hook is ErrNotFound for an unknown token hash.
+	Hook(ctx context.Context, tokenHash []byte) (model.Webhook, error)
+	Hooks(ctx context.Context, ws int64) ([]model.Webhook, error)
+	// SetHookToken and DeleteHook are ErrNotFound when the webhook is not in the workspace.
+	SetHookToken(ctx context.Context, ws, id int64, tokenHash []byte) error
+	// DeleteHook keeps the bot user, so old messages keep their name.
+	DeleteHook(ctx context.Context, ws, id int64) error
 }
 
 type MessageStore interface {
@@ -293,8 +310,6 @@ type FileStore interface {
 	Move(ctx context.Context, from model.StoredFile, storage, key string) error
 	// Use counts the ready files of a workspace per storage.
 	Use(ctx context.Context, ws int64) ([]model.StorageUse, error)
-	// SkipIDs makes new files get ids above top, so ids on disk are not handed out again.
-	SkipIDs(ctx context.Context, top int64) error
 	// Meta is a ready file of the workspace.
 	Meta(ctx context.Context, ws, id int64) (model.FileMeta, error)
 }

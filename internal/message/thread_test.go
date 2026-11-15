@@ -13,7 +13,7 @@ import (
 func member(t *testing.T, db *sqlite.Store, s auth.Session, channelID int64, email string) auth.Session {
 	t.Helper()
 	ctx := context.Background()
-	u, err := db.Users().Create(ctx, s.WorkspaceID, email, "U", "x", "member")
+	u, err := db.Users().Create(ctx, s.WorkspaceID, email, "U", "", "x", "member")
 	if err == nil {
 		err = db.Channels().AddMember(ctx, channelID, u.ID, "mentions")
 	}

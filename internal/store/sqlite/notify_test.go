@@ -17,7 +17,7 @@ func TestBadgeLeavesOldThreads(t *testing.T) {
 	ctx := context.Background()
 	db := testdb.New(t)
 	ws, ada := testdb.Seed(t, db)
-	u, err := db.Users().Create(ctx, ws, "bob@x.co", "Bob", "x", "member")
+	u, err := db.Users().Create(ctx, ws, "bob@x.co", "Bob", "", "x", "member")
 	if err != nil {
 		t.Fatal(err)
 	}

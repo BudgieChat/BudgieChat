@@ -58,9 +58,6 @@ func (h *Handler) Sync(w http.ResponseWriter, r *http.Request) {
 	if hasMore {
 		list = list[:limit]
 	}
-	for i := range list {
-		h.hide(s.WorkspaceID, &list[i].Message)
-	}
 	httpx.JSON(w, http.StatusOK, map[string]any{"changes": list, "has_more": hasMore})
 }
 

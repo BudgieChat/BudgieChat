@@ -19,6 +19,7 @@ type Def struct {
 	Default  any
 	Min, Max int  // Max is the length of a string
 	Secret   bool // the list never shows the value, only whether it is set
+	Last4    bool // a secret whose last 4 characters the list shows, to tell which one it is
 	Check    func(string) error
 }
 
@@ -43,6 +44,9 @@ var Registry = map[string]Def{
 	"write.burst":                  {Default: 10, Min: 1, Max: 1000},  // messages, edits, reactions, uploads and invites a user sends at once
 	"write.per_min":                {Default: 60, Min: 1, Max: 6000},  // and a minute after that
 	"reminder.max_pending":         {Default: 100, Min: 1, Max: 1000}, // reminders a user has waiting
+	"webhook.per_s":                {Default: 10, Min: 1, Max: 1000},  // posts a webhook makes at once, and a second after that
+	// the workspace's key from Budgie Cloud; PUSH_MODE=relay sends no push without one
+	"push.relay_key": {Default: "", Max: 64, Secret: true, Last4: true, Check: relayKey},
 	// mail goes out through the workspace's own smtp server; empty host means no mail
 	"smtp.host":     {Default: "", Max: 253, Check: hostname},
 	"smtp.port":     {Default: 587, Min: 1, Max: 65535}, // 465 is tls from the start, any other starttls
@@ -56,6 +60,14 @@ var Registry = map[string]Def{
 	"s3.bucket":     {Default: "", Max: 63, Check: bucket},
 	"s3.access_key": {Default: "", Max: 128},
 	"s3.secret_key": {Default: "", Max: 256, Secret: true},
+}
+
+func relayKey(s string) error {
+	rest, ok := strings.CutPrefix(s, "bdg_")
+	if s != "" && (!ok || rest == "" || strings.Trim(rest, "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567") != "") {
+		return errors.New("must be a key from Budgie Cloud, it starts with bdg_")
+	}
+	return nil
 }
 
 func oneOf(values ...string) func(string) error {

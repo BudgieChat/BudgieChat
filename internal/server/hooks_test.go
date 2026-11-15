@@ -1,0 +1,612 @@
+package server
+
+import (
+	"bytes"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/budgiechat/budgiechat/internal/markdown"
+)
+
+func TestHookFormats(t *testing.T) {
+	gh, gl, se := "X-GitHub-Event", "X-Gitlab-Event", "Sentry-Hook-Resource"
+	for _, c := range []struct {
+		name, kind, header, event, file, body, want string
+		fails                                       bool
+	}{
+		// one row per fixture in testdata/hooks
+		{name: "github push", kind: "github", header: gh, event: "push", file: "github_push.json",
+			want: "**Codertocat** pushed 1 commit to [Codertocat/Hello-World](https://github.com/Codertocat/Hello-World) `master`\n- [`6113728`](https://github.com/Codertocat/Hello-World/commit/6113728f27ae82c7b1a177c8d03f9e96e0adf246) Initial commit"},
+		{name: "github pr opened", kind: "github", header: gh, event: "pull_request", file: "github_pull_request_opened.json",
+			want: "**Codertocat** opened pull request [#2 Update the README with new information.](https://github.com/Codertocat/Hello-World/pull/2) in Codertocat/Hello-World"},
+		{name: "github pr merged", kind: "github", header: gh, event: "pull_request", file: "github_pull_request_merged.json",
+			want: "**Codertocat** merged pull request [#2 Update the README with new information.](https://github.com/Codertocat/Hello-World/pull/2) in Codertocat/Hello-World"},
+		{name: "github issue opened", kind: "github", header: gh, event: "issues", file: "github_issues_opened.json",
+			want: "**Codertocat** opened issue [#1 Spelling error in the README file](https://github.com/Codertocat/Hello-World/issues/1) in Codertocat/Hello-World"},
+		{name: "github comment", kind: "github", header: gh, event: "issue_comment", file: "github_issue_comment_created.json",
+			want: "**Codertocat** commented on [#1 Spelling error in the README file](https://github.com/Codertocat/Hello-World/issues/1#issuecomment-492700400) in Codertocat/Hello-World\n> You are totally right! I'll get this fixed right away."},
+		{name: "github release", kind: "github", header: gh, event: "release", file: "github_release_published.json",
+			want: "**Codertocat** published release [0.0.1](https://github.com/Codertocat/Hello-World/releases/tag/0.0.1) in Codertocat/Hello-World"},
+		{name: "github workflow", kind: "github", header: gh, event: "workflow_run", file: "github_workflow_run_completed.json",
+			want: "✅ Workflow **test** success on `master` in octo-org/octo-repo ([run](https://github.com/octo-org/octo-repo/actions/runs/289782451))"},
+		{name: "github ping", kind: "github", header: gh, event: "ping", file: "github_ping.json", want: ""},
+		{name: "gitlab push", kind: "gitlab", header: gl, event: "Push Hook", file: "gitlab_push.json",
+			want: "**John Smith** pushed 4 commits to [mike/diaspora](http://example.com/mike/diaspora) `master`\n- [`b6568db`](http://example.com/mike/diaspora/commit/b6568db1bc1dcd7f8b4d5a946b0b91f9dacd7327) Update Catalan translation to e38cb41.\n- [`da15608`](http://example.com/mike/diaspora/commit/da1560886d4f094c3e6c9ef40349f7d38b5d27d7) fixed readme\n- and 2 more"},
+		{name: "gitlab tag push", kind: "gitlab", header: gl, event: "Tag Push Hook", file: "gitlab_tag_push.json",
+			want: "**John Smith** pushed tag `v1.0.0` to [jsmith/example](http://example.com/jsmith/example)"},
+		{name: "gitlab merge request", kind: "gitlab", header: gl, event: "Merge Request Hook", file: "gitlab_merge_request.json",
+			want: "**Alex Garcia** opened merge request [!16 Add input validation to booking form](http://gitlab.example.com/flightjs/flight-management/-/merge_requests/16) in flightjs/flight-management"},
+		{name: "gitlab issue", kind: "gitlab", header: gl, event: "Issue Hook", file: "gitlab_issue.json",
+			want: "**Administrator** opened issue [#23 New API: create/update/delete file](http://example.com/diaspora/issues/23) in gitlabhq/gitlab-test"},
+		{name: "gitlab note on mr", kind: "gitlab", header: gl, event: "Note Hook", file: "gitlab_note.json",
+			want: "**Administrator** commented on [merge request !1 Tempora et eos debitis quae laborum et.](http://example.com/gitlab-org/gitlab-test/merge_requests/1#note_1244) in gitlab-org/gitlab-test\n> This MR needs work."},
+		{name: "gitlab note on issue", kind: "gitlab", header: gl, event: "Note Hook", file: "gitlab_note_issue.json",
+			want: "**Administrator** commented on [issue #17 test](http://example.com/gitlab-org/gitlab-test/issues/17#note_1241) in gitlab-org/gitlab-test\n> Hello world"},
+		{name: "gitlab pipeline", kind: "gitlab", header: gl, event: "Pipeline Hook", file: "gitlab_pipeline.json",
+			want: "✅ Pipeline [#31](http://example.com/gitlab-org/gitlab-test/-/pipelines/31) success on `master` in gitlab-org/gitlab-test"},
+		{name: "sentry event alert", kind: "sentry", header: se, event: "event_alert", file: "sentry_event_alert.json",
+			want: "🔴 **ReferenceError: heck is not defined** ([open in Sentry](https://sentry.io/organizations/test-org/issues/1117540176/events/e4874d664c3540c1a32eab185f12c5ab/))\nRule: Very Important Alert!"},
+		{name: "sentry metric alert", kind: "sentry", header: se, event: "metric_alert", file: "sentry_metric_alert.json",
+			want: "**Resolved: Too many errors** (resolved) ([open in Sentry](https://sentry.io/organizations/baz/alerts/1/))\n1000 events in the last 10 minutes\\nFilter: level:error"},
+		{name: "sentry issue", kind: "sentry", header: se, event: "issue", file: "sentry_issue.json",
+			want: "Issue created: [Error generated with event\\_id: 495d375a-1df6-45c0-9890-34dae8e1b6a4(Priority: HIGH)](https://example-org.sentry.io/issues/1234567890/) in python"},
+		{name: "sentry error", kind: "sentry", header: se, event: "error", file: "sentry_error.json",
+			want: "Error: [ReferenceError: blooopy is not defined](https://sentry.io/organizations/test-org/issues/1170820242/events/bb78c1407cea4519aa397afc059c793d/)"},
+		{name: "sentry legacy", kind: "sentry", file: "sentry_legacy_plugin.json",
+			want: "**\\[error\\] Front End**: [ReferenceError: heck is not defined](https://test-org.sentry.io/issues/1117540176/?referrer=webhooks_plugin)\n`?(<anonymous>)`"},
+		{name: "slack alertmanager", kind: "slack", file: "slack_alertmanager.json",
+			want: "**[\\[FIRING:1\\] HighErrorRate (critical)](http://alertmanager.example.com:9093/#/alerts?receiver=slack-notifications)**"},
+		{name: "slack grafana", kind: "slack", file: "slack_grafana.json",
+			want: "**[\\[FIRING:1\\]  (val1)](http://localhost/alerting/list)**\n**Firing**\n\nValue: [no value]\nLabels:\n - alertname = alert1\n - lbl1 = val1\nAnnotations:\n - ann1 = annv1\nSilence: http://localhost/alerting/silence/new?alertmanager=grafana&matcher=alertname%3Dalert1&matcher=lbl1%3Dval1\n_Grafana v12.0.0_"},
+		{name: "slack uptime kuma", kind: "", file: "slack_uptimekuma_rich.json",
+			want: "[My Website] [🔴 Down] timeout of 48000ms exceeded\n**My Website**\n**Message**\n[My Website] [🔴 Down] timeout of 48000ms exceeded\n**Time (UTC)**\n2026-11-14 10:00:00"},
+
+		// events we do not post, and bodies we cannot read
+		{name: "github unknown event", kind: "github", header: gh, event: "star", body: `{"action":"created"}`, want: ""},
+		{name: "github closed issue action we skip", kind: "github", header: gh, event: "issues", body: `{"action":"labeled"}`, want: ""},
+		{name: "github cancelled workflow", kind: "github", header: gh, event: "workflow_run", body: `{"action":"completed","workflow_run":{"conclusion":"cancelled"}}`, want: ""},
+		{name: "gitlab unknown event", kind: "gitlab", header: gl, event: "Job Hook", body: `{}`, want: ""},
+		{name: "gitlab push without commits", kind: "gitlab", header: gl, event: "Push Hook", body: `{"after":"da15","ref":"refs/heads/x"}`, want: ""},
+		{name: "sentry comment", kind: "sentry", header: se, event: "comment", body: `{}`, want: ""},
+		{name: "github invalid json", kind: "github", header: gh, event: "push", body: `{`, fails: true},
+		{name: "slack invalid json", kind: "slack", body: `[1,`, fails: true},
+		{name: "slack empty", kind: "slack", body: `{}`, fails: true},
+		{name: "slack blank text", kind: "", body: `{"text":"  ","attachments":[{}]}`, fails: true},
+		{name: "sentry legacy without message", kind: "sentry", body: `{"level":"error"}`, fails: true},
+
+		// more of each formatter
+		{name: "github deleted branch", kind: "github", header: gh, event: "push",
+			body: `{"ref":"refs/heads/old","deleted":true,"sender":{"login":"ada"},"repository":{"full_name":"a/b","html_url":"https://g.io/a/b"}}`,
+			want: "**ada** deleted branch `old` in [a/b](https://g.io/a/b)"},
+		{name: "github tag", kind: "github", header: gh, event: "push",
+			body: `{"ref":"refs/tags/v2","commits":[{"id":"1"}],"sender":{"login":"ada"},"repository":{"full_name":"a/b","html_url":"https://g.io/a/b"}}`,
+			want: "**ada** pushed tag `v2` to [a/b](https://g.io/a/b)"},
+		{name: "github new branch", kind: "github", header: gh, event: "push",
+			body: `{"ref":"refs/heads/new","sender":{"login":"ada"},"repository":{"full_name":"a/b","html_url":"https://g.io/a/b"}}`,
+			want: "**ada** created branch `new` in [a/b](https://g.io/a/b)"},
+		{name: "github six commits", kind: "github", header: gh, event: "push",
+			body: `{"ref":"refs/heads/m","sender":{"login":"ada"},"repository":{"full_name":"a/b","html_url":"https://g.io/a/b"},"commits":[` +
+				`{"id":"aaaaaaaaa1","url":"https://g.io/1","message":"one\nmore lines"},{"id":"a2","url":"https://g.io/2","message":"two"},` +
+				`{"id":"a3","url":"https://g.io/3","message":"three"},{"id":"a4","url":"https://g.io/4","message":"four"},` +
+				`{"id":"a5","url":"https://g.io/5","message":"five"},{"id":"a6","url":"https://g.io/6","message":"six"}]}`,
+			want: "**ada** pushed 6 commits to [a/b](https://g.io/a/b) `m`\n- [`aaaaaaa`](https://g.io/1) one\n- [`a2`](https://g.io/2) two\n- [`a3`](https://g.io/3) three\n- [`a4`](https://g.io/4) four\n- [`a5`](https://g.io/5) five\n- and 1 more"},
+		{name: "github failed workflow", kind: "github", header: gh, event: "workflow_run",
+			body: `{"action":"completed","repository":{"full_name":"a/b"},"workflow_run":{"name":"ci","conclusion":"failure","head_branch":"m","html_url":"https://g.io/r/1"}}`,
+			want: "❌ Workflow **ci** failure on `m` in a/b ([run](https://g.io/r/1))"},
+		{name: "a title cannot break the link", kind: "github", header: gh, event: "issues",
+			body: `{"action":"closed","issue":{"number":3,"title":"x](https://evil.io) **y` + "`" + `","html_url":"https://g.io/i/3"},"sender":{"login":"ada"},"repository":{"full_name":"a/b"}}`,
+			want: "**ada** closed issue [#3 x\\](https://evil.io) \\*\\*y\\`](https://g.io/i/3) in a/b"},
+		{name: "github long comment", kind: "github", header: gh, event: "issue_comment",
+			body: `{"action":"created","issue":{"number":1,"title":"t"},"comment":{"html_url":"https://g.io/c","body":"line one\r\nline two\r\n\r\nsecond paragraph"},"sender":{"login":"ada"},"repository":{"full_name":"a/b"}}`,
+			want: "**ada** commented on [#1 t](https://g.io/c) in a/b\n> line one\n> line two"},
+		{name: "github empty comment", kind: "github", header: gh, event: "issue_comment",
+			body: `{"action":"created","issue":{"number":1,"title":"t"},"comment":{"html_url":"https://g.io/c","body":" "},"sender":{"login":"ada"},"repository":{"full_name":"a/b"}}`,
+			want: "**ada** commented on [#1 t](https://g.io/c) in a/b"},
+		{name: "github comment over 300 runes", kind: "github", header: gh, event: "issue_comment",
+			body: `{"action":"created","issue":{"number":1,"title":"t"},"comment":{"html_url":"https://g.io/c","body":"` + strings.Repeat("é", 310) + `"},"sender":{"login":"ada"},"repository":{"full_name":"a/b"}}`,
+			want: "**ada** commented on [#1 t](https://g.io/c) in a/b\n> " + strings.Repeat("é", 300)},
+		{name: "slack link without title", kind: "slack", body: `{"attachments":[{"title_link":"https://x.io/a b"}]}`, want: "**https://x.io/a%20b**"},
+		{name: "gitlab deleted branch", kind: "gitlab", header: gl, event: "Push Hook",
+			body: `{"user_name":"Ada","after":"0000000000000000000000000000000000000000","ref":"refs/heads/old","project":{"path_with_namespace":"a/b","web_url":"https://l.io/a/b"}}`,
+			want: "**Ada** deleted branch `old` in [a/b](https://l.io/a/b)"},
+		{name: "gitlab failed pipeline without url", kind: "gitlab", header: gl, event: "Pipeline Hook",
+			body: `{"object_attributes":{"id":7,"status":"failed","ref":"main"},"project":{"path_with_namespace":"a/b","web_url":"https://l.io/a/b"}}`,
+			want: "❌ Pipeline [#7](https://l.io/a/b/-/pipelines/7) failed on `main` in a/b"},
+		{name: "gitlab canceled pipeline", kind: "gitlab", header: gl, event: "Pipeline Hook", body: `{"object_attributes":{"status":"canceled"}}`, want: ""},
+
+		// slack markup
+		{name: "mrkdwn", kind: "slack",
+			body: `{"text":"<https://x.io/a|the *site*> and <https://x.io/b> &lt;b&gt; &amp; *bold* **already bold** ~gone~ ~~twice~~ <!subteam^S1|@ops>"}`,
+			want: "[the \\*site\\*](https://x.io/a) and https://x.io/b <b> & **bold** **already bold** ~~gone~~ ~~twice~~ @ops"},
+		{name: "already bold untouched", kind: "slack", body: `{"text":"**Firing** now"}`, want: "**Firing** now"},
+		{name: "mentions become text", kind: "slack",
+			body: `{"text":"hi <!channel> <!here> <!everyone> <@12> <<@3>> &lt;@4&gt;"}`,
+			want: "hi @channel @here @everyone @12 @3 @4"},
+		{name: "mentions in a github title", kind: "github", header: gh, event: "issues",
+			body: `{"action":"opened","issue":{"number":1,"title":"<!here> <@1>","html_url":"https://g.io/i/1"},"sender":{"login":"ada"},"repository":{"full_name":"a/b"}}`,
+			want: "**ada** opened issue [#1 @here @1](https://g.io/i/1) in a/b"},
+		{name: "attachment with only fallback", kind: "slack", body: `{"attachments":[{"fallback":"*down* <https://x.io|x>","color":"danger"}]}`,
+			want: "**down** [x](https://x.io)"},
+		{name: "attachment in full", kind: "slack",
+			body: `{"attachments":[{"pretext":"pre","title":"T","text":"body","fields":[{"title":"Env","value":"prod"},{"title":"","value":"v"}],"image_url":"https://x.io/i.png","footer":"foot","fallback":"unused"}]}`,
+			want: "pre\n**T**\nbody\n**Env**: prod\nv\nhttps://x.io/i.png\n_foot_"},
+		{name: "top level blocks", kind: "slack",
+			body: `{"blocks":[{"type":"section","text":{"type":"mrkdwn","text":"*hi*"}},{"type":"context","elements":[{"type":"mrkdwn","text":"ctx"},{"type":"image","image_url":"x"}]},{"type":"divider"}]}`,
+			want: "**hi**\nctx"},
+
+		// a known event without the fields its line is built from posts nothing
+		{name: "github push {}", kind: "github", header: gh, event: "push", body: `{}`, want: ""},
+		{name: "github pr without a title", kind: "github", header: gh, event: "pull_request", body: `{"action":"opened","sender":{"login":"ada"},"repository":{"full_name":"a/b"}}`, want: ""},
+		{name: "gitlab tag push {}", kind: "gitlab", header: gl, event: "Tag Push Hook", body: `{}`, want: ""},
+		{name: "gitlab note {}", kind: "gitlab", header: gl, event: "Note Hook", body: `{}`, want: ""},
+		{name: "sentry event alert {}", kind: "sentry", header: se, event: "event_alert", body: `{}`, want: ""},
+		{name: "sentry metric alert {}", kind: "sentry", header: se, event: "metric_alert", body: `{}`, want: ""},
+		{name: "sentry issue {}", kind: "sentry", header: se, event: "issue", body: `{}`, want: ""},
+		{name: "sentry error {}", kind: "sentry", header: se, event: "error", body: `{}`, want: ""},
+
+		// only http and https become links
+		{name: "javascript: url", kind: "github", header: gh, event: "pull_request",
+			body: `{"action":"opened","pull_request":{"number":5,"title":"t","html_url":"javascript:alert%281%29"},"sender":{"login":"ada"},"repository":{"full_name":"a/b"}}`,
+			want: "**ada** opened pull request #5 t in a/b"},
+		{name: "data: url", kind: "slack", body: `{"attachments":[{"title":"t","title_link":"data:text/html,x"}]}`, want: "**t**"},
+		{name: "slack data: link", kind: "slack", body: `{"text":"<data:text/html,x|t>"}`, want: "t"},
+		{name: "upper case HTTPS", kind: "slack", body: `{"attachments":[{"title":"t","title_link":"HTTPS://x.io"}]}`, want: "**[t](HTTPS://x.io)**"},
+		{name: "empty url", kind: "sentry", header: se, event: "error", body: `{"data":{"error":{"title":"t","web_url":""}}}`, want: "Error: t"},
+		{name: "javascript: commit url", kind: "github", header: gh, event: "push",
+			body: `{"ref":"refs/heads/m","sender":{"login":"ada"},"repository":{"full_name":"a/b","html_url":"https://g.io/a/b"},"commits":[{"id":"abc","url":"javascript:x","message":"m"}]}`,
+			want: "**ada** pushed 1 commit to [a/b](https://g.io/a/b) `m`\n- `abc` m"},
+
+		// payload text cannot add a link or break a code span
+		{name: "repo name with a link", kind: "github", header: gh, event: "pull_request",
+			body: `{"action":"opened","pull_request":{"number":5,"title":"t","html_url":"https://g.io/pr/5"},"sender":{"login":"ada"},"repository":{"full_name":"a/b](http://evil) [x"}}`,
+			want: "**ada** opened pull request [#5 t](https://g.io/pr/5) in a/b\\](http://evil) \\[x"},
+		{name: "branch with a backtick", kind: "github", header: gh, event: "push",
+			body: `{"ref":"refs/heads/a` + "`" + ` [x](http://evil)","sender":{"login":"ada"},"repository":{"full_name":"a/b","html_url":"https://g.io/a/b"}}`,
+			want: "**ada** created branch `a' [x](http://evil)` in [a/b](https://g.io/a/b)"},
+		{name: "commit title with marks", kind: "gitlab", header: gl, event: "Push Hook",
+			body: `{"user_name":"Ada","ref":"refs/heads/m","project":{"path_with_namespace":"a/b","web_url":"https://l.io/a/b"},"commits":[{"id":"abc","url":"https://l.io/c","title":"**x [y](http://evil)"}]}`,
+			want: "**Ada** pushed 1 commit to [a/b](https://l.io/a/b) `m`\n- [`abc`](https://l.io/c) \\*\\*x \\[y\\](http://evil)"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			body := []byte(c.body)
+			if c.file != "" {
+				var err error
+				if body, err = os.ReadFile("testdata/hooks/" + c.file); err != nil {
+					t.Fatal(err)
+				}
+			}
+			h := http.Header{}
+			if c.header != "" {
+				h.Set(c.header, c.event)
+			}
+			got, err := formatHook(c.kind, h, body)
+			if c.fails {
+				if err == nil {
+					t.Fatalf("no error, got %q", got)
+				}
+				return
+			}
+			if err != nil || got != c.want {
+				t.Fatalf("got %q, %v\nwant %q", got, err, c.want)
+			}
+		})
+	}
+}
+
+// newHook makes a webhook in channel and returns its id, token and bot user.
+func newHook(t *testing.T, srv *httptest.Server, admin, channel, secret string) (id, token, userID string) {
+	t.Helper()
+	code, out := call(t, srv, "POST", "/api/admin/webhooks", admin, map[string]any{"channel_id": channel, "name": "CI", "secret": secret})
+	if code != 201 {
+		t.Fatalf("create webhook: %d %v", code, out)
+	}
+	return out["id"].(string), out["token"].(string), out["user_id"].(string)
+}
+
+// hookPost posts body to path with headers and returns the status and the body.
+func hookPost(t *testing.T, srv *httptest.Server, path string, body []byte, headers ...string) (int, string, http.Header) {
+	t.Helper()
+	req, _ := http.NewRequest("POST", srv.URL+path, bytes.NewReader(body))
+	for i := 0; i < len(headers); i += 2 {
+		req.Header.Set(headers[i], headers[i+1])
+	}
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(b), resp.Header
+}
+
+// lastMessages returns the newest messages of a channel, oldest first.
+func lastMessages(t *testing.T, srv *httptest.Server, token, channel string) []map[string]any {
+	t.Helper()
+	code, out := call(t, srv, "GET", "/api/channels/"+channel+"/messages", token, nil)
+	if code != 200 {
+		t.Fatalf("messages: %d %v", code, out)
+	}
+	var list []map[string]any
+	for _, m := range out["messages"].([]any) {
+		list = append(list, m.(map[string]any))
+	}
+	return list
+}
+
+func TestHookAdmin(t *testing.T) {
+	t.Parallel()
+	srv, db := newServer(t)
+	admin := setup(t, srv)
+	unlimited(t, srv, admin)
+	general := channels(t, srv, admin)["general"]["id"].(string)
+	bob, bobID := join(t, srv, admin, "bob@example.com")
+
+	code, out := call(t, srv, "POST", "/api/admin/webhooks", admin, map[string]any{"channel_id": general, "name": " CI ", "secret": ""})
+	if code != 201 || out["name"] != "CI" || out["has_secret"] != false || out["channel_id"] != general || len(out["token"].(string)) != 43 {
+		t.Fatalf("create: %d %v", code, out)
+	}
+	id, token := out["id"].(string), out["token"].(string)
+	if _, _, signed := newHook(t, srv, admin, general, "s3cret"); signed == "" {
+		t.Fatal("no bot user")
+	}
+	// the bot user is in the user list as a bot
+	_, users := call(t, srv, "GET", "/api/users", admin, nil)
+	bots := 0
+	for _, u := range users["users"].([]any) {
+		if u.(map[string]any)["display_name"] == "CI" && u.(map[string]any)["bot"] == true {
+			bots++
+		}
+	}
+	if bots != 2 {
+		t.Fatalf("bot users: %d %v", bots, users)
+	}
+
+	code, out = call(t, srv, "GET", "/api/admin/webhooks", admin, nil)
+	list := out["webhooks"].([]any)
+	if code != 200 || len(list) != 2 || list[0].(map[string]any)["has_secret"] != false || list[1].(map[string]any)["has_secret"] != true {
+		t.Fatalf("list: %d %v", code, out)
+	}
+	for _, h := range list {
+		for _, k := range []string{"token", "secret", "token_hash"} {
+			if _, ok := h.(map[string]any)[k]; ok {
+				t.Fatalf("list has %q: %v", k, h)
+			}
+		}
+	}
+
+	// a new token: the old url stops working
+	code, out = call(t, srv, "POST", "/api/admin/webhooks/"+id+"/token", admin, nil)
+	fresh, _ := out["token"].(string)
+	if code != 200 || fresh == "" || fresh == token {
+		t.Fatalf("token: %d %v", code, out)
+	}
+	if code, _, _ := hookPost(t, srv, "/hooks/"+token, []byte(`{"text":"x"}`)); code != 404 {
+		t.Fatalf("old token: %d", code)
+	}
+	if code, body, _ := hookPost(t, srv, "/hooks/"+fresh, []byte(`{"text":"x"}`)); code != 200 || body != "ok" {
+		t.Fatalf("new token: %d %s", code, body)
+	}
+
+	if code, _ := call(t, srv, "DELETE", "/api/admin/webhooks/"+id, admin, nil); code != 204 {
+		t.Fatalf("delete: %d", code)
+	}
+	if code, _, _ := hookPost(t, srv, "/hooks/"+fresh, []byte(`{"text":"x"}`)); code != 404 {
+		t.Fatalf("deleted webhook posts: %d", code)
+	}
+
+	// members get what RequireAdmin gives them
+	for _, r := range [][2]string{{"GET", "/api/admin/webhooks"}, {"POST", "/api/admin/webhooks"}, {"POST", "/api/admin/webhooks/" + id + "/token"}, {"DELETE", "/api/admin/webhooks/" + id}} {
+		if code, out := call(t, srv, r[0], r[1], bob, map[string]any{"channel_id": general, "name": "x"}); code != 403 || out["error"] != "forbidden" {
+			t.Fatalf("member %v: %d %v", r, code, out)
+		}
+	}
+
+	_, dm := call(t, srv, "POST", "/api/dms", admin, map[string]any{"user_ids": []string{bobID}})
+	bobs := createChannel(t, srv, bob, "bobs", "private")
+	ws2, _ := db.Workspaces().Create(t.Context(), "other")
+	other, _ := db.Users().Create(t.Context(), ws2, "o@example.com", "O", "", "x", "admin")
+	otherChannel, _ := db.Channels().Create(t.Context(), ws2, "public", "elsewhere", other.ID)
+	otherHook, _ := db.Channels().CreateHook(t.Context(), ws2, otherChannel, "X", []byte("other hash"), nil, other.ID)
+	otherID := strconv.FormatInt(otherHook.ID, 10)
+	for _, c := range []struct {
+		body map[string]any
+		code int
+	}{
+		{map[string]any{"channel_id": dm["id"], "name": "x"}, 400},
+		{map[string]any{"channel_id": general, "name": strings.Repeat("é", 81)}, 400},
+		{map[string]any{"channel_id": general, "name": "  "}, 400},
+		{map[string]any{"channel_id": general, "name": "a‮b"}, 400},
+		{map[string]any{"channel_id": general, "name": "x", "secret": strings.Repeat("s", 257)}, 400},
+		{map[string]any{"name": "x"}, 400},
+		{map[string]any{"channel_id": strconv.FormatInt(otherChannel, 10), "name": "x"}, 404},
+		{map[string]any{"channel_id": bobs, "name": "x"}, 404},
+		{map[string]any{"channel_id": "999999", "name": "x"}, 404},
+	} {
+		if code, out := call(t, srv, "POST", "/api/admin/webhooks", admin, c.body); code != c.code {
+			t.Fatalf("%v: %d %v", c.body, code, out)
+		}
+	}
+	for _, r := range [][2]string{{"POST", "/api/admin/webhooks/" + otherID + "/token"}, {"DELETE", "/api/admin/webhooks/" + otherID},
+		{"POST", "/api/admin/webhooks/999999/token"}, {"DELETE", "/api/admin/webhooks/999999"}, {"DELETE", "/api/admin/webhooks/" + id}} {
+		if code, out := call(t, srv, r[0], r[1], admin, nil); code != 404 {
+			t.Fatalf("%v: %d %v", r, code, out)
+		}
+	}
+}
+
+func TestHookReceive(t *testing.T) {
+	t.Parallel()
+	srv, _ := newServer(t)
+	admin := setup(t, srv)
+	general := channels(t, srv, admin)["general"]["id"].(string)
+	_, token, botID := newHook(t, srv, admin, general, "")
+
+	// no Origin and no session: CrossOriginProtection lets a server's POST through
+	if code, body, h := hookPost(t, srv, "/hooks/"+token, []byte(`{"text":"deploy *done* <!here>"}`)); code != 200 || body != "ok" || !strings.HasPrefix(h.Get("Content-Type"), "text/plain") {
+		t.Fatalf("post: %d %q %v", code, body, h)
+	}
+	msgs := lastMessages(t, srv, admin, general)
+	last := msgs[len(msgs)-1]
+	if last["user_id"] != botID || last["body"] != "deploy **done** @here" {
+		t.Fatalf("message: %v", last)
+	}
+
+	form := url.Values{"payload": {`{"text":"from a form"}`}}.Encode()
+	if code, body, _ := hookPost(t, srv, "/hooks/"+token+"/slack", []byte(form), "Content-Type", "application/x-www-form-urlencoded"); code != 200 || body != "ok" {
+		t.Fatalf("form: %d %s", code, body)
+	}
+	ping, _ := os.ReadFile("testdata/hooks/github_ping.json")
+	if code, body, _ := hookPost(t, srv, "/hooks/"+token+"/github", ping, "X-GitHub-Event", "ping"); code != 200 || body != "ignored" {
+		t.Fatalf("ping: %d %s", code, body)
+	}
+	msgs = lastMessages(t, srv, admin, general)
+	if last := msgs[len(msgs)-1]; last["body"] != "from a form" || len(msgs) != 2 {
+		t.Fatalf("after ping: %d %v", len(msgs), last)
+	}
+
+	for _, c := range []struct {
+		path, body, code string
+	}{
+		{"/hooks/nope", `{"text":"x"}`, "not_found"},
+		{"/hooks/" + token + "/jira", `{"text":"x"}`, "not_found"},
+		{"/hooks/" + token, `{"text":`, "invalid_input"},
+		{"/hooks/" + token, `{}`, "invalid_input"},
+	} {
+		code, body, _ := hookPost(t, srv, c.path, []byte(c.body))
+		if !strings.Contains(body, `"error":"`+c.code+`"`) || code != map[string]int{"not_found": 404, "invalid_input": 400}[c.code] {
+			t.Fatalf("%s %s: %d %s", c.path, c.body, code, body)
+		}
+	}
+	if code, body, _ := hookPost(t, srv, "/hooks/"+token, bytes.Repeat([]byte("x"), 1<<20+1)); code != 413 || !strings.Contains(body, "too_large") {
+		t.Fatalf("big body: %d %s", code, body)
+	}
+}
+
+func TestHookSignature(t *testing.T) {
+	t.Parallel()
+	srv, _ := newServer(t)
+	admin := setup(t, srv)
+	general := channels(t, srv, admin)["general"]["id"].(string)
+	_, token, _ := newHook(t, srv, admin, general, "s3cret")
+	sign := func(b []byte) string {
+		m := hmac.New(sha256.New, []byte("s3cret"))
+		m.Write(b)
+		return hex.EncodeToString(m.Sum(nil))
+	}
+	read := func(f string) []byte {
+		b, err := os.ReadFile("testdata/hooks/" + f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	push, pipeline, alert, legacy := read("github_push.json"), read("gitlab_pipeline.json"), read("sentry_event_alert.json"), read("sentry_legacy_plugin.json")
+	for _, c := range []struct {
+		name, kind string
+		body       []byte
+		headers    []string
+		code       int
+	}{
+		{"github good", "github", push, []string{"X-GitHub-Event", "push", "X-Hub-Signature-256", "sha256=" + sign(push)}, 200},
+		{"github bad", "github", push, []string{"X-GitHub-Event", "push", "X-Hub-Signature-256", "sha256=" + sign([]byte("x"))}, 401},
+		{"github without sha256=", "github", push, []string{"X-GitHub-Event", "push", "X-Hub-Signature-256", sign(push)}, 401},
+		{"github missing", "github", push, []string{"X-GitHub-Event", "push"}, 401},
+		{"gitlab good", "gitlab", pipeline, []string{"X-Gitlab-Event", "Pipeline Hook", "X-Gitlab-Token", "s3cret"}, 200},
+		{"gitlab bad", "gitlab", pipeline, []string{"X-Gitlab-Event", "Pipeline Hook", "X-Gitlab-Token", "s3cre"}, 401},
+		{"sentry good", "sentry", alert, []string{"Sentry-Hook-Resource", "event_alert", "Sentry-Hook-Signature", sign(alert)}, 200},
+		{"sentry bad", "sentry", alert, []string{"Sentry-Hook-Resource", "event_alert", "Sentry-Hook-Signature", sign(push)}, 401},
+		{"sentry legacy cannot sign", "sentry", legacy, []string{"Sentry-Hook-Signature", sign(legacy)}, 401},
+		{"slack cannot sign", "slack", []byte(`{"text":"hi"}`), nil, 401},
+	} {
+		code, body, _ := hookPost(t, srv, "/hooks/"+token+"/"+c.kind, c.body, c.headers...)
+		if code != c.code || code == 401 && !strings.Contains(body, `"error":"bad_signature"`) || code == 200 && body != "ok" {
+			t.Errorf("%s: %d %s", c.name, code, body)
+		}
+	}
+}
+
+func TestHookRateLimit(t *testing.T) {
+	t.Parallel()
+	srv, _ := newServer(t)
+	admin := setup(t, srv)
+	general := channels(t, srv, admin)["general"]["id"].(string)
+	if code, out := call(t, srv, "PATCH", "/api/admin/settings", admin, map[string]any{"webhook.per_s": 1}); code != 200 {
+		t.Fatalf("settings: %d %v", code, out)
+	}
+	_, token, _ := newHook(t, srv, admin, general, "")
+	before := len(lastMessages(t, srv, admin, general))
+	if code, body, _ := hookPost(t, srv, "/hooks/"+token, []byte(`{"text":"one"}`)); code != 200 {
+		t.Fatalf("first: %d %s", code, body)
+	}
+	code, body, h := hookPost(t, srv, "/hooks/"+token, []byte(`{"text":"two"}`))
+	if wait, _ := strconv.Atoi(h.Get("Retry-After")); code != 429 || wait < 1 || !strings.Contains(body, `"error":"too_many_writes"`) {
+		t.Fatalf("second: %d %s %v", code, body, h)
+	}
+	if after := len(lastMessages(t, srv, admin, general)); after != before+1 {
+		t.Fatalf("messages: %d then %d", before, after)
+	}
+}
+
+func TestHookSecretClosesUnsignedKinds(t *testing.T) {
+	t.Parallel()
+	srv, _ := newServer(t)
+	admin := setup(t, srv)
+	general := channels(t, srv, admin)["general"]["id"].(string)
+	_, token, _ := newHook(t, srv, admin, general, "s3cret")
+	before := len(lastMessages(t, srv, admin, general))
+	for _, path := range []string{"/hooks/" + token, "/hooks/" + token + "/slack"} {
+		code, body, _ := hookPost(t, srv, path, []byte(`{"text":"hi"}`), "X-Hub-Signature-256", "sha256=00", "X-Gitlab-Token", "s3cret")
+		if code != 401 || !strings.Contains(body, `"error":"bad_signature"`) {
+			t.Errorf("%s: %d %s", path, code, body)
+		}
+	}
+	if n := len(lastMessages(t, srv, admin, general)); n != before {
+		t.Fatalf("unsigned kinds posted: %d then %d", before, n)
+	}
+	push := []byte(`{"ref":"refs/heads/m","sender":{"login":"ada"},"repository":{"full_name":"a/b"}}`)
+	m := hmac.New(sha256.New, []byte("s3cret"))
+	m.Write(push)
+	code, body, _ := hookPost(t, srv, "/hooks/"+token+"/github", push, "X-GitHub-Event", "push", "X-Hub-Signature-256", "sha256="+hex.EncodeToString(m.Sum(nil)))
+	if code != 200 || body != "ok" || len(lastMessages(t, srv, admin, general)) != before+1 {
+		t.Fatalf("signed github: %d %s", code, body)
+	}
+}
+
+func TestHookNoMention(t *testing.T) {
+	inputs := []string{"<@2>", `<@2\>`, `<\@2>`, `\<@2>`, "<<@2>>", "<@2|x>", "&lt;@2&gt;", "&#60;@2&#62;", "&#x3c;@2&#x3e;",
+		`<!channel\>`, "<!here|here>", "<!everyone>", "< @2>", "<@ 2>",
+		// mixes: escapes in escapes, and links a client drops and joins its text around
+		`<<\<@2\>>>`, `&lt;<\@2&gt;\>`, `\\<\\@2\\>`, "[<](javascript:x)@2>", "<![](javascript:x)@2>", "<@1[](javascript:x)2>", "**<**!here>"}
+	gh, gl, se := "X-GitHub-Event", "X-Gitlab-Event", "Sentry-Hook-Resource"
+	repo := `"repository":{"full_name":"$S","html_url":"https://g.io/a/b"},"sender":{"login":"$S"}`
+	project := `"user_name":"$S","user":{"name":"$S"},"project":{"path_with_namespace":"$S","web_url":"https://l.io/a/b"}`
+	payloads := []struct{ kind, header, event, body string }{
+		{"", "", "", `{"text":"$S"}`},
+		{"slack", "", "", `{"text":"$S <https://x.io|$S>","blocks":[{"type":"header","text":{"type":"plain_text","text":"$S"}},` +
+			`{"type":"section","text":{"type":"mrkdwn","text":"$S"},"fields":[{"type":"mrkdwn","text":"$S"}]},{"type":"context","elements":[{"type":"mrkdwn","text":"$S"}]}],` +
+			`"attachments":[{"pretext":"$S","title":"$S","title_link":"https://x.io","text":"$S","fields":[{"title":"$S","value":"$S"}],"footer":"$S"},{"fallback":"$S"}]}`},
+		{"github", gh, "push", `{"ref":"refs/heads/$S",` + repo + `,"commits":[{"id":"$S","url":"https://g.io/c","message":"$S"}]}`},
+		{"github", gh, "push", `{"ref":"refs/heads/$S","deleted":true,` + repo + `}`},
+		{"github", gh, "push", `{"ref":"refs/tags/$S",` + repo + `}`},
+		{"github", gh, "push", `{"ref":"refs/heads/$S",` + repo + `}`},
+		{"github", gh, "pull_request", `{"action":"opened","pull_request":{"number":1,"title":"$S","html_url":"https://g.io/p"},` + repo + `}`},
+		{"github", gh, "issues", `{"action":"opened","issue":{"number":1,"title":"$S","html_url":"https://g.io/i"},` + repo + `}`},
+		{"github", gh, "issue_comment", `{"action":"created","issue":{"number":1,"title":"$S"},"comment":{"html_url":"https://g.io/c","body":"$S"},` + repo + `}`},
+		{"github", gh, "release", `{"action":"published","release":{"name":"$S","html_url":"https://g.io/r"},` + repo + `}`},
+		{"github", gh, "workflow_run", `{"action":"completed","workflow_run":{"name":"$S","conclusion":"$S","head_branch":"$S","html_url":"https://g.io/r"},` + repo + `}`},
+		{"gitlab", gl, "Push Hook", `{"ref":"refs/heads/$S",` + project + `,"commits":[{"id":"$S","url":"https://l.io/c","title":"$S"}]}`},
+		{"gitlab", gl, "Push Hook", `{"ref":"refs/heads/$S","after":"0000",` + project + `}`},
+		{"gitlab", gl, "Tag Push Hook", `{"ref":"refs/tags/$S",` + project + `}`},
+		{"gitlab", gl, "Merge Request Hook", `{"object_attributes":{"action":"open","iid":1,"title":"$S","url":"https://l.io/m"},` + project + `}`},
+		{"gitlab", gl, "Issue Hook", `{"object_attributes":{"action":"open","iid":1,"title":"$S","url":"https://l.io/i"},` + project + `}`},
+		{"gitlab", gl, "Note Hook", `{"object_attributes":{"noteable_type":"MergeRequest","note":"$S","url":"https://l.io/n"},"merge_request":{"iid":1,"title":"$S"},` + project + `}`},
+		{"gitlab", gl, "Note Hook", `{"object_attributes":{"noteable_type":"Issue","note":"$S","url":"https://l.io/n"},"issue":{"iid":1,"title":"$S"},` + project + `}`},
+		{"gitlab", gl, "Note Hook", `{"object_attributes":{"noteable_type":"$S","note":"$S","url":"https://l.io/n"},` + project + `}`},
+		{"gitlab", gl, "Pipeline Hook", `{"object_attributes":{"id":1,"status":"failed","ref":"$S"},` + project + `}`},
+		{"sentry", "", "", `{"level":"$S","project_name":"$S","message":"$S","url":"https://s.io","culprit":"$S"}`},
+		{"sentry", se, "event_alert", `{"data":{"event":{"title":"$S","web_url":"https://s.io"},"triggered_rule":"$S"}}`},
+		{"sentry", se, "metric_alert", `{"action":"$S","data":{"description_title":"$S","description_text":"$S","web_url":"https://s.io"}}`},
+		{"sentry", se, "issue", `{"action":"$S","data":{"issue":{"title":"$S","web_url":"https://s.io","project":{"slug":"$S"}}}}`},
+		{"sentry", se, "error", `{"data":{"error":{"title":"$S","web_url":"https://s.io"}}}`},
+	}
+	for _, in := range inputs {
+		js, _ := json.Marshal(in)
+		for _, p := range payloads {
+			h := http.Header{}
+			if p.header != "" {
+				h.Set(p.header, p.event)
+			}
+			got, err := formatHook(p.kind, h, []byte(strings.ReplaceAll(p.body, "$S", string(js[1:len(js)-1]))))
+			if err != nil || got == "" {
+				t.Fatalf("%q %s %s: %q %v", in, p.kind, p.event, got, err)
+			}
+			if users, channel, here := markdown.Mentions(markdown.Parse(got)); len(users) != 0 || channel || here {
+				t.Errorf("%q %s %s: %q mentions %v %v %v", in, p.kind, p.event, got, users, channel, here)
+			}
+		}
+	}
+}
+
+func TestHookPaths(t *testing.T) {
+	t.Parallel()
+	srv, _ := newServer(t)
+	admin := setup(t, srv)
+	general := channels(t, srv, admin)["general"]["id"].(string)
+	_, token, _ := newHook(t, srv, admin, general, "")
+	before := len(lastMessages(t, srv, admin, general))
+	for _, r := range [][2]string{{"GET", "/hooks/" + token}, {"PUT", "/hooks/" + token}, {"DELETE", "/hooks/" + token},
+		{"POST", "/hooks/" + token + "/github/extra"}, {"GET", "/hooks/"}, {"POST", "/hooks/"}} {
+		code, body, _, err := advPost(srv, r[0], r[1], []byte(`{"text":"x"}`))
+		if err != nil || code != 404 || !strings.Contains(body, `"error":"not_found"`) {
+			t.Errorf("%s %s: %d %.80s %v", r[0], r[1], code, body, err)
+		}
+	}
+	if n := len(lastMessages(t, srv, admin, general)); n != before {
+		t.Fatalf("posted: %d then %d", before, n)
+	}
+	// the media type is matched without case and parameters
+	form := url.Values{"payload": {`{"text":"form in caps"}`}}.Encode()
+	for _, ct := range []string{"Application/X-WWW-Form-Urlencoded", "application/x-www-form-urlencoded; charset=UTF-8"} {
+		if code, body, _ := hookPost(t, srv, "/hooks/"+token, []byte(form), "Content-Type", ct); code != 200 || body != "ok" {
+			t.Errorf("%s: %d %s", ct, code, body)
+		}
+		if msgs := lastMessages(t, srv, admin, general); msgs[len(msgs)-1]["body"] != "form in caps" {
+			t.Errorf("%s: stored %v", ct, msgs[len(msgs)-1]["body"])
+		}
+	}
+}
+
+func TestHookRawJSONAsForm(t *testing.T) {
+	t.Parallel()
+	srv, _ := newServer(t)
+	admin := setup(t, srv)
+	unlimited(t, srv, admin)
+	general := channels(t, srv, admin)["general"]["id"].(string)
+	_, token, _ := newHook(t, srv, admin, general, "")
+	ct := "application/x-www-form-urlencoded"
+	last := func() any {
+		if msgs := lastMessages(t, srv, admin, general); len(msgs) > 0 {
+			return msgs[len(msgs)-1]["body"]
+		}
+		return nil
+	}
+
+	if code, body, _ := hookPost(t, srv, "/hooks/"+token, []byte(`{"text":"hi"}`), "Content-Type", ct); code != 200 || body != "ok" || last() != "hi" {
+		t.Fatalf("raw json as form: %d %s %v", code, body, last())
+	}
+	pr, _ := os.ReadFile("testdata/hooks/github_pull_request_opened.json")
+	if code, body, _ := hookPost(t, srv, "/hooks/"+token+"/github", pr, "X-GitHub-Event", "pull_request"); code != 200 || body != "ok" {
+		t.Fatalf("github json: %d %s", code, body)
+	}
+	want := last()
+	if code, body, _ := hookPost(t, srv, "/hooks/"+token+"/github", pr, "X-GitHub-Event", "pull_request", "Content-Type", ct); code != 200 || body != "ok" || last() != want {
+		t.Fatalf("github raw json as form: %d %s %v", code, body, last())
+	}
+	before := len(lastMessages(t, srv, admin, general))
+	for _, b := range []string{"payload=", "a=b"} {
+		if code, body, _ := hookPost(t, srv, "/hooks/"+token, []byte(b), "Content-Type", ct); code != 400 {
+			t.Errorf("%s: %d %s", b, code, body)
+		}
+	}
+	if n := len(lastMessages(t, srv, admin, general)); n != before {
+		t.Fatalf("posted: %d then %d", before, n)
+	}
+
+	_, signed, _ := newHook(t, srv, admin, general, "s3cret")
+	m := hmac.New(sha256.New, []byte("s3cret"))
+	m.Write(pr)
+	if code, body, _ := hookPost(t, srv, "/hooks/"+signed+"/github", pr, "X-GitHub-Event", "pull_request", "Content-Type", ct,
+		"X-Hub-Signature-256", "sha256="+hex.EncodeToString(m.Sum(nil))); code != 200 || body != "ok" {
+		t.Fatalf("signed raw json as form: %d %s", code, body)
+	}
+}

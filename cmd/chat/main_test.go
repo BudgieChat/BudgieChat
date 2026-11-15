@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"log/slog"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/budgiechat/budgiechat/internal/auth"
+	"github.com/budgiechat/budgiechat/internal/settings"
 	"github.com/budgiechat/budgiechat/internal/store/sqlite"
+	"github.com/budgiechat/budgiechat/internal/testdb"
 )
 
 func TestLoopback(t *testing.T) {
@@ -46,7 +50,7 @@ func TestResetLink(t *testing.T) {
 		t.Fatal(err)
 	}
 	ws, _ := db.Workspaces().Create(ctx, "w")
-	if _, err := db.Users().Create(ctx, ws, "ada@x.co", "Ada", "", "admin"); err != nil {
+	if _, err := db.Users().Create(ctx, ws, "ada@x.co", "Ada", "", "", "admin"); err != nil {
 		t.Fatal(err)
 	}
 	db.Close()
@@ -77,5 +81,36 @@ func TestCredentialsCommand(t *testing.T) {
 	}
 	if err := json.Unmarshal(out.Bytes(), &c); err != nil || c.AuthKey == "" || c.Key.Locked == "" {
 		t.Fatalf("output %q: %v", out.String(), err)
+	}
+}
+
+func TestRelayModeWithoutAKeyWarns(t *testing.T) {
+	ctx := context.Background()
+	db := testdb.New(t)
+	ws, admin := testdb.Seed(t, db)
+	st, err := settings.Load(ctx, auth.Guard(db))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	defer slog.SetDefault(old)
+	if err := warnNoRelayKey(ctx, db, st); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "no relay key") {
+		t.Fatalf("log: %s", buf.String())
+	}
+	buf.Reset()
+	const key = "bdg_ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	if err := st.Set(ctx, ws, admin, map[string]json.RawMessage{"push.relay_key": json.RawMessage(`"` + key + `"`)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := warnNoRelayKey(ctx, db, st); err != nil {
+		t.Fatal(err)
+	}
+	if buf.Len() != 0 {
+		t.Fatalf("log with a key: %s", buf.String())
 	}
 }

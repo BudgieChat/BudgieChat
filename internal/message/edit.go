@@ -13,7 +13,6 @@ import (
 
 	"github.com/budgiechat/budgiechat/internal/auth"
 	"github.com/budgiechat/budgiechat/internal/httpx"
-	"github.com/budgiechat/budgiechat/internal/license"
 	"github.com/budgiechat/budgiechat/internal/markdown"
 	"github.com/budgiechat/budgiechat/model"
 	"github.com/budgiechat/budgiechat/store"
@@ -67,9 +66,6 @@ func (h *Handler) Edit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	env := envelope(req.E2E)
-	if !h.checkBody(w, s.WorkspaceID, req.Body, env != nil) || !h.checkEnvelope(w, s.WorkspaceID, req.Body, env) {
-		return
-	}
 	ctx := r.Context()
 	m, err := h.load(ctx, s, id)
 	if err == nil && m.Deleted {
@@ -77,6 +73,11 @@ func (h *Handler) Edit(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		fail(w, r, err)
+		return
+	}
+	// a message with files may lose its caption
+	hasFiles := len(m.Files) > 0 && string(m.Files) != "[]"
+	if !h.checkBody(w, s.WorkspaceID, req.Body, env != nil || hasFiles) || !h.checkEnvelope(w, s.WorkspaceID, req.Body, env) {
 		return
 	}
 	if callLineFailed(w, m) {
@@ -109,12 +110,9 @@ func (h *Handler) Edit(w http.ResponseWriter, r *http.Request) {
 			if _, err := writable(ctx, tx, s, m.ChannelID, 0); err != nil {
 				return err
 			}
+			// also turns away plain text over an encrypted message: its dm is encrypted (SetE2E)
 			if err := h.mayWrite(ctx, tx, s.WorkspaceID, m.ChannelID, s.UserID, env, httpx.HTTPS(r)); err != nil {
 				return err
-			}
-			// plain text over an encrypted message, which stays shut while Pro is off
-			if cur, err := tx.Messages().Get(ctx, id); err != nil || (env == nil && cur.E2E != nil) {
-				return cmp.Or(err, errLicense)
 			}
 			var err error
 			if m, err = tx.Messages().Edit(ctx, id, req.Body); err != nil {
@@ -152,7 +150,7 @@ func (h *Handler) Edit(w http.ResponseWriter, r *http.Request) {
 			return err
 		})
 		if err == nil {
-			h.publish(ctx, s.WorkspaceID, "message.updated", rev, id, to)
+			h.publish(ctx, "message.updated", rev, id, to)
 		}
 	})
 	if sealFailed(w, err) {
@@ -162,7 +160,6 @@ func (h *Handler) Edit(w http.ResponseWriter, r *http.Request) {
 		writeFailed(w, r, err)
 		return
 	}
-	h.hide(s.WorkspaceID, &m)
 	httpx.JSON(w, http.StatusOK, m)
 }
 
@@ -207,9 +204,9 @@ func (h *Handler) Delete(w http.ResponseWriter, r *http.Request) {
 			return err
 		})
 		if err == nil && rev != 0 {
-			h.publish(ctx, s.WorkspaceID, "message.updated", rev, id, nil)
+			h.publish(ctx, "message.updated", rev, id, nil)
 			if m.ParentID != nil {
-				h.publish(ctx, s.WorkspaceID, "message.updated", rev, *m.ParentID, nil)
+				h.publish(ctx, "message.updated", rev, *m.ParentID, nil)
 			}
 		}
 	})
@@ -272,10 +269,6 @@ func (h *Handler) reaction(w http.ResponseWriter, r *http.Request, add bool) {
 			if err != nil || cur.Deleted {
 				return cmp.Or(err, errNotFound)
 			}
-			// an encrypted message stays shut while Pro is off, for reactions too
-			if cur.E2E != nil && !h.license.On(s.WorkspaceID, license.EncryptedDMs) {
-				return errLicense
-			}
 			var done bool
 			if add {
 				done, err = tx.Messages().React(ctx, id, s.UserID, emoji)
@@ -289,7 +282,7 @@ func (h *Handler) reaction(w http.ResponseWriter, r *http.Request, add bool) {
 			return err
 		})
 		if err == nil && rev != 0 {
-			h.publish(ctx, s.WorkspaceID, "message.updated", rev, id, nil)
+			h.publish(ctx, "message.updated", rev, id, nil)
 		}
 	})
 	if errors.Is(err, store.ErrQuota) {
@@ -297,11 +290,9 @@ func (h *Handler) reaction(w http.ResponseWriter, r *http.Request, add bool) {
 			fmt.Sprintf("a message takes %d different emoji, and %d from one person", store.MaxEmojis, store.MaxOwnReactions))
 		return
 	}
-	if err != nil && !sealFailed(w, err) {
+	if err != nil {
 		writeFailed(w, r, err)
 		return
 	}
-	if err == nil {
-		w.WriteHeader(http.StatusNoContent)
-	}
+	w.WriteHeader(http.StatusNoContent)
 }

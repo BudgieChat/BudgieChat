@@ -86,7 +86,7 @@ func (s S3) Open(ctx context.Context, key string) (io.ReadCloser, error) {
 
 // Serve passes the file through this server: the bucket stays private and
 // the auth check stays the one in Download. Range goes to s3 as it came.
-func (s S3) Serve(w http.ResponseWriter, r *http.Request, key string, _ time.Time) error {
+func (s S3) Serve(w http.ResponseWriter, r *http.Request, key string, _ int64, _ time.Time) error {
 	h := http.Header{}
 	if v := r.Header.Get("Range"); v != "" {
 		h.Set("Range", v)
@@ -268,7 +268,16 @@ func authorization(req *http.Request, access, secret, region string, t time.Time
 
 // noRedirects: s3 never needs one, and a redirect could send the server to
 // a place the endpoint setting does not name.
-var noRedirects = &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+// The header timeout stops an s3 that takes a request and never answers; it
+// starts after the body is sent, so big uploads and downloads still take their time.
+var noRedirects = &http.Client{
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	Transport: func() *http.Transport {
+		t := http.DefaultTransport.(*http.Transport).Clone()
+		t.ResponseHeaderTimeout = 30 * time.Second
+		return t
+	}(),
+}
 
 func mac(key []byte, s string) []byte {
 	h := hmac.New(sha256.New, key)

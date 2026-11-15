@@ -1,6 +1,7 @@
 package sqlite
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"slices"
@@ -26,8 +27,8 @@ func (s files) Reserve(ctx context.Context, ws, userID int64, kind, name, mime s
 		if !ok {
 			return store.ErrQuota
 		}
-		err = s.wr().QueryRowContext(ctx, `INSERT INTO files (workspace_id, uploader_id, kind, state, name, mime, size, storage, storage_key)
-			VALUES (?, ?, ?, 'uploading', ?, ?, ?, ?, '') RETURNING id`, ws, userID, kind, name, mime, size, storage).Scan(&f.ID)
+		err = s.wr().QueryRowContext(ctx, `INSERT INTO files (id, workspace_id, uploader_id, kind, state, name, mime, size, storage, storage_key)
+			VALUES (?, ?, ?, ?, 'uploading', ?, ?, ?, ?, '') RETURNING id`, s.newID(), ws, userID, kind, name, mime, size, storage).Scan(&f.ID)
 		if err != nil {
 			return err
 		}
@@ -104,7 +105,7 @@ func (s files) free(ctx context.Context, where string, args ...any) ([]model.Sto
 		}
 		return nil
 	})
-	slices.SortFunc(gone, func(a, b model.StoredFile) int { return int(a.ID - b.ID) })
+	slices.SortFunc(gone, func(a, b model.StoredFile) int { return cmp.Compare(a.ID, b.ID) })
 	return gone, err
 }
 
@@ -146,20 +147,6 @@ func (s files) Reconcile(ctx context.Context) (int64, error) {
 
 func (s files) Known(ctx context.Context, ids []int64) ([]int64, error) {
 	return query(ctx, s.rd(), scanInt, "SELECT id FROM files WHERE id IN (SELECT value FROM json_each(?)) AND storage = 'disk'", list(ids))
-}
-
-func (s files) SkipIDs(ctx context.Context, top int64) error {
-	return s.atomic(ctx, func(s *Store) error {
-		res, err := s.wr().ExecContext(ctx, "UPDATE sqlite_sequence SET seq = max(seq, ?) WHERE name = 'files'", top)
-		if err != nil {
-			return err
-		}
-		// no sequence row before the first file
-		if n, _ := res.RowsAffected(); n == 0 {
-			_, err = s.wr().ExecContext(ctx, "INSERT INTO sqlite_sequence (name, seq) VALUES ('files', ?)", top)
-		}
-		return err
-	})
 }
 
 func (s files) Meta(ctx context.Context, ws, id int64) (model.FileMeta, error) {

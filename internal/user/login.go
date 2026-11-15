@@ -34,6 +34,7 @@ func (h *Handler) Setup(w http.ResponseWriter, r *http.Request) {
 		WorkspaceName string `json:"workspace_name"`
 		Email         string `json:"email"`
 		DisplayName   string `json:"display_name"`
+		Nick          string `json:"nick"`
 		creds
 		Device    device `json:"device"`
 		SetupCode string `json:"setup_code"`
@@ -44,7 +45,8 @@ func (h *Handler) Setup(w http.ResponseWriter, r *http.Request) {
 	req.WorkspaceName = strings.TrimSpace(req.WorkspaceName)
 	req.Email = strings.TrimSpace(req.Email)
 	req.DisplayName = strings.TrimSpace(req.DisplayName)
-	msg := firstProblem(checkName(req.WorkspaceName), checkEmail(req.Email), checkName(req.DisplayName),
+	req.Nick = normNick(req.Nick)
+	msg := firstProblem(checkName(req.WorkspaceName), checkEmail(req.Email), checkName(req.DisplayName), checkNick(req.Nick),
 		req.creds.check(), req.Device.check())
 	if msg != "" {
 		httpx.Error(w, http.StatusBadRequest, "invalid_input", msg)
@@ -74,7 +76,7 @@ func (h *Handler) Setup(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
-		if u, err = tx.Users().Create(ctx, ws, req.Email, req.DisplayName, req.cred(), "admin"); err != nil {
+		if u, err = tx.Users().Create(ctx, ws, req.Email, req.DisplayName, req.Nick, req.cred(), "admin"); err != nil {
 			return err
 		}
 		if err := addKey(ctx, tx, u.ID, req.Key); err != nil {

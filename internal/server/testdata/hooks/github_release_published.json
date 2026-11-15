@@ -1,0 +1,26 @@
+{
+  "action": "published",
+  "release": {
+    "html_url": "https://github.com/Codertocat/Hello-World/releases/tag/0.0.1",
+    "tag_name": "0.0.1",
+    "name": "",
+    "draft": false,
+    "author": {
+      "login": "Codertocat"
+    },
+    "prerelease": false,
+    "body": ""
+  },
+  "repository": {
+    "id": 186853002,
+    "name": "Hello-World",
+    "full_name": "Codertocat/Hello-World",
+    "private": false,
+    "html_url": "https://github.com/Codertocat/Hello-World"
+  },
+  "sender": {
+    "login": "Codertocat",
+    "html_url": "https://github.com/Codertocat",
+    "type": "User"
+  }
+}

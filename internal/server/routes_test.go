@@ -18,12 +18,12 @@ import (
 	"github.com/budgiechat/budgiechat/internal/file"
 	"github.com/budgiechat/budgiechat/internal/license"
 	"github.com/budgiechat/budgiechat/internal/notify"
-	"github.com/budgiechat/budgiechat/internal/push"
 	"github.com/budgiechat/budgiechat/internal/realtime"
 	"github.com/budgiechat/budgiechat/internal/settings"
 	"github.com/budgiechat/budgiechat/internal/store/sqlite"
 	"github.com/budgiechat/budgiechat/internal/testdb"
 	"github.com/budgiechat/budgiechat/pro"
+	"github.com/budgiechat/budgiechat/push"
 )
 
 func TestHealthz(t *testing.T) {
@@ -145,7 +145,7 @@ var app = map[string]string{"platform": "macos", "name": "test mac"}
 func setup(t *testing.T, srv *httptest.Server) string {
 	t.Helper()
 	code, out := call(t, srv, "POST", "/api/setup", "", map[string]any{
-		"workspace_name": "Acme", "email": "Ada@example.com", "display_name": "Ada",
+		"workspace_name": "Acme", "email": "Ada@example.com", "display_name": "Ada", "nick": "ada",
 		"auth_key": authKey("correct horse"), "salt": testSalt, "key": testKey, "device": app, "setup_code": setupCode,
 	})
 	if code != 201 {
@@ -204,7 +204,7 @@ func TestSetupOnlyOnce(t *testing.T) {
 	codes := make(chan int, 2)
 	for _, email := range []string{"a@example.com", "b@example.com"} {
 		b, _ := json.Marshal(map[string]any{
-			"workspace_name": "W", "email": email, "display_name": "A", "auth_key": authKey("12345678"), "salt": testSalt, "key": testKey, "device": app,
+			"workspace_name": "W", "email": email, "display_name": "A", "nick": "ada", "auth_key": authKey("12345678"), "salt": testSalt, "key": testKey, "device": app,
 			"setup_code": setupCode,
 		})
 		go func() {
@@ -222,7 +222,7 @@ func TestSetupOnlyOnce(t *testing.T) {
 		t.Fatalf("got %d and %d", a, b)
 	}
 	if code, out := call(t, srv, "POST", "/api/setup", "", map[string]any{
-		"workspace_name": "W", "email": "c@example.com", "display_name": "A", "auth_key": authKey("12345678"), "salt": testSalt, "key": testKey, "device": app,
+		"workspace_name": "W", "email": "c@example.com", "display_name": "A", "nick": "ada", "auth_key": authKey("12345678"), "salt": testSalt, "key": testKey, "device": app,
 	}); code != 409 || out["error"] != "already_set_up" {
 		t.Fatalf("third setup: %d %v", code, out)
 	}
@@ -231,7 +231,7 @@ func TestSetupOnlyOnce(t *testing.T) {
 func TestSetupCode(t *testing.T) {
 	t.Parallel()
 	srv, _ := newServer(t)
-	body := map[string]any{"workspace_name": "W", "email": "a@example.com", "display_name": "A", "auth_key": authKey("12345678"), "salt": testSalt, "key": testKey, "device": app}
+	body := map[string]any{"workspace_name": "W", "email": "a@example.com", "display_name": "A", "nick": "ada", "auth_key": authKey("12345678"), "salt": testSalt, "key": testKey, "device": app}
 	for _, code := range []any{nil, "", "ABCDEFGH2346", setupCode + "X"} {
 		body["setup_code"] = code
 		if got, out := call(t, srv, "POST", "/api/setup", "", body); got != 403 || out["error"] != "bad_setup_code" {
@@ -250,11 +250,31 @@ func TestSetupCode(t *testing.T) {
 	}
 }
 
+// A server started without a setup code takes no code at all, not an empty one.
+func TestSetupWithoutCode(t *testing.T) {
+	t.Parallel()
+	db := testdb.New(t)
+	st, err := settings.Load(context.Background(), db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(New(Deps{Store: db, Settings: st, Auth: auth.New(db, func(int64) int { return 30 }), Hub: realtime.NewHub(nil, nil),
+		Disk: file.Disk{Dir: t.TempDir()}, Push: push.Log{}}))
+	t.Cleanup(srv.Close)
+	body := map[string]any{"workspace_name": "W", "email": "a@example.com", "display_name": "A", "nick": "ada", "auth_key": authKey("12345678"), "salt": testSalt, "key": testKey, "device": app}
+	for _, code := range []any{nil, "", " "} {
+		body["setup_code"] = code
+		if got, out := call(t, srv, "POST", "/api/setup", "", body); got != 403 || out["error"] != "bad_setup_code" {
+			t.Fatalf("code %v: %d %v", code, got, out)
+		}
+	}
+}
+
 func TestSetupRejectsBadInput(t *testing.T) {
 	t.Parallel()
 	srv, _ := newServer(t)
 	code, out := call(t, srv, "POST", "/api/setup", "", map[string]any{
-		"workspace_name": "W", "email": "not an email", "display_name": "A", "auth_key": authKey("12345678"), "salt": testSalt, "key": testKey, "device": app,
+		"workspace_name": "W", "email": "not an email", "display_name": "A", "nick": "ada", "auth_key": authKey("12345678"), "salt": testSalt, "key": testKey, "device": app,
 	})
 	if code != 400 || out["error"] != "invalid_input" {
 		t.Fatalf("got %d %v", code, out)
@@ -340,6 +360,38 @@ func TestLoginLimitSameForAll(t *testing.T) {
 	}
 }
 
+// Right logins take their counts back: one ip logging in more often than the
+// limit is never blocked or slowed, and a wrong try after them is still a 401.
+func TestGoodLoginsDoNotCount(t *testing.T) {
+	t.Parallel()
+	srv, _ := newServer(t)
+	admin := setup(t, srv)
+	if code, _ := call(t, srv, "PATCH", "/api/admin/settings", admin, map[string]any{"auth.login_attempts_per_15m": 3}); code != 200 {
+		t.Fatalf("settings: %d", code)
+	}
+	good := map[string]any{"email": "ada@example.com", "auth_key": authKey("correct horse"), "device": app}
+	for i := range 5 {
+		start := time.Now()
+		if code, out := callFrom(t, srv, "203.0.113.5", "POST", "/api/login", "", good); code != 200 || time.Since(start) > time.Second {
+			t.Fatalf("login %d: %d %v after %v", i, code, out, time.Since(start))
+		}
+	}
+	bad := map[string]any{"email": "ada@example.com", "auth_key": authKey("wrong password"), "device": app}
+	if code, out := callFrom(t, srv, "203.0.113.5", "POST", "/api/login", "", bad); code != 401 {
+		t.Fatalf("wrong one after: %d %v", code, out)
+	}
+
+	// the password check of a session counts the same way
+	for i := range 5 {
+		if code, out := call(t, srv, "POST", "/api/me/keys", admin, map[string]any{"auth_key": authKey("correct horse")}); code != 200 {
+			t.Fatalf("keys %d: %d %v", i, code, out)
+		}
+	}
+	if code, out := call(t, srv, "POST", "/api/me/keys", admin, map[string]any{"auth_key": authKey("wrong password")}); code != 403 || out["error"] != "wrong_password" {
+		t.Fatalf("wrong password after: %d %v", code, out)
+	}
+}
+
 // One ip trying many emails gets blocked too, at 5 times the per email limit.
 func TestLoginLimitPerIP(t *testing.T) {
 	t.Parallel()
@@ -402,7 +454,7 @@ func TestWebLoginUsesCookie(t *testing.T) {
 	json.NewDecoder(resp.Body).Decode(&out)
 	resp.Body.Close()
 	cookies := resp.Cookies()
-	if resp.StatusCode != 200 || out["token"] != nil || len(cookies) != 1 || !cookies[0].HttpOnly {
+	if resp.StatusCode != 200 || out["token"] != nil || len(cookies) != 1 || !cookies[0].HttpOnly || cookies[0].SameSite != http.SameSiteLaxMode {
 		t.Fatalf("got %d %v %v", resp.StatusCode, out, cookies)
 	}
 

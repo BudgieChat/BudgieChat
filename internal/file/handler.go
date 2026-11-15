@@ -249,9 +249,9 @@ func (h *Handler) Download(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Security-Policy", "sandbox")
 	w.Header().Set("Content-Disposition", mime.FormatMediaType(disposition, map[string]string{"filename": name}))
 	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable") // an id never gets other bytes
-	err = from.Serve(w, r, meta.Key, meta.CreatedAt)
+	err = from.Serve(w, r, meta.Key, meta.Size, meta.CreatedAt)
 	if errors.Is(err, fs.ErrNotExist) {
-		slog.Error("file is in the db but not in its storage", "id", id, "storage", meta.Storage)
+		slog.Error("file is in the db but not in its storage", "id", id, "storage", meta.Storage, "err", err)
 		for _, k := range []string{"Content-Type", "Content-Disposition", "Cache-Control"} {
 			w.Header().Del(k)
 		}

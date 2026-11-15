@@ -151,13 +151,16 @@ func done(w http.ResponseWriter, r *http.Request, err error) {
 	}
 }
 
-// PatchMe is PATCH /api/me {"display_name": "...", "dnd": {"until": "2026-10-15T08:00:00Z", "focus": false}}.
-// Both are optional; "dnd": null ends do not disturb, a dnd without until lasts
-// until then. Focus needs Pro. Answers like GET /api/me.
+// PatchMe is PATCH /api/me {"display_name": "...", "nick": "...", "title": "...",
+// "dnd": {"until": "2026-10-15T08:00:00Z", "focus": false}}. All are optional;
+// "title": null or blank clears it, "dnd": null ends do not disturb, a dnd without
+// until lasts until then. Focus needs Pro. Answers like GET /api/me.
 func (h *Handler) PatchMe(w http.ResponseWriter, r *http.Request) {
 	s := auth.FromContext(r.Context())
 	var req struct {
 		DisplayName *string         `json:"display_name"`
+		Nick        json.RawMessage `json:"nick"`
+		Title       json.RawMessage `json:"title"`
 		DND         json.RawMessage `json:"dnd"`
 	}
 	if !httpx.Decode(w, r, &req) {
@@ -168,6 +171,37 @@ func (h *Handler) PatchMe(w http.ResponseWriter, r *http.Request) {
 		if msg := checkName(*req.DisplayName); msg != "" {
 			httpx.Error(w, http.StatusBadRequest, "invalid_input", msg)
 			return
+		}
+	}
+	var nick *string // nil: unchanged
+	if len(req.Nick) > 0 {
+		var n *string
+		if json.Unmarshal(req.Nick, &n) != nil || n == nil {
+			httpx.Error(w, http.StatusBadRequest, "invalid_input", "nick must be a string")
+			return
+		}
+		*n = normNick(*n)
+		if msg := checkNick(*n); msg != "" {
+			httpx.Error(w, http.StatusBadRequest, "invalid_input", msg)
+			return
+		}
+		nick = n
+	}
+	setTitle := len(req.Title) > 0
+	var title *string // null clears it
+	if setTitle {
+		if json.Unmarshal(req.Title, &title) != nil {
+			httpx.Error(w, http.StatusBadRequest, "invalid_input", "title must be a string or null")
+			return
+		}
+		if title != nil {
+			*title = strings.TrimSpace(*title)
+			if httpx.Blank(*title) {
+				title = nil
+			} else if msg := checkTitle(*title); msg != "" {
+				httpx.Error(w, http.StatusBadRequest, "invalid_input", msg)
+				return
+			}
 		}
 	}
 	setDND := len(req.DND) > 0
@@ -187,8 +221,14 @@ func (h *Handler) PatchMe(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	err := h.st.Tx(ctx, func(tx store.Store) error {
+		// their own nick again is a no-op, not a clash
+		if nick != nil {
+			if err := nickFree(ctx, tx, s.WorkspaceID, *nick, s.UserID); err != nil {
+				return err
+			}
+		}
 		if !setDND {
-			return tx.Users().Update(ctx, s.UserID, req.DisplayName, false, nil)
+			return tx.Users().Update(ctx, s.UserID, req.DisplayName, nick, setTitle, title, false, nil)
 		}
 		if dnd != nil {
 			dnd.Since = now
@@ -199,12 +239,16 @@ func (h *Handler) PatchMe(w http.ResponseWriter, r *http.Request) {
 				dnd.Since = o.Since
 			}
 		}
-		if err := tx.Users().Update(ctx, s.UserID, req.DisplayName, true, dnd); err != nil {
+		if err := tx.Users().Update(ctx, s.UserID, req.DisplayName, nick, setTitle, title, true, dnd); err != nil {
 			return err
 		}
 		// held jobs go in a digest now, or wait again under the new dnd
 		return tx.Notify().Release(ctx, s.UserID, now)
 	})
+	if errors.Is(err, errNickTaken) {
+		nickTaken(w)
+		return
+	}
 	if err != nil {
 		httpx.Internal(w, r, err)
 		return

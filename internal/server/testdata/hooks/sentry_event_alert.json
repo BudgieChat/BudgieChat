@@ -1,0 +1,33 @@
+{
+  "action": "triggered",
+  "actor": {
+    "id": "sentry",
+    "name": "Sentry",
+    "type": "application"
+  },
+  "data": {
+    "event": {
+      "culprit": "?(<anonymous>)",
+      "event_id": "e4874d664c3540c1a32eab185f12c5ab",
+      "issue_url": "https://sentry.io/api/0/issues/1117540176/",
+      "issue_id": "1117540176",
+      "level": "error",
+      "metadata": {
+        "type": "ReferenceError",
+        "value": "heck is not defined"
+      },
+      "platform": "javascript",
+      "project": 1,
+      "title": "ReferenceError: heck is not defined",
+      "url": "https://sentry.io/api/0/projects/test-org/front-end/events/e4874d664c3540c1a32eab185f12c5ab/",
+      "web_url": "https://sentry.io/organizations/test-org/issues/1117540176/events/e4874d664c3540c1a32eab185f12c5ab/"
+    },
+    "triggered_rule": "Very Important Alert!",
+    "issue_alert": {
+      "title": "Very Important Alert!"
+    }
+  },
+  "installation": {
+    "uuid": "a8e5d37a-696c-4c54-adb5-b3f28d64c7de"
+  }
+}

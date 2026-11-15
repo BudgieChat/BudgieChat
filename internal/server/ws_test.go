@@ -13,7 +13,7 @@ import (
 
 	"github.com/coder/websocket"
 
-	"github.com/budgiechat/budgiechat/internal/push"
+	"github.com/budgiechat/budgiechat/push"
 )
 
 // dial opens a socket and reads hello.
@@ -243,6 +243,59 @@ func TestTypingOnlyToViewers(t *testing.T) {
 	}
 }
 
+// Someone who leaves a channel hears no more typing there, though the app
+// still shows it.
+func TestNoTypingAfterLeaving(t *testing.T) {
+	t.Parallel()
+	srv, _ := newServer(t)
+	admin := setup(t, srv)
+	adminID := myID(t, srv, admin)
+	bob, bobID := join(t, srv, admin, "bob@example.com")
+	secret := createChannel(t, srv, admin, "secret", "private")
+	if code, _ := call(t, srv, "POST", "/api/channels/"+secret+"/members", admin, map[string]any{"user_id": bobID}); code != 204 {
+		t.Fatalf("add bob: %d", code)
+	}
+	adminWS, bobWS := dial(t, srv, admin), dial(t, srv, bob)
+
+	// frames of a socket run in order: the list answer means the view landed
+	sendFrame(t, bobWS, map[string]any{"type": "view", "channel_id": secret})
+	sendFrame(t, bobWS, map[string]any{"type": "presence_sub", "user_ids": []string{adminID}})
+	waitFor(t, bobWS, "presence_list")
+	if code, _ := call(t, srv, "POST", "/api/channels/"+secret+"/leave", bob, nil); code != 204 {
+		t.Fatalf("leave: %d", code)
+	}
+
+	// the lock comes after the typing on the same socket, so bob hears it after
+	sendFrame(t, adminWS, map[string]any{"type": "typing", "channel_id": secret})
+	sendFrame(t, adminWS, map[string]any{"type": "activity", "locked": true})
+	for {
+		e := next(t, bobWS)
+		if e["type"] == "typing" {
+			t.Fatalf("typing after leaving: %v", e)
+		}
+		if e["type"] == "presence" {
+			break
+		}
+	}
+}
+
+// A socket that sends more frames at once than its burst is closed.
+func TestFrameFloodCloses(t *testing.T) {
+	t.Parallel()
+	srv, _ := newServer(t)
+	admin := setup(t, srv)
+	c := dial(t, srv, admin)
+	for range 200 {
+		// the server may close mid flood; later writes fail, that is fine
+		if c.Write(context.Background(), websocket.MessageText, []byte(`{"type":"noop"}`)) != nil {
+			break
+		}
+	}
+	if got := closeCode(t, c); got != websocket.StatusPolicyViolation {
+		t.Fatalf("closed with %d, want %d", got, websocket.StatusPolicyViolation)
+	}
+}
+
 func TestNotifyRouting(t *testing.T) {
 	t.Parallel()
 	srv, db := newServer(t)
@@ -335,12 +388,12 @@ func TestPushToken(t *testing.T) {
 	old, fresh := phoneLogin(), phoneLogin() // the app logged in again on the same phone
 
 	for _, token := range []string{old, fresh} {
-		if code, _ := call(t, srv, "PUT", "/api/me/push-token", token, map[string]any{"token": "device-1"}); code != 204 {
+		if code, _ := call(t, srv, "PUT", "/api/me/push-token", token, map[string]any{"token": "de1ce1"}); code != 204 {
 			t.Fatalf("put: %d", code)
 		}
 	}
 	var n int
-	db.DB().QueryRowContext(t.Context(), "SELECT count(*) FROM sessions WHERE push_token = 'device-1'").Scan(&n)
+	db.DB().QueryRowContext(t.Context(), "SELECT count(*) FROM sessions WHERE push_token = 'de1ce1'").Scan(&n)
 	if n != 1 {
 		t.Fatalf("sessions with the token: %d", n)
 	}
@@ -349,11 +402,11 @@ func TestPushToken(t *testing.T) {
 	_, bobPhone := call(t, srv, "POST", "/api/login", "", map[string]any{
 		"email": "bob@example.com", "auth_key": authKey("bob password"), "device": map[string]string{"platform": "ios", "name": "iPhone"},
 	})
-	if code, _ := call(t, srv, "PUT", "/api/me/push-token", bobPhone["token"].(string), map[string]any{"token": "device-1"}); code != 204 {
+	if code, _ := call(t, srv, "PUT", "/api/me/push-token", bobPhone["token"].(string), map[string]any{"token": "de1ce1"}); code != 204 {
 		t.Fatalf("bob's put: %d", code)
 	}
 	var owner string
-	db.DB().QueryRowContext(t.Context(), "SELECT u.email FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.push_token = 'device-1'").Scan(&owner)
+	db.DB().QueryRowContext(t.Context(), "SELECT u.email FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.push_token = 'de1ce1'").Scan(&owner)
 	if owner != "bob@example.com" {
 		t.Fatalf("token owner: %q", owner)
 	}
@@ -385,7 +438,7 @@ func TestReadClearsPush(t *testing.T) {
 	_, login := call(t, srv, "POST", "/api/login", "", map[string]any{
 		"email": "bob@example.com", "auth_key": authKey("bob password"), "device": map[string]string{"platform": "ios", "name": "phone"},
 	})
-	call(t, srv, "PUT", "/api/me/push-token", login["token"].(string), map[string]any{"token": "bob-phone"})
+	call(t, srv, "PUT", "/api/me/push-token", login["token"].(string), map[string]any{"token": "b0bf0e"})
 	_, dm := call(t, srv, "POST", "/api/dms", admin, map[string]any{"user_ids": []string{bobID}})
 	dmID := dm["id"].(string)
 	_, me := call(t, srv, "GET", "/api/me", bob, nil)
@@ -414,7 +467,7 @@ func TestReadClearsPush(t *testing.T) {
 	call(t, srv, "POST", "/api/channels/"+dmID+"/read", bob, map[string]any{"seq": 3})
 	select {
 	case m := <-pushes:
-		if !m.Clear || m.Collapse != "c:"+uid+":"+dmID || m.Data["workspace"] != uid || m.Token != "bob-phone" || m.Badge != 0 {
+		if !m.Clear || m.Collapse != "c:"+uid+":"+dmID || m.Data["workspace"] != uid || m.Token != "b0bf0e" || m.Badge != 0 {
 			t.Fatalf("clear: %+v", m)
 		}
 	case <-time.After(5 * time.Second):
@@ -489,5 +542,76 @@ func TestEventsInRevOrder(t *testing.T) {
 			t.Fatalf("event after rev %v: %v", last, e)
 		}
 		last = rev
+	}
+}
+
+// closeCode reads until the server closes the socket and returns its close
+// code; events sent before the close are skipped. A socket that stays open fails.
+func closeCode(t *testing.T, c *websocket.Conn) websocket.StatusCode {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for {
+		if _, _, err := c.Read(ctx); err != nil {
+			if ctx.Err() != nil {
+				t.Fatal("the socket is still open")
+			}
+			return websocket.CloseStatus(err)
+		}
+	}
+}
+
+// A reset is for a lost or stolen password: every socket the account had open
+// closes with 4001, so whoever holds an old device hears nothing more.
+func TestResetClosesSockets(t *testing.T) {
+	t.Parallel()
+	srv, _ := newServer(t)
+	admin := setup(t, srv)
+	bob, bobID := join(t, srv, admin, "bob@example.com")
+	phone := logIn(t, srv, "bob@example.com", "bob password")
+	adminWS := dial(t, srv, admin)
+	old := []*websocket.Conn{dial(t, srv, bob), dial(t, srv, phone)}
+
+	code, out := call(t, srv, "POST", "/api/reset/"+resetLink(t, srv, admin, bobID), "", map[string]any{
+		"auth_key": authKey("new password"), "salt": testSalt, "key": testKey, "device": app})
+	if code != 200 {
+		t.Fatalf("reset: %d %v", code, out)
+	}
+	for i, c := range old {
+		if got := closeCode(t, c); got != 4001 {
+			t.Errorf("socket %d closed with %d, want 4001", i, got)
+		}
+	}
+	// nobody else is cut off: the admin hears of bob's new key
+	if e := waitFor(t, adminWS, "user.updated"); e["user"].(map[string]any)["id"] != bobID {
+		t.Fatalf("admin's event: %v", e)
+	}
+	// and the session the reset made connects
+	dial(t, srv, out["token"].(string))
+}
+
+// A new password ends the other devices: their sockets close with 4001, the
+// one that changed it stays connected.
+func TestPasswordChangeClosesOtherSockets(t *testing.T) {
+	t.Parallel()
+	srv, _ := newServer(t)
+	admin := setup(t, srv)
+	other := logIn(t, srv, "ada@example.com", "correct horse")
+	mine, theirs := dial(t, srv, admin), dial(t, srv, other)
+	_, keys := call(t, srv, "POST", "/api/me/keys", admin, map[string]any{"auth_key": authKey("correct horse")})
+	kid := keys["keys"].([]any)[0].(map[string]any)["kid"].(string)
+
+	if code, out := call(t, srv, "POST", "/api/me/password", admin, map[string]any{
+		"old_auth_key": authKey("correct horse"), "auth_key": authKey("new horse"), "salt": b64(16),
+		"locked": map[string]any{kid: b64(100)}}); code != 204 {
+		t.Fatalf("change: %d %v", code, out)
+	}
+	if got := closeCode(t, theirs); got != 4001 {
+		t.Fatalf("the other device's socket closed with %d, want 4001", got)
+	}
+	general := channels(t, srv, admin)["general"]["id"].(string)
+	sent := send(t, srv, admin, general, "still here")
+	if e := waitFor(t, mine, "message.new"); e["message"].(map[string]any)["id"] != sent["id"] {
+		t.Fatalf("my own socket: %v", e)
 	}
 }

@@ -72,6 +72,14 @@ func TestAuthKey(t *testing.T) {
 	}
 }
 
+// A password typed with combining marks is the same password.
+func TestAuthKeyNFC(t *testing.T) {
+	salt := bytes.Repeat([]byte{1}, saltLen)
+	if !bytes.Equal(AuthKey("\u00e7i\u00e7ek", salt), AuthKey("c\u0327ic\u0327ek", salt)) {
+		t.Fatal("composed and decomposed give different keys")
+	}
+}
+
 // testdata/credentials.json was made by Credentials; the web client opens its
 // locked keys, so both sides seal them the same way.
 func TestCredentials(t *testing.T) {

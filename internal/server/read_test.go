@@ -71,8 +71,8 @@ func TestReadAndCounts(t *testing.T) {
 	if _, _, th, thm := counts(); th != 1 || thm != 0 {
 		t.Fatalf("after reading the mention: threads %v, thread mentions %v", th, thm)
 	}
-	readThread("999999") // stops at the last reply
-	readThread(first)    // does not go back
+	readThread("9223372036854775807") // stops at the last reply
+	readThread(first)                 // does not go back
 	if _, _, th, _ := counts(); th != 0 {
 		t.Fatalf("after reading all: threads %v", th)
 	}

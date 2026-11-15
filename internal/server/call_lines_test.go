@@ -9,7 +9,7 @@ import (
 
 	"github.com/coder/websocket"
 
-	"github.com/budgiechat/budgiechat/internal/push"
+	"github.com/budgiechat/budgiechat/push"
 )
 
 // cursors returns last_seq and last_read_seq of a channel for this user.

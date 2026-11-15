@@ -1,0 +1,31 @@
+{
+  "object_kind": "note",
+  "event_type": "note",
+  "user": {
+    "id": 1,
+    "name": "Administrator",
+    "username": "root"
+  },
+  "project_id": 5,
+  "project": {
+    "id": 5,
+    "name": "Gitlab Test",
+    "web_url": "http://example.com/gitlab-org/gitlab-test",
+    "path_with_namespace": "gitlab-org/gitlab-test"
+  },
+  "object_attributes": {
+    "id": 1244,
+    "note": "This MR needs work.",
+    "noteable_type": "MergeRequest",
+    "action": "create",
+    "url": "http://example.com/gitlab-org/gitlab-test/merge_requests/1#note_1244"
+  },
+  "merge_request": {
+    "id": 7,
+    "target_branch": "markdown",
+    "source_branch": "master",
+    "title": "Tempora et eos debitis quae laborum et.",
+    "state": "opened",
+    "iid": 1
+  }
+}

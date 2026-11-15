@@ -10,7 +10,6 @@ import (
 
 	"github.com/budgiechat/budgiechat/internal/realtime"
 	"github.com/budgiechat/budgiechat/internal/testdb"
-	"github.com/budgiechat/budgiechat/model"
 	"github.com/budgiechat/budgiechat/pro"
 )
 
@@ -33,20 +32,16 @@ func (fakePro) Routes(pro.Host) map[string]http.HandlerFunc { return nil }
 
 func (fakePro) Focus(since, now time.Time) (bool, time.Time) { return true, now.Add(time.Minute) }
 
-func (fakePro) Check([]byte, int64, map[int64]int64) (string, []model.MessageKey, error) {
-	return "", nil, nil
-}
-
 func TestOnAndGrace(t *testing.T) {
 	ctx := context.Background()
 	db := testdb.New(t)
 	ws, _ := testdb.Seed(t, db)
 	w, _ := db.Workspaces().Get(ctx, ws)
 	end := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
-	db.Workspaces().SetLicense(ctx, ws, "ok|"+w.UID+"|encrypted_dms|"+end.Format(time.RFC3339))
+	db.Workspaces().SetLicense(ctx, ws, "ok|"+w.UID+"|focus_mode|"+end.Format(time.RFC3339))
 
 	// the open source build loads nothing
-	if s, err := Load(ctx, db, nil, nil); err != nil || s.Built() || s.On(ws, "encrypted_dms") || s.Info(ws) != nil {
+	if s, err := Load(ctx, db, nil, nil); err != nil || s.Built() || s.On(ws, "focus_mode") || s.Info(ws) != nil {
 		t.Fatalf("without pro: %v", err)
 	}
 	s, err := Load(ctx, db, fakePro{}, realtime.NewHub(nil, nil))
@@ -58,10 +53,10 @@ func TestOnAndGrace(t *testing.T) {
 		feature string
 		on      bool
 	}{
-		{end.Add(-time.Hour), "encrypted_dms", true},
+		{end.Add(-time.Hour), "focus_mode", true},
 		{end.Add(-time.Hour), "sso", false},
-		{end.Add(Grace - time.Minute), "encrypted_dms", true},
-		{end.Add(Grace), "encrypted_dms", false},
+		{end.Add(Grace - time.Minute), "focus_mode", true},
+		{end.Add(Grace), "focus_mode", false},
 	} {
 		s.now = func() time.Time { return tt.now }
 		if got := s.On(ws, tt.feature); got != tt.on {

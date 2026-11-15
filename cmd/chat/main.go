@@ -24,19 +24,20 @@ import (
 	"golang.org/x/crypto/acme/autocert"
 
 	"github.com/budgiechat/budgiechat/internal/auth"
+	"github.com/budgiechat/budgiechat/internal/buildinfo"
 	"github.com/budgiechat/budgiechat/internal/call"
 	"github.com/budgiechat/budgiechat/internal/file"
 	"github.com/budgiechat/budgiechat/internal/httpx"
 	"github.com/budgiechat/budgiechat/internal/license"
 	"github.com/budgiechat/budgiechat/internal/message"
 	"github.com/budgiechat/budgiechat/internal/notify"
-	"github.com/budgiechat/budgiechat/internal/push"
 	"github.com/budgiechat/budgiechat/internal/realtime"
 	"github.com/budgiechat/budgiechat/internal/server"
 	"github.com/budgiechat/budgiechat/internal/settings"
 	"github.com/budgiechat/budgiechat/internal/store/sqlite"
 	"github.com/budgiechat/budgiechat/internal/user"
 	"github.com/budgiechat/budgiechat/pro"
+	"github.com/budgiechat/budgiechat/push"
 	"github.com/budgiechat/budgiechat/store"
 )
 
@@ -66,7 +67,12 @@ func command(ctx context.Context, in io.Reader, out io.Writer, args []string) er
 	case len(args) == 1 && args[0] == "upgrade":
 		return upgrade(ctx, out)
 	case len(args) == 1 && args[0] == "version":
-		_, err := fmt.Fprintln(out, version)
+		// a release is its number; a dev build also says its commit
+		v := version
+		if rev := buildinfo.Revision(); v == "dev" && rev != "" {
+			v += " " + rev
+		}
+		_, err := fmt.Fprintln(out, v)
 		return err
 	case len(args) == 2 && args[0] == "reset-link":
 		return resetLink(ctx, out, args[1])
@@ -105,7 +111,7 @@ func startCalls(hub *realtime.Hub, db store.Store, listen []string) *call.Manage
 		cfg.PublicIPs = strings.Split(ips, ",")
 	}
 	calls, err := call.New(cfg, call.Deps{Hub: hub,
-		Access: func(ctx context.Context, ws, channel, user int64, write bool) bool {
+		Access: func(ctx context.Context, ws, channel, user int64, write bool) (bool, error) {
 			return hub.Access(ctx, ws, channel, user, write)
 		},
 		Members: db.Channels().MemberIDs})
@@ -217,10 +223,6 @@ func run() error {
 	bg.Go(func() { repeat(ctx, 24*time.Hour, "optimize db", db.Optimize) })
 	bg.Go(func() { repeat(ctx, 2*time.Second, "wal checkpoint", db.Checkpoint) })
 	disk := file.Disk{Dir: filepath.Join(dataDir, "files")}
-	// after a restore, ids already on disk must not be handed out again; before the first upload
-	if err := file.SkipUsedIDs(ctx, db, disk); err != nil {
-		return err
-	}
 	bg.Go(func() {
 		repeat(ctx, time.Hour, "file cleanup", func(ctx context.Context) error {
 			return file.Cleanup(ctx, db, file.Stores{Disk: disk, Settings: st})
@@ -237,6 +239,12 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	if _, relay := sender.(*push.Relay); relay {
+		if err := warnNoRelayKey(ctx, db, st); err != nil {
+			return err
+		}
+	}
+	relayKey := func(ws int64) string { return settings.Get[string](st, ws, "push.relay_key") }
 	hub := realtime.NewHub(a.Seen, func(ws int64) time.Duration {
 		return time.Duration(settings.Get[int](st, ws, "notify.away_after_s")) * time.Second
 	})
@@ -249,7 +257,7 @@ func run() error {
 			return out
 		},
 		func(ws int64, key string) int { return settings.Get[int](st, ws, key) },
-		notify.Deliverer{Store: db, Sender: sender}.Send)
+		notify.Deliverer{Store: db, Sender: sender, RelayKey: relayKey}.Send)
 
 	// pro.Get is nil unless this binary was built with the pro tag
 	lic, err := license.Load(ctx, auth.Guard(db), pro.Get(), hub)
@@ -312,6 +320,9 @@ func run() error {
 		go func() { errc <- srv.ListenAndServe() }()
 	}
 	slog.Info("listening", "addr", srv.Addr, "tls_domain", domain)
+	if plainHTTPWarning(listen, domain, os.Getenv("TRUSTED_PROXIES")) {
+		slog.Warn("plain http on a non-loopback address: passwords and session cookies go unencrypted; set TLS_DOMAIN or put a TLS proxy in front and set TRUSTED_PROXIES", "addr", listen)
+	}
 	// profiles on their own port, only when PPROF_ADDR is set and is a loopback address
 	if addr := env("PPROF_ADDR", ""); addr != "" && !loopback(addr) {
 		slog.Warn("pprof not started, PPROF_ADDR must be a loopback address like 127.0.0.1:6060", "addr", addr)
@@ -348,15 +359,25 @@ func pushSender(ctx context.Context) (push.Sender, error) {
 	case "direct":
 		return push.DirectFromEnv(ctx)
 	case "relay":
-		// no key: each workspace proves itself with its own relay secret from the database
-		url := os.Getenv("PUSH_RELAY_URL")
-		if url == "" {
-			return nil, errors.New("PUSH_MODE=relay needs PUSH_RELAY_URL")
-		}
-		return &push.Relay{URL: url, Client: &http.Client{Timeout: 10 * time.Second}}, nil
+		// each workspace has its own key in the settings and its own secret in the database
+		return push.NewRelay(os.Getenv("PUSH_RELAY_URL"))
 	default:
 		return nil, fmt.Errorf("PUSH_MODE %q is not supported", mode)
 	}
+}
+
+// warnNoRelayKey says at start which workspaces will not send pushes.
+func warnNoRelayKey(ctx context.Context, db store.Store, st *settings.Store) error {
+	ids, err := db.Workspaces().IDs(ctx)
+	if err != nil {
+		return err
+	}
+	for _, ws := range ids {
+		if settings.Get[string](st, ws, "push.relay_key") == "" {
+			slog.Warn("PUSH_MODE=relay with no relay key, this workspace sends no pushes: add the key from Budgie Cloud in the admin settings", "workspace", ws)
+		}
+	}
+	return nil
 }
 
 // repeat runs job now and then every d until ctx ends. Errors are logged.
@@ -396,6 +417,16 @@ func repeat(ctx context.Context, d time.Duration, name string, job func(context.
 		case <-t.C:
 		}
 	}
+}
+
+// plainHTTPWarning says the server takes plain http from other machines:
+// no TLS of its own and no proxy in front that would do it.
+func plainHTTPWarning(listen, domain, proxies string) bool {
+	if domain != "" || proxies != "" {
+		return false
+	}
+	host, _, _ := net.SplitHostPort(listen)
+	return !loopback(listen) && host != "localhost"
 }
 
 // loopback tells if addr is reachable only from this machine; ":6060" listens on every interface

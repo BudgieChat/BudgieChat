@@ -13,12 +13,12 @@ import (
 	"github.com/budgiechat/budgiechat/internal/license"
 	"github.com/budgiechat/budgiechat/internal/message"
 	"github.com/budgiechat/budgiechat/internal/notify"
-	"github.com/budgiechat/budgiechat/internal/push"
 	"github.com/budgiechat/budgiechat/internal/realtime"
 	"github.com/budgiechat/budgiechat/internal/settings"
 	"github.com/budgiechat/budgiechat/internal/user"
 	"github.com/budgiechat/budgiechat/internal/webui"
 	"github.com/budgiechat/budgiechat/pro"
+	"github.com/budgiechat/budgiechat/push"
 	"github.com/budgiechat/budgiechat/store"
 )
 
@@ -45,13 +45,11 @@ func New(d Deps) http.Handler {
 	// write transactions of handlers check the session again
 	db, st, a, hub := auth.Guard(d.Store), d.Settings, d.Auth, d.Hub
 	files := file.Stores{Disk: d.Disk, Settings: st}
-	hub.Access = func(ctx context.Context, ws, channelID, userID int64, write bool) bool {
-		check := db.Channels().CanRead
+	hub.Access = func(ctx context.Context, ws, channelID, userID int64, write bool) (bool, error) {
 		if write {
-			check = db.Channels().CanWrite
+			return db.Channels().CanWrite(ctx, ws, channelID, userID)
 		}
-		ok, err := check(ctx, ws, channelID, userID)
-		return err == nil && ok
+		return db.Channels().CanRead(ctx, ws, channelID, userID)
 	}
 	hub.Recheck = a.Check
 	if d.Calls != nil {
@@ -63,7 +61,7 @@ func New(d Deps) http.Handler {
 	}
 	users := user.NewHandler(db, st, hub, files, lic, d.SetupCode)
 	channels := channel.NewHandler(db, st, hub)
-	deliver := notify.Deliverer{Store: db, Sender: d.Push}
+	deliver := notify.Deliverer{Store: db, Sender: d.Push, RelayKey: func(ws int64) string { return settings.Get[string](st, ws, "push.relay_key") }}
 	messages := message.NewHandler(db, st, hub, files, deliver, lic)
 	if d.Calls != nil {
 		d.Calls.Lines = messages
@@ -76,6 +74,7 @@ func New(d Deps) http.Handler {
 	}
 	uploads := file.NewHandler(db, st, files)
 	writes := newWriteLimit(st)
+	reads := newReadLimit()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -96,37 +95,37 @@ func New(d Deps) http.Handler {
 	mux.HandleFunc("POST /api/invites/{token}/accept", users.AcceptInvite)
 
 	mux.Handle("GET /api/me", a.Require(users.Me))
-	mux.Handle("PATCH /api/me", a.Require(users.PatchMe))
-	mux.Handle("PUT /api/me/push-token", a.Require(users.PutPushToken))
+	mux.Handle("PATCH /api/me", a.Require(writes.wrap(users.PatchMe)))
+	mux.Handle("PUT /api/me/push-token", a.Require(writes.wrap(users.PutPushToken)))
 	mux.Handle("POST /api/me/keys", a.Require(users.MyKeys))
 	mux.Handle("PUT /api/me/keys/{kid}", a.Require(users.LockKey))
 	mux.Handle("GET /api/me/pins", a.Require(users.Pins))
-	mux.Handle("PUT /api/me/pins", a.Require(users.PutPins))
+	mux.Handle("PUT /api/me/pins", a.Require(writes.wrap(users.PutPins)))
 	mux.Handle("GET /api/users/{id}/keys", a.Require(users.UserKeys))
 	mux.Handle("POST /api/me/password", a.Require(users.ChangePassword))
-	mux.Handle("PUT /api/me/avatar", a.Require(users.PutAvatar))
-	mux.Handle("DELETE /api/me/avatar", a.Require(users.DeleteAvatar))
+	mux.Handle("PUT /api/me/avatar", a.Require(writes.wrap(users.PutAvatar)))
+	mux.Handle("DELETE /api/me/avatar", a.Require(writes.wrap(users.DeleteAvatar)))
 	mux.Handle("GET /api/users", a.Require(users.List))
 	mux.Handle("POST /api/users/{id}/reset-link", a.RequireAdmin(users.CreateResetLink))
 	mux.Handle("POST /api/users/{id}/deactivate", a.RequireAdmin(users.Deactivate))
 
 	mux.Handle("GET /api/channels", a.Require(channels.List))
 	mux.Handle("GET /api/channels/browse", a.Require(channels.Browse))
-	mux.Handle("POST /api/channels", a.Require(channels.Create))
-	mux.Handle("POST /api/channels/{id}/join", a.Require(channels.Join))
-	mux.Handle("POST /api/channels/{id}/leave", a.Require(channels.Leave))
+	mux.Handle("POST /api/channels", a.Require(writes.wrap(channels.Create)))
+	mux.Handle("POST /api/channels/{id}/join", a.Require(writes.wrap(channels.Join)))
+	mux.Handle("POST /api/channels/{id}/leave", a.Require(writes.wrap(channels.Leave)))
 	mux.Handle("GET /api/channels/{id}/members", a.Require(channels.Members))
-	mux.Handle("POST /api/channels/{id}/members", a.Require(channels.AddMember))
+	mux.Handle("POST /api/channels/{id}/members", a.Require(writes.wrap(channels.AddMember)))
 	mux.Handle("DELETE /api/channels/{id}/members/{user_id}", a.Require(channels.RemoveMember))
-	mux.Handle("PATCH /api/channels/{id}/prefs", a.Require(channels.Prefs))
-	mux.Handle("POST /api/dms", a.Require(channels.OpenDM))
+	mux.Handle("PATCH /api/channels/{id}/prefs", a.Require(reads.wrap(channels.Prefs)))
+	mux.Handle("POST /api/dms", a.Require(writes.wrap(channels.OpenDM)))
 
 	mux.Handle("GET /api/channels/{id}/messages", a.Require(messages.List))
 	mux.Handle("POST /api/channels/{id}/messages", a.Require(writes.wrap(messages.Send)))
 	mux.Handle("GET /api/messages/{id}", a.Require(messages.Get))
 	mux.Handle("GET /api/messages/{id}/replies", a.Require(messages.Replies))
-	mux.Handle("POST /api/channels/{id}/read", a.Require(messages.ReadChannel))
-	mux.Handle("POST /api/threads/{root_id}/read", a.Require(messages.ReadThread))
+	mux.Handle("POST /api/channels/{id}/read", a.Require(reads.wrap(messages.ReadChannel)))
+	mux.Handle("POST /api/threads/{root_id}/read", a.Require(reads.wrap(messages.ReadThread)))
 	mux.Handle("GET /api/sync", a.Require(messages.Sync))
 	mux.Handle("GET /api/search", a.Require(messages.Search))
 
@@ -140,6 +139,11 @@ func New(d Deps) http.Handler {
 	mux.Handle("GET /api/reminders", a.Require(messages.ListReminders))
 	mux.Handle("POST /api/reminders/{id}/done", a.Require(writes.wrap(messages.DoneReminder)))
 	mux.Handle("DELETE /api/reminders/{id}", a.Require(writes.wrap(messages.DeleteReminder)))
+	mux.Handle("POST /api/dms/{id}/key-requests", a.Require(writes.wrap(messages.AskKeys)))
+	mux.Handle("GET /api/key-requests", a.Require(messages.KeyRequests))
+	mux.Handle("GET /api/dms/{id}/missing-keys", a.Require(messages.MissingKeys))
+	mux.Handle("POST /api/dms/{id}/message-keys", a.Require(writes.wrap(messages.GiveKeys)))
+	mux.Handle("DELETE /api/dms/{id}/key-requests/{user_id}", a.Require(writes.wrap(messages.CloseKeyRequest)))
 
 	// unknown api paths are 404; every other path is the web client
 	mux.Handle("GET /api/", apiMiss(mux))
@@ -147,10 +151,20 @@ func New(d Deps) http.Handler {
 
 	mux.Handle("GET /api/admin/settings", a.RequireAdmin(st.HandleList))
 	mux.Handle("PATCH /api/admin/settings", a.RequireAdmin(st.HandlePatch))
+	mux.Handle("GET /api/admin/push", a.RequireAdmin(pushStatus(db, st, d.Push)))
 	mux.Handle("PUT /api/admin/license", a.RequireAdmin(lic.HandlePut))
 	mux.Handle("POST /api/admin/mail/test", a.RequireAdmin(writes.wrap(users.TestMail)))
 	mux.Handle("GET /api/admin/storage", a.RequireAdmin(uploads.Storage))
 	mux.Handle("POST /api/admin/storage/test", a.RequireAdmin(writes.wrap(uploads.TestStorage)))
+
+	hooks := &webhooks{db: db, hub: hub, msgs: messages, limit: newHookLimit(st)}
+	mux.Handle("GET /api/admin/webhooks", a.RequireAdmin(hooks.list))
+	mux.Handle("POST /api/admin/webhooks", a.RequireAdmin(writes.wrap(hooks.create)))
+	mux.Handle("POST /api/admin/webhooks/{id}/token", a.RequireAdmin(writes.wrap(hooks.token)))
+	mux.Handle("DELETE /api/admin/webhooks/{id}", a.RequireAdmin(hooks.delete))
+	// no session and no Origin: senders are servers, the token in the url is the key
+	mux.HandleFunc("POST /hooks/{token}", hooks.receive)
+	mux.HandleFunc("POST /hooks/{token}/{kind}", hooks.receive)
 
 	// the Pro module's own endpoints, when the build has it
 	if p := lic.Pro(); p != nil {
@@ -177,8 +191,14 @@ func New(d Deps) http.Handler {
 func apiErrors(mux *http.ServeMux) http.Handler {
 	miss := apiMiss(mux)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if _, pattern := mux.Handler(r); pattern == "" && strings.HasPrefix(r.URL.Path, "/api/") {
+		_, pattern := mux.Handler(r)
+		if pattern == "" && strings.HasPrefix(r.URL.Path, "/api/") {
 			miss.ServeHTTP(w, r)
+			return
+		}
+		// under /hooks/ only the two POST routes exist, the web ui is not there
+		if strings.HasPrefix(r.URL.Path, "/hooks/") && !strings.HasPrefix(pattern, "POST /hooks/") {
+			httpx.NotFound(w)
 			return
 		}
 		mux.ServeHTTP(w, r)

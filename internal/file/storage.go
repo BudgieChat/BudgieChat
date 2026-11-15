@@ -25,8 +25,9 @@ type Storage interface {
 	// Open reads a stored file; fs.ErrNotExist when it is not there.
 	Open(ctx context.Context, key string) (io.ReadCloser, error)
 	// Serve writes a stored file to w, with Range. The caller sets the content
-	// headers. fs.ErrNotExist, before anything is written, when it is not there.
-	Serve(w http.ResponseWriter, r *http.Request, key string, modtime time.Time) error
+	// headers. fs.ErrNotExist, before anything is written, when it is not there
+	// or (on disk) its size is not size.
+	Serve(w http.ResponseWriter, r *http.Request, key string, size int64, modtime time.Time) error
 	// Delete removes a stored file; a missing one is fine.
 	Delete(ctx context.Context, key string) error
 }
@@ -66,15 +67,20 @@ func (s Stores) New(ws int64) (string, Storage, error) {
 	return name, st, err
 }
 
+var removeTimeout = 30 * time.Second // tests shorten it
+
 // Remove deletes the bytes of freed files, after the commit that freed them,
 // and any tmp file of their ids. Failures are logged: the row is gone already.
+// Each delete gets removeTimeout, so a dead s3 cannot hang a request or the cleanup.
 func (s Stores) Remove(ctx context.Context, files ...model.StoredFile) {
 	ctx = context.WithoutCancel(ctx)
 	for _, f := range files {
 		s.Disk.removeTmp(f.ID)
 		st, err := s.For(f.WS, f.Storage)
 		if err == nil && f.Key != "" {
+			ctx, cancel := context.WithTimeout(ctx, removeTimeout)
 			err = st.Delete(ctx, f.Key)
+			cancel()
 		}
 		if err != nil {
 			slog.Warn("file not removed", "id", f.ID, "storage", f.Storage, "err", err)

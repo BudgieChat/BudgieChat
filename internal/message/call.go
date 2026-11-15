@@ -53,7 +53,7 @@ func (h *Handler) WriteCall(ctx context.Context, ws, channel int64, line model.C
 			return err
 		})
 		if err == nil {
-			h.publish(ctx, ws, "message.new", rev, m.ID, to)
+			h.publish(ctx, "message.new", rev, m.ID, to)
 		}
 	})
 	return err

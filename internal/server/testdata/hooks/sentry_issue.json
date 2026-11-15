@@ -1,0 +1,34 @@
+{
+  "action": "created",
+  "installation": {
+    "uuid": "24b397fc-a86e-43ef-9297-949e21b82480"
+  },
+  "data": {
+    "issue": {
+      "url": "https://sentry.io/api/0/organizations/example-org/issues/1234567890/",
+      "web_url": "https://example-org.sentry.io/issues/1234567890/",
+      "project_url": "https://example-org.sentry.io/issues/?project=4509877862268928",
+      "id": "1234567890",
+      "shortId": "PYTHON-Y",
+      "title": "Error generated with event_id: 495d375a-1df6-45c0-9890-34dae8e1b6a4(Priority: HIGH)",
+      "culprit": "test-transaction-0-41e49cd3-7252-441f-8d27-63a9ad697b0a",
+      "permalink": "https://example-org.sentry.io/issues/1234567890/",
+      "level": "fatal",
+      "status": "unresolved",
+      "substatus": "new",
+      "platform": "javascript",
+      "project": {
+        "name": "python",
+        "slug": "python"
+      },
+      "issueType": "error",
+      "issueCategory": "error",
+      "count": "3"
+    }
+  },
+  "actor": {
+    "type": "application",
+    "id": "example-app",
+    "name": "Example App"
+  }
+}

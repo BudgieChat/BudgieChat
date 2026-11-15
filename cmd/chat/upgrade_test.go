@@ -7,6 +7,8 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -166,5 +168,42 @@ func TestBinaryName(t *testing.T) {
 		if got != want || (want == "") != (err != nil) {
 			t.Errorf("binaryName%v = %q, %v", in, got, err)
 		}
+	}
+}
+
+// the open release has no Pro module: putting it over a Pro build turns focus mode off
+func TestUpgradeRefusesProBuildWithoutItsURL(t *testing.T) {
+	old := proRevision
+	t.Cleanup(func() { proRevision = old })
+	proRevision = "abc123"
+	t.Setenv("BUDGIE_URL", "")
+	err := upgrade(context.Background(), io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "Pro build") || !strings.Contains(err.Error(), "BUDGIE_URL") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+// a binary that dies on start (a failed migration) must not be reported as restarted
+func TestRestartChecksTheServiceStaysUp(t *testing.T) {
+	old, oldWait := systemctl, restartWait
+	t.Cleanup(func() { systemctl, restartWait = old, oldWait })
+	restartWait = 0
+	var calls []string
+	active := false
+	systemctl = func(_ context.Context, _ io.Writer, args ...string) error {
+		calls = append(calls, strings.Join(args, " "))
+		if args[0] == "is-active" && !active {
+			return errors.New("exit status 3")
+		}
+		return nil
+	}
+	var out strings.Builder
+	if err := restart(context.Background(), &out); err == nil || strings.Contains(out.String(), "restarted") {
+		t.Fatalf("dead service: err %v, out %q, calls %v", err, out.String(), calls)
+	}
+	active = true
+	out.Reset()
+	if err := restart(context.Background(), &out); err != nil || !strings.Contains(out.String(), "restarted") {
+		t.Fatalf("live service: err %v, out %q", err, out.String())
 	}
 }

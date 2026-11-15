@@ -29,7 +29,7 @@ type Worker struct {
 	setting func(ws int64, key string) int // a notify.* setting
 	send    func(ctx context.Context, p Push)
 
-	// Reminders rides the same tick; nil for none. Set it before Run.
+	// Reminders fire every second next to the pushes; nil for none. Set it before Run.
 	Reminders Reminders
 	// Focus is the workspace's focus rule, nil when focus mode is off there.
 	// Publish and Digest tell the user how many notifications a quiet focus
@@ -51,16 +51,18 @@ func NewWorker(st store.Store, now func() time.Time, devices func(user int64) []
 }
 
 // Run looks for due jobs and reminders every second until ctx ends, and drops old ones every minute.
+// Reminders tick on their own goroutine: a push send can hang for minutes when the relay is down.
 // ponytail: no poke on insert; run_at is at least now + debounce, so the tick is soon enough
 func (w *Worker) Run(ctx context.Context) {
-	t := time.NewTicker(time.Second)
-	defer t.Stop()
-	for n := 0; ; n++ {
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-		}
+	if w.Reminders != nil {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			every(ctx, func(n int) { w.reminders(ctx, n) })
+		}()
+		defer func() { <-done }()
+	}
+	every(ctx, func(n int) {
 		for {
 			done, err := w.Once(ctx)
 			if err != nil {
@@ -70,20 +72,42 @@ func (w *Worker) Run(ctx context.Context) {
 				break
 			}
 		}
-		if w.Reminders != nil {
-			if err := w.Reminders.FireDue(ctx); err != nil {
-				slog.Warn("reminders failed", "err", err)
-			}
-		}
 		if n%60 == 0 {
 			if err := w.dropOld(ctx); err != nil {
 				slog.Warn("dropping old jobs failed", "err", err)
 			}
-			if w.Reminders != nil {
-				if err := w.Reminders.DropOldReminders(ctx); err != nil {
-					slog.Warn("dropping old reminders failed", "err", err)
-				}
-			}
+		}
+	})
+}
+
+// every calls f each second with a tick count until ctx ends.
+func every(ctx context.Context, f func(n int)) {
+	t := time.NewTicker(time.Second)
+	defer t.Stop()
+	for n := 0; ; n++ {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		f(n)
+	}
+}
+
+// reminders fires due reminders and drops old ones every minute. A panic is
+// logged and the next tick goes on: main's restart guard does not see this goroutine.
+func (w *Worker) reminders(ctx context.Context, n int) {
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("reminders panicked", "err", r)
+		}
+	}()
+	if err := w.Reminders.FireDue(ctx); err != nil {
+		slog.Warn("reminders failed", "err", err)
+	}
+	if n%60 == 0 {
+		if err := w.Reminders.DropOldReminders(ctx); err != nil {
+			slog.Warn("dropping old reminders failed", "err", err)
 		}
 	}
 }

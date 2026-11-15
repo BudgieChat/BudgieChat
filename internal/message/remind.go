@@ -228,7 +228,7 @@ func reminderText(ctx context.Context, st store.Store, r model.DueReminder) (str
 	}
 	from := "you"
 	if m.UserID != r.UserID {
-		names, err := st.Users().Names(ctx, []int64{m.UserID})
+		names, err := st.Users().Names(ctx, r.WS, []int64{m.UserID})
 		if err != nil {
 			return "", 0, err
 		}
@@ -245,6 +245,7 @@ func reminderText(ctx context.Context, st store.Store, r model.DueReminder) (str
 }
 
 // reminderClientID is a uuid made from the reminder id, the same every time.
+// The id's top 16 bits go in the second group, the low 48 in the last one.
 func reminderClientID(id int64) string {
-	return fmt.Sprintf("00000000-0000-4000-8000-%012x", id)
+	return fmt.Sprintf("00000000-%04x-4000-8000-%012x", uint64(id)>>48, uint64(id)&(1<<48-1))
 }

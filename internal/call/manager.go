@@ -31,11 +31,11 @@ import (
 )
 
 const (
-	maxPeers     = 25
-	audioSlots   = 3              // voices one listener hears at a time
-	activeVoices = audioSlots + 1 // one more, so a speaker still hears three others
-	audioClock   = 48000
-	videoClock   = 90000
+	maxPeers    = 25
+	audioSlots  = maxPeers - 1 // a slot for everyone else, so no speaker goes unheard
+	quietVoices = 4            // the quiet still forwarded, so a small call never loses the first syllable
+	audioClock  = 48000
+	videoClock  = 90000
 
 	speakHold     = 1500 * time.Millisecond // a voice keeps its place this long after its last word
 	speakingShown = 800 * time.Millisecond  // clients show someone as speaking this long
@@ -549,7 +549,7 @@ func (m *Manager) removeLocked(p *peer, reason string, fx *effects) {
 
 // rebuildLocked works out who hears whom and publishes the new table.
 func (m *Manager) rebuildLocked(r *room, now time.Time) {
-	r.active = pickActive(r.active, m.candidatesLocked(r), now, activeVoices, speakHold)
+	r.active = pickActive(r.active, m.candidatesLocked(r), now, quietVoices, speakHold)
 	rt := &routes{audio: map[*peer][]out{}, sharer: r.sharer}
 	for _, l := range r.peers {
 		l.assign = assignSlots(l.assign, r.active, l.user)
@@ -657,7 +657,7 @@ func (m *Manager) tickRoomLocked(r *room, now time.Time, fx *effects) {
 	if len(r.peers) == 0 {
 		return
 	}
-	if next := pickActive(r.active, m.candidatesLocked(r), now, activeVoices, speakHold); !slices.Equal(next, r.active) {
+	if next := pickActive(r.active, m.candidatesLocked(r), now, quietVoices, speakHold); !slices.Equal(next, r.active) {
 		m.rebuildLocked(r, now)
 	}
 	slices.Sort(speaking)

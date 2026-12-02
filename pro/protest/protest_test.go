@@ -1,9 +1,9 @@
 package protest
 
 import (
+	"io/fs"
 	"net/http"
 	"testing"
-	"time"
 
 	"github.com/budgiechat/budgiechat/pro"
 )
@@ -11,9 +11,10 @@ import (
 // noPro is a module with no routes, enough for the setup.
 type noPro struct{}
 
-func (noPro) Verify([]byte, string) (pro.License, error)   { return pro.License{}, nil }
-func (noPro) Focus(time.Time, time.Time) (bool, time.Time) { return false, time.Time{} }
-func (noPro) Routes(pro.Host) map[string]http.HandlerFunc  { return nil }
+func (noPro) Verify([]byte, string) (pro.License, error)  { return pro.License{}, nil }
+func (noPro) DNDModes() map[string]pro.DNDMode            { return nil }
+func (noPro) Routes(pro.Host) map[string]http.HandlerFunc { return nil }
+func (noPro) Migrations() fs.FS                           { return nil }
 
 // the Pro module's tests live in another repo; this keeps a broken setup here
 // (a reserved nick, a changed route) from showing up only at release

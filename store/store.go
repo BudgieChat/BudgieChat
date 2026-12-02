@@ -5,6 +5,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"time"
 
@@ -17,8 +18,18 @@ var (
 	ErrQuota    = errors.New("quota exceeded")
 )
 
+// Querier runs SQL of the store's own dialect.
+type Querier interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
 // reaction limits, so one member cannot grow a message for everyone
 const MaxOwnReactions, MaxEmojis = 20, 50
+
+// MaxPins per channel keeps its pinned list one short read
+const MaxPins = 100
 
 // Store is the whole database. Methods outside Tx run on their own and see
 // every committed write.
@@ -34,6 +45,11 @@ type Store interface {
 	Notify() NotifyStore
 	Keys() KeyStore
 	Reminders() ReminderStore
+
+	// SQL is for the Pro module's own pro_ tables, which the store does not know;
+	// it reads the other tables, never writes them. Write inside Tx: outside, a
+	// write skips the session check.
+	SQL() Querier
 
 	// Tx runs f in one write transaction: commit when f returns nil, rollback
 	// otherwise. Inside f use tx only. Write transactions run one at a time,
@@ -210,8 +226,11 @@ type ChannelStore interface {
 	// Hook is ErrNotFound for an unknown token hash.
 	Hook(ctx context.Context, tokenHash []byte) (model.Webhook, error)
 	Hooks(ctx context.Context, ws int64) ([]model.Webhook, error)
-	// SetHookToken and DeleteHook are ErrNotFound when the webhook is not in the workspace.
+	// SetHookToken, UpdateHook and DeleteHook are ErrNotFound when the webhook is not in the workspace.
 	SetHookToken(ctx context.Context, ws, id int64, tokenHash []byte) error
+	// UpdateHook sets the channel, the secret and the name; the name is the bot user's,
+	// so old messages show it too.
+	UpdateHook(ctx context.Context, ws, id, channelID int64, name string, secret *string) error
 	// DeleteHook keeps the bot user, so old messages keep their name.
 	DeleteHook(ctx context.Context, ws, id int64) error
 }
@@ -232,9 +251,9 @@ type MessageStore interface {
 	// sent this client id.
 	InsertTop(ctx context.Context, ws, channelID, userID int64, clientID, body string) (model.Message, error)
 	// InsertCall writes a call's line with an empty body and a client id of its own.
-	// It moves the read cursor of members who had read everything, except for those
-	// who were called when it is missed.
-	InsertCall(ctx context.Context, ws, channelID, userID int64, call string, missed bool) (model.Message, error)
+	// It moves the read cursor of members who had read everything; an unread line
+	// (started, or missed) moves only the writer's.
+	InsertCall(ctx context.Context, ws, channelID, userID int64, call string, unread bool) (model.Message, error)
 	InsertReply(ctx context.Context, ws, channelID, rootID, userID int64, clientID, body string) (model.Message, error)
 	// AddMentions writes a row for each mentioned member, never the writer;
 	// everyone is <!channel>.
@@ -256,7 +275,7 @@ type MessageStore interface {
 	// SetE2E makes a message encrypted: its envelope and every member's copy of
 	// its key, which replace the ones it had. Its dm stays encrypted from now on.
 	SetE2E(ctx context.Context, id int64, env string, keys []model.MessageKey) error
-	// Delete empties the message and drops its mentions and reactions. Its push
+	// Delete empties the message and drops its mentions, reactions and pin. Its push
 	// jobs move to the message before it when they counted more, else they go.
 	// It returns false when it was already deleted.
 	Delete(ctx context.Context, id int64) (bool, error)
@@ -264,6 +283,11 @@ type MessageStore interface {
 	// React is ErrQuota past MaxOwnReactions per user or MaxEmojis different emoji per message.
 	React(ctx context.Context, id, userID int64, emoji string) (bool, error)
 	Unreact(ctx context.Context, id, userID int64, emoji string) (bool, error)
+	// Pin and Unpin return false when nothing changed; Pin is ErrQuota past MaxPins in the channel.
+	Pin(ctx context.Context, id, userID int64) (bool, error)
+	Unpin(ctx context.Context, id int64) (bool, error)
+	// Pinned is the channel's pinned messages, the last pinned first.
+	Pinned(ctx context.Context, channelID int64) ([]model.Message, error)
 	// ReadChannel moves the read cursor forward, never past last_seq, and closes
 	// the push jobs it covers. pushed: one of them was on a phone already.
 	// ErrNotFound when the user is not a member.
@@ -338,9 +362,9 @@ type NotifyStore interface {
 	// Recipients loads the members of a message's channel, all or only some
 	// (only != nil). dm says if the channel is a dm.
 	Recipients(ctx context.Context, channelID, messageID, rootID int64, only []int64) (list []model.Recipient, dm bool, err error)
-	// UpsertJobs adds jobs. A new message moves an open job's message and count
-	// but not its time; a pushed job starts a new round with the new time. An
-	// urgent message makes the job urgent, not held, and brings its time closer;
+	// UpsertJobs adds jobs. A new message moves an open job's message and count,
+	// and its time only if the new one is sooner; a pushed job starts a new round
+	// with the new time. An urgent message makes the job urgent and not held;
 	// a held message then does not move the job's message.
 	UpsertJobs(ctx context.Context, jobs []model.Job) error
 	// Badge is unread dm messages plus unread mentions, without muted channels.
@@ -348,7 +372,7 @@ type NotifyStore interface {
 	Due(ctx context.Context, now time.Time, limit int) ([]model.DueJob, error)
 	Drop(ctx context.Context, k model.JobKey) error
 	Delay(ctx context.Context, k model.JobKey, runAt time.Time) error
-	// Hold delays a job and marks it held, for the digest at a focus break.
+	// Hold delays a job and marks it held, for the digest at a dnd mode's break.
 	Hold(ctx context.Context, k model.JobKey, runAt time.Time) error
 	// Release makes the user's held jobs due now; their dnd changed.
 	Release(ctx context.Context, userID int64, now time.Time) error
@@ -358,4 +382,7 @@ type NotifyStore interface {
 	DropForUser(ctx context.Context, userID int64) error
 	// DropPending drops the jobs of a channel that are not pushed yet.
 	DropPending(ctx context.Context, userID, channelID int64) error
+	// DropCallPending drops the jobs of a channel that are not pushed yet and wait
+	// on a call's started line: the call is over.
+	DropCallPending(ctx context.Context, channelID int64) error
 }

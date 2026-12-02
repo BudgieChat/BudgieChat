@@ -181,52 +181,55 @@ func TestALostSocketCountsFromWhenItWasLost(t *testing.T) {
 	}
 }
 
-func TestDMOfTwoWritesOneLineWhenTheLastOneLeaves(t *testing.T) {
+func TestDMOfTwoEndsWhenTheLastOneLeaves(t *testing.T) {
 	e, f := newLinesEnv(t)
 
 	// nobody answers
 	a, as := e.enter(1, dmOfTwo)
-	if f.count() != 0 {
-		t.Fatalf("a line at the start: %+v", f.last())
+	wantLines(t, f, 1)
+	if l := f.last(); l.Event != "started" || l.By != 1 {
+		t.Fatalf("started line: %+v", l)
 	}
 	e.leave(a, as)
-	wantLines(t, f, 1)
+	wantLines(t, f, 2)
 	checkEnded(t, f.last(), 1, 1, true)
 
 	// answered: the caller leaves and the call goes on with the other one
 	a, as = e.enter(1, dmOfTwo)
 	b, bs := e.enter(2, dmOfTwo)
+	wantLines(t, f, 3)
 	e.leave(a, as)
 	e.m.mu.Lock()
 	waiting := len(e.m.waiting)
 	e.m.mu.Unlock()
-	if waiting != 0 || f.count() != 1 {
+	if waiting != 0 || f.count() != 3 {
 		t.Fatalf("the call ended while someone is in: waiting %d, lines %d", waiting, f.count())
 	}
 	e.leave(b, bs)
-	wantLines(t, f, 2)
+	wantLines(t, f, 4)
 	checkEnded(t, f.last(), 1, 2, false)
 }
 
 func TestDMOfTwoWaitsWhenTheConnectionIsLost(t *testing.T) {
 	e, f := newLinesEnv(t)
 	e.enter(1, dmOfTwo)
+	wantLines(t, f, 1)
 	e.m.removePeer(e.peer(1), endFailed)
-	if f.count() != 0 {
-		t.Fatalf("a line at once: %+v", f.last())
+	if f.count() != 1 {
+		t.Fatalf("ended at once: %+v", f.last())
 	}
-	// back in time and answered: not a missed call and not two lines
+	// back in time and answered: not a missed call and not a second call
 	a, as := e.enter(1, dmOfTwo)
 	b, bs := e.enter(2, dmOfTwo)
 	e.leave(a, as)
 	e.leave(b, bs)
-	wantLines(t, f, 1)
+	wantLines(t, f, 2)
 	checkEnded(t, f.last(), 1, 2, false)
 
 	e.enter(1, dmOfTwo)
 	e.m.removePeer(e.peer(1), endFailed)
 	e.sinceEmpty(endGrace + time.Second)
-	wantLines(t, f, 2)
+	wantLines(t, f, 4)
 	checkEnded(t, f.last(), 1, 1, true)
 }
 
@@ -237,18 +240,22 @@ func TestCallBackInTheWaitIsTwoMissedCalls(t *testing.T) {
 	e.m.removePeer(e.peer(1), endFailed)
 	b, bs := e.enter(2, dmOfTwo)
 	e.leave(b, bs)
-	wantLines(t, f, 2)
+	wantLines(t, f, 4)
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	checkEnded(t, f.written[0], 1, 1, true)
-	checkEnded(t, f.written[1], 2, 1, true)
+	checkEnded(t, f.written[1], 1, 1, true)
+	if l := f.written[2]; l.Event != "started" || l.By != 2 {
+		t.Fatalf("second call: %+v", l)
+	}
+	checkEnded(t, f.written[3], 2, 1, true)
 }
 
 func TestJoiningAgainOnASocketIsNoNewCall(t *testing.T) {
 	e, f := newLinesEnv(t)
 	e.enter(1, dmOfTwo)
 	e.enter(1, dmOfTwo)
-	if f.count() != 0 {
+	wantLines(t, f, 1)
+	if f.count() != 1 {
 		t.Fatalf("a line: %+v", f.last())
 	}
 	e.m.mu.Lock()
@@ -292,7 +299,7 @@ func TestCloseWritesTheEndOfEveryCall(t *testing.T) {
 			ended++
 		}
 	}
-	if started != 2 || ended != 2 || missed != 1 {
+	if started != 3 || ended != 2 || missed != 1 {
 		t.Fatalf("lines after close: %+v", f.written)
 	}
 }

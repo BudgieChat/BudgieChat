@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/budgiechat/budgiechat/internal/markdown"
 )
@@ -608,5 +610,216 @@ func TestHookRawJSONAsForm(t *testing.T) {
 	if code, body, _ := hookPost(t, srv, "/hooks/"+signed+"/github", pr, "X-GitHub-Event", "pull_request", "Content-Type", ct,
 		"X-Hub-Signature-256", "sha256="+hex.EncodeToString(m.Sum(nil))); code != 200 || body != "ok" {
 		t.Fatalf("signed raw json as form: %d %s", code, body)
+	}
+}
+
+// Requests that fail the signature do not use the bucket: someone with the url
+// but not the secret cannot keep the sender's real posts out.
+func TestHookBadSignatureKeepsBucket(t *testing.T) {
+	t.Parallel()
+	srv, _ := newServer(t)
+	admin := setup(t, srv)
+	general := channels(t, srv, admin)["general"]["id"].(string)
+	if code, out := call(t, srv, "PATCH", "/api/admin/settings", admin, map[string]any{"webhook.per_s": 1}); code != 200 {
+		t.Fatalf("settings: %d %v", code, out)
+	}
+	_, token, _ := newHook(t, srv, admin, general, "s3cret")
+	body := []byte(`{"text":"hi"}`)
+	for range 5 {
+		if code, b, _ := hookPost(t, srv, "/hooks/"+token+"/gitlab", body, "X-Gitlab-Token", "nope"); code != 401 {
+			t.Fatalf("bad: %d %s", code, b)
+		}
+	}
+	if code, b, _ := hookPost(t, srv, "/hooks/"+token+"/gitlab", body, "X-Gitlab-Token", "s3cret"); code != 200 {
+		t.Fatalf("good after bad ones: %d %s", code, b)
+	}
+}
+
+// A delivery id seen before posts nothing; the same id on another webhook does.
+func TestHookDuplicateDelivery(t *testing.T) {
+	t.Parallel()
+	srv, _ := newServer(t)
+	admin := setup(t, srv)
+	unlimited(t, srv, admin)
+	general := channels(t, srv, admin)["general"]["id"].(string)
+	_, a, _ := newHook(t, srv, admin, general, "")
+	_, b, _ := newHook(t, srv, admin, general, "")
+	before := len(lastMessages(t, srv, admin, general))
+	push, err := os.ReadFile("testdata/hooks/github_push.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gh := func(id string) []string { return []string{"X-GitHub-Event", "push", "X-GitHub-Delivery", id} }
+	for _, c := range []struct {
+		path   string
+		header []string
+		want   string
+	}{
+		{a + "/github", gh("d1"), "ok"},
+		{a + "/github", gh("d1"), "duplicate"},
+		{b + "/github", gh("d1"), "ok"},
+		{a + "/github", gh(strings.Repeat("x", 129)), "ok"},
+		{a + "/github", gh(strings.Repeat("x", 129)), "ok"},
+		{a, []string{"Idempotency-Key", "k1"}, "ok"},
+		{a, []string{"Idempotency-Key", "k1"}, "duplicate"},
+		{a, []string{"webhook-id", "k1"}, "duplicate"},
+		// only github's own kind reads its header
+		{a, []string{"X-GitHub-Delivery", "d1"}, "ok"},
+		{a, nil, "ok"},
+		{a, nil, "ok"},
+	} {
+		body := []byte(`{"text":"hi"}`)
+		if strings.HasSuffix(c.path, "/github") {
+			body = push
+		}
+		if code, got, _ := hookPost(t, srv, "/hooks/"+c.path, body, c.header...); code != 200 || got != c.want {
+			t.Errorf("%s %v: %d %s, want %s", c.path, c.header, code, got, c.want)
+		}
+	}
+	if n := len(lastMessages(t, srv, admin, general)) - before; n != 8 {
+		t.Errorf("%d messages, want 8", n)
+	}
+}
+
+func TestDeliveries(t *testing.T) {
+	now := time.Now()
+	d := newDeliveries()
+	d.now = func() time.Time { return now }
+	if !d.first(1, "a") || d.first(1, "a") || !d.first(2, "a") {
+		t.Fatal("first twice, or one webhook's id blocked another")
+	}
+	d.forget(1, "a")
+	if !d.first(1, "a") {
+		t.Fatal("forgotten id still seen")
+	}
+	now = now.Add(25 * time.Hour)
+	if !d.first(1, "a") {
+		t.Fatal("a day old id still seen")
+	}
+	// a full ring drops its oldest; a webhook filling its ring leaves the others alone
+	d.perHook = 3
+	d.first(3, "x")
+	for _, id := range []string{"b", "c", "d", "e"} {
+		d.first(4, id)
+	}
+	if d.first(3, "x") || !d.first(4, "b") || d.first(4, "e") || len(d.hooks[4].at) != 3 {
+		t.Fatalf("ring: %d", len(d.hooks[4].at))
+	}
+}
+
+func TestHookUpdate(t *testing.T) {
+	t.Parallel()
+	srv, db := newServer(t)
+	admin := setup(t, srv)
+	unlimited(t, srv, admin)
+	general := channels(t, srv, admin)["general"]["id"].(string)
+	ci := createChannel(t, srv, admin, "ci", "public")
+	id, token, user := newHook(t, srv, admin, general, "")
+	path := "/api/admin/webhooks/" + id
+
+	code, out := call(t, srv, "PATCH", path, admin, map[string]any{"name": " Deploys ", "channel_id": ci, "secret": "s3cret"})
+	if code != 200 || out["name"] != "Deploys" || out["channel_id"] != ci || out["has_secret"] != true || out["token"] != nil {
+		t.Fatalf("update: %d %v", code, out)
+	}
+	// the url stays, posts go to the new channel and need the secret now
+	if c, body, _ := hookPost(t, srv, "/hooks/"+token, []byte(`{"text":"x"}`)); c != 401 {
+		t.Fatalf("unsigned after secret: %d %s", c, body)
+	}
+	if code, out = call(t, srv, "PATCH", path, admin, map[string]any{"secret": ""}); code != 200 || out["has_secret"] != false || out["name"] != "Deploys" {
+		t.Fatalf("take secret off: %d %v", code, out)
+	}
+	if c, body, _ := hookPost(t, srv, "/hooks/"+token, []byte(`{"text":"moved"}`)); c != 200 {
+		t.Fatalf("post: %d %s", c, body)
+	}
+	if got := lastMessages(t, srv, admin, ci); len(got) != 1 || got[0]["body"] != "moved" || got[0]["user_id"] != user {
+		t.Fatalf("ci messages: %v", got)
+	}
+	var name string
+	db.DB().QueryRow("SELECT display_name FROM users WHERE id = ?", user).Scan(&name)
+	if name != "Deploys" {
+		t.Fatalf("bot name: %q", name)
+	}
+
+	old := createChannel(t, srv, admin, "old", "public")
+	db.DB().Exec("UPDATE channels SET archived_at = 1 WHERE id = ?", old)
+	otherAdmin, _ := advOther(t, db)
+	bob, _ := join(t, srv, admin, "bob@example.com")
+	for _, c := range []struct {
+		name  string
+		token string
+		path  string
+		body  map[string]any
+		code  int
+	}{
+		{"blank name", admin, path, map[string]any{"name": " "}, 400},
+		{"long secret", admin, path, map[string]any{"secret": strings.Repeat("x", 257)}, 400},
+		{"archived channel", admin, path, map[string]any{"channel_id": old}, 400},
+		{"unknown channel", admin, path, map[string]any{"channel_id": "999999"}, 404},
+		{"unknown webhook", admin, "/api/admin/webhooks/999999", map[string]any{"name": "x"}, 404},
+		{"another workspace", otherAdmin, path, map[string]any{"name": "x"}, 404},
+		{"not an admin", bob, path, map[string]any{"name": "x"}, 403},
+	} {
+		if code, out := call(t, srv, "PATCH", c.path, c.token, c.body); code != c.code {
+			t.Errorf("%s: %d %v", c.name, code, out)
+		}
+	}
+}
+
+// GitLab's signing token: Standard Webhooks, hmac of id.timestamp.body.
+func TestHookGitLabSigningToken(t *testing.T) {
+	t.Parallel()
+	srv, _ := newServer(t)
+	admin := setup(t, srv)
+	unlimited(t, srv, admin)
+	general := channels(t, srv, admin)["general"]["id"].(string)
+	key := []byte("0123456789abcdef0123456789abcdef")
+	secret := "whsec_" + base64.StdEncoding.EncodeToString(key)
+	_, token, _ := newHook(t, srv, admin, general, secret)
+	body, err := os.ReadFile("testdata/hooks/gitlab_pipeline.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sign := func(id, ts string, b []byte) string {
+		m := hmac.New(sha256.New, key)
+		m.Write([]byte(id + "." + ts + "."))
+		m.Write(b)
+		return "v1," + base64.StdEncoding.EncodeToString(m.Sum(nil))
+	}
+	now := strconv.FormatInt(time.Now().Unix(), 10)
+	old := strconv.FormatInt(time.Now().Add(-6*time.Minute).Unix(), 10)
+	for i, c := range []struct {
+		name   string
+		id, ts string
+		sig    string
+		code   int
+	}{
+		{"good", "a", now, sign("a", now, body), 200},
+		{"one of several", "b", now, "v1,AAAA " + sign("b", now, body), 200},
+		{"other body", "c", now, sign("c", now, []byte("{}")), 401},
+		{"id swapped", "d", now, sign("x", now, body), 401},
+		{"6 minutes old", "e", old, sign("e", old, body), 401},
+		{"no id", "", now, sign("", now, body), 401},
+		{"bad timestamp", "f", "soon", sign("f", "soon", body), 401},
+	} {
+		h := []string{"X-Gitlab-Event", "Pipeline Hook", "Webhook-Signature", c.sig, "Webhook-Timestamp", c.ts}
+		if c.id != "" {
+			h = append(h, "Webhook-Id", c.id)
+		}
+		if code, b, _ := hookPost(t, srv, "/hooks/"+token+"/gitlab", body, h...); code != c.code {
+			t.Errorf("%d %s: %d %s", i, c.name, code, b)
+		}
+	}
+	// a resend keeps the id: it is a duplicate, not a second message, also with
+	// an unsigned delivery header added to look new
+	h := []string{"X-Gitlab-Event", "Pipeline Hook", "Webhook-Signature", sign("a", now, body), "Webhook-Timestamp", now, "Webhook-Id", "a"}
+	for _, extra := range [][]string{nil, {"X-GitHub-Delivery", "new"}, {"Idempotency-Key", "new"}} {
+		if code, b, _ := hookPost(t, srv, "/hooks/"+token+"/gitlab", body, append(h, extra...)...); code != 200 || b != "duplicate" {
+			t.Errorf("resend %v: %d %s", extra, code, b)
+		}
+	}
+	// the secret token still works for hooks made the old way
+	_, plain, _ := newHook(t, srv, admin, general, "s3cret")
+	if code, b, _ := hookPost(t, srv, "/hooks/"+plain+"/gitlab", body, "X-Gitlab-Event", "Pipeline Hook", "X-Gitlab-Token", "s3cret"); code != 200 {
+		t.Errorf("secret token: %d %s", code, b)
 	}
 }

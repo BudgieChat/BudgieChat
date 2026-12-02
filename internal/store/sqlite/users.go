@@ -45,7 +45,7 @@ func (s workspaces) IDs(ctx context.Context) ([]int64, error) {
 
 type users struct{ *Store }
 
-const userCols = `id, workspace_id, email, display_name, role, dnd_since, dnd_until, dnd_focus, deactivated_at IS NOT NULL,
+const userCols = `id, workspace_id, email, display_name, role, dnd_since, dnd_until, dnd_mode, deactivated_at IS NOT NULL,
 	CASE WHEN avatar_file_id IS NULL THEN NULL ELSE '/api/files/' || avatar_file_id END,
 	(SELECT json_object('kid', CAST(k.id AS TEXT), 'box', k.box, 'sign', k.sign) FROM user_keys k
 		WHERE k.user_id = users.id ORDER BY k.id DESC LIMIT 1), bot, nick, title`
@@ -54,9 +54,9 @@ func scanUser(r *sql.Rows) (model.User, error) {
 	var u model.User
 	var key *string
 	var since, until *time.Time
-	var focus bool
-	err := r.Scan(&u.ID, &u.WorkspaceID, &u.Email, &u.DisplayName, &u.Role, &since, &until, &focus, &u.Deactivated, &u.AvatarURL, &key, &u.Bot, &u.Nick, &u.Title)
-	u.DND = model.NewDND(since, until, focus)
+	var mode string
+	err := r.Scan(&u.ID, &u.WorkspaceID, &u.Email, &u.DisplayName, &u.Role, &since, &until, &mode, &u.Deactivated, &u.AvatarURL, &key, &u.Bot, &u.Nick, &u.Title)
+	u.DND = model.NewDND(since, until, mode)
 	if key != nil {
 		u.Key = []byte(*key)
 	}
@@ -184,16 +184,16 @@ func (s users) Deactivate(ctx context.Context, ws, id int64) error {
 
 func (s users) Update(ctx context.Context, id int64, name, nick *string, setTitle bool, title *string, setDND bool, dnd *model.DND) error {
 	var since, until *time.Time
-	var focus bool
+	var mode string
 	if dnd != nil {
-		since, until, focus = &dnd.Since, dnd.Until, dnd.Focus
+		since, until, mode = &dnd.Since, dnd.Until, dnd.Mode
 	}
 	_, err := s.wr().ExecContext(ctx, `UPDATE users SET display_name = coalesce(?2, display_name),
 		dnd_since = CASE WHEN ?3 THEN ?4 ELSE dnd_since END,
 		dnd_until = CASE WHEN ?3 THEN ?5 ELSE dnd_until END,
-		dnd_focus = CASE WHEN ?3 THEN ?6 ELSE dnd_focus END,
+		dnd_mode = CASE WHEN ?3 THEN ?6 ELSE dnd_mode END,
 		nick = coalesce(?7, nick),
-		title = CASE WHEN ?8 THEN ?9 ELSE title END WHERE id = ?1`, id, name, setDND, since, until, focus, nick, setTitle, title)
+		title = CASE WHEN ?8 THEN ?9 ELSE title END WHERE id = ?1`, id, name, setDND, since, until, mode, nick, setTitle, title)
 	return err
 }
 

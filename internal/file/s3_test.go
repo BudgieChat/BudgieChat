@@ -54,8 +54,8 @@ func TestS3(t *testing.T) {
 	if err := s.Check(ctx); err != nil || len(fake.Keys()) != 0 {
 		t.Fatalf("check: %v, left %v", err, fake.Keys())
 	}
-	key := s.NewKey(7)
-	if !strings.HasPrefix(key, "files/07/00/7-") || key == s.NewKey(7) {
+	key := s.NewKey(3, 7)
+	if !strings.HasPrefix(key, "files/ws/3/07/00/7-") || key == s.NewKey(3, 7) {
 		t.Fatalf("keys: %s", key)
 	}
 	tmp := filepath.Join(t.TempDir(), "up")
@@ -181,7 +181,7 @@ func TestRealS3(t *testing.T) {
 	if err := s.Check(ctx); err != nil {
 		t.Fatal(err)
 	}
-	key := s.NewKey(42)
+	key := s.NewKey(3, 42)
 	tmp := filepath.Join(t.TempDir(), "up")
 	os.WriteFile(tmp, []byte("hello from budgie"), 0o600)
 	if err := s.Put(ctx, key, tmp, 17); err != nil {

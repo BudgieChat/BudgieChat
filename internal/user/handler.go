@@ -152,9 +152,9 @@ func done(w http.ResponseWriter, r *http.Request, err error) {
 }
 
 // PatchMe is PATCH /api/me {"display_name": "...", "nick": "...", "title": "...",
-// "dnd": {"until": "2026-10-15T08:00:00Z", "focus": false}}. All are optional;
+// "dnd": {"until": "2026-10-15T08:00:00Z", "mode": ""}}. All are optional;
 // "title": null or blank clears it, "dnd": null ends do not disturb, a dnd without
-// until lasts until then. Focus needs Pro. Answers like GET /api/me.
+// until lasts until then. A mode other than "" needs Pro. Answers like GET /api/me.
 func (h *Handler) PatchMe(w http.ResponseWriter, r *http.Request) {
 	s := auth.FromContext(r.Context())
 	var req struct {
@@ -207,7 +207,7 @@ func (h *Handler) PatchMe(w http.ResponseWriter, r *http.Request) {
 	setDND := len(req.DND) > 0
 	var dnd *model.DND // null ends it
 	if setDND && json.Unmarshal(req.DND, &dnd) != nil {
-		httpx.Error(w, http.StatusBadRequest, "invalid_input", `dnd must be {"until": "2026-10-15T08:00:00Z", "focus": false} or null`)
+		httpx.Error(w, http.StatusBadRequest, "invalid_input", `dnd must be {"until": "2026-10-15T08:00:00Z", "mode": ""} or null`)
 		return
 	}
 	now := time.Now()
@@ -215,8 +215,8 @@ func (h *Handler) PatchMe(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusBadRequest, "invalid_input", "dnd until must be in the future")
 		return
 	}
-	if dnd != nil && dnd.Focus && h.license.Focus(s.WorkspaceID) == nil {
-		httpx.Error(w, http.StatusForbidden, "license_required", "focus mode needs Budgie Pro")
+	if dnd != nil && dnd.Mode != "" && h.license.DNDRule(s.WorkspaceID, dnd) == nil {
+		httpx.Error(w, http.StatusForbidden, "license_required", "this do not disturb mode needs Budgie Pro")
 		return
 	}
 	ctx := r.Context()
@@ -232,10 +232,10 @@ func (h *Handler) PatchMe(w http.ResponseWriter, r *http.Request) {
 		}
 		if dnd != nil {
 			dnd.Since = now
-			// a new end time keeps a running focus cycle where it is
+			// a new end time keeps a running mode's cycle where it is
 			if old, err := tx.Users().Get(ctx, s.UserID); err != nil {
 				return err
-			} else if o := old.DND; o != nil && o.Focus == dnd.Focus && (o.Until == nil || o.Until.After(now)) {
+			} else if o := old.DND; o != nil && o.Mode == dnd.Mode && (o.Until == nil || o.Until.After(now)) {
 				dnd.Since = o.Since
 			}
 		}

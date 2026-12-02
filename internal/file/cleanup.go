@@ -64,8 +64,8 @@ func sweep(ctx context.Context, st store.Store, d Disk, now time.Time) error {
 		return err
 	}
 	var ask []int64
-	for id, mod := range stored {
-		if now.Sub(mod) > 24*time.Hour {
+	for id, f := range stored {
+		if now.Sub(f.mod) > 24*time.Hour {
 			ask = append(ask, id)
 		}
 	}
@@ -77,29 +77,29 @@ func sweep(ctx context.Context, st store.Store, d Disk, now time.Time) error {
 		return err
 	}
 	var moved, back, deleted int
-	for id, mod := range lost {
+	for id, f := range lost {
 		switch {
 		case slices.Contains(known, id):
-			if err := rename(d.lost(id), d.path(Key(id))); err != nil {
+			if err := rename(d.lost(f.ws, id), d.path(Key(f.ws, id))); err != nil {
 				slog.Warn("lost file not moved back", "id", id, "err", err)
 				continue
 			}
 			back++
-		case now.Sub(mod) > lostFor:
-			if err := os.Remove(d.lost(id)); err == nil {
+		case now.Sub(f.mod) > lostFor:
+			if err := os.Remove(d.lost(f.ws, id)); err == nil {
 				deleted++
 			}
 		}
 	}
-	for id, mod := range stored {
-		if now.Sub(mod) <= 24*time.Hour || slices.Contains(known, id) {
+	for id, f := range stored {
+		if now.Sub(f.mod) <= 24*time.Hour || slices.Contains(known, id) {
 			continue
 		}
-		if err := rename(d.path(Key(id)), d.lost(id)); err != nil {
+		if err := rename(d.path(Key(f.ws, id)), d.lost(f.ws, id)); err != nil {
 			slog.Warn("file not moved to lost", "id", id, "err", err)
 			continue
 		}
-		os.Chtimes(d.lost(id), now, now) // lostFor counts from here
+		os.Chtimes(d.lost(f.ws, id), now, now) // lostFor counts from here
 		moved++
 	}
 	for id, mod := range tmp {

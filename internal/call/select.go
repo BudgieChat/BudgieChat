@@ -12,23 +12,16 @@ type candidate struct {
 	speakAt time.Time // zero: has not spoken yet
 }
 
-// pickActive returns up to n people to forward. Someone speaking takes a free
-// place, or the place of whoever has been quiet longest, but not of anyone who
-// spoke within hold. Free places go to everyone else, so small calls never lose
-// the first syllable. Speakers come first, because a listener takes the head of
-// the list; among themselves people keep their order, so the list only moves when
-// someone starts or stops speaking, not with every packet.
-func pickActive(prev []int64, cands []candidate, now time.Time, n int, hold time.Duration) []int64 {
+// pickActive returns the people to forward: everyone who spoke within hold, and
+// while there is room under quiet, the rest too, so small calls never lose the
+// first syllable. Speakers come first and keep their order, so the list only moves
+// when someone starts or stops speaking, not with every packet.
+func pickActive(prev []int64, cands []candidate, now time.Time, quiet int, hold time.Duration) []int64 {
 	byID := make(map[int64]candidate, len(cands))
 	for _, c := range cands {
 		byID[c.id] = c
 	}
-	list := make([]int64, 0, n)
-	for _, id := range prev {
-		if _, ok := byID[id]; ok && len(list) < n {
-			list = append(list, id)
-		}
-	}
+	speaking := func(c candidate) bool { return !c.speakAt.IsZero() && now.Sub(c.speakAt) < hold }
 	// most recent first; ties by id so the answer does not depend on map order
 	order := slices.Clone(cands)
 	slices.SortFunc(order, func(a, b candidate) int {
@@ -37,45 +30,32 @@ func pickActive(prev []int64, cands []candidate, now time.Time, n int, hold time
 		}
 		return cmp.Compare(a.id, b.id)
 	})
-	for _, c := range order {
-		if slices.Contains(list, c.id) || c.speakAt.IsZero() || now.Sub(c.speakAt) >= hold {
-			continue
-		}
-		if len(list) < n {
-			list = append(list, c.id)
-			continue
-		}
-		victim := -1
-		for i, id := range list {
-			if now.Sub(byID[id].speakAt) >= hold && (victim < 0 || byID[id].speakAt.Before(byID[list[victim]].speakAt)) {
-				victim = i
-			}
-		}
-		if victim >= 0 {
-			list[victim] = c.id
+	var list, stay []int64
+	for _, id := range prev {
+		if c, ok := byID[id]; ok && speaking(c) {
+			list = append(list, id)
+		} else if ok {
+			stay = append(stay, id)
 		}
 	}
 	for _, c := range order {
-		if len(list) >= n {
+		if speaking(c) && !slices.Contains(prev, c.id) {
+			list = append(list, c.id)
+		}
+	}
+	// free places: the quiet who were in, who spoke last first, then the others
+	slices.SortStableFunc(stay, func(a, b int64) int { return byID[b].speakAt.Compare(byID[a].speakAt) })
+	for _, c := range order {
+		if !speaking(c) && !slices.Contains(stay, c.id) {
+			stay = append(stay, c.id)
+		}
+	}
+	for _, id := range stay {
+		if len(list) >= quiet {
 			break
 		}
-		if !slices.Contains(list, c.id) {
-			list = append(list, c.id)
-		}
+		list = append(list, id)
 	}
-	speaking := func(id int64) bool {
-		at := byID[id].speakAt
-		return !at.IsZero() && now.Sub(at) < hold
-	}
-	slices.SortStableFunc(list, func(a, b int64) int {
-		switch sa, sb := speaking(a), speaking(b); {
-		case sa && !sb:
-			return -1
-		case sb && !sa:
-			return 1
-		}
-		return 0
-	})
 	return list
 }
 

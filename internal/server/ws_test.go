@@ -215,6 +215,46 @@ func TestPresenceOverSocket(t *testing.T) {
 	}
 }
 
+func TestWebSocketControlPingAndRepeatedPresenceSubscriptions(t *testing.T) {
+	t.Parallel()
+	srv, _ := newServer(t)
+	admin := setup(t, srv)
+	_, me := call(t, srv, "GET", "/api/me", admin, nil)
+	adminID := me["id"].(string)
+	c := dial(t, srv, admin)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	want := []struct {
+		ids      []string
+		statuses map[string]string
+	}{
+		{[]string{}, map[string]string{}},
+		{[]string{}, map[string]string{}},
+		{[]string{adminID}, map[string]string{adminID: "online"}},
+		{[]string{adminID}, map[string]string{adminID: "online"}},
+	}
+	for _, tc := range want {
+		sendFrame(t, c, map[string]any{"type": "presence_sub", "user_ids": tc.ids})
+		e := next(t, c)
+		statuses, ok := e["statuses"].(map[string]any)
+		if e["type"] != "presence_list" || !ok || len(statuses) != len(tc.statuses) {
+			t.Fatalf("subscription %v: %v", tc.ids, e)
+		}
+		for id, status := range tc.statuses {
+			if statuses[id] != status {
+				t.Fatalf("subscription %v: %v", tc.ids, e)
+			}
+		}
+	}
+
+	// Ping awaits the matching control pong while a reader processes it.
+	c.CloseRead(ctx)
+	if err := c.Ping(ctx); err != nil {
+		t.Fatalf("control pong: %v", err)
+	}
+}
+
 func TestTypingOnlyToViewers(t *testing.T) {
 	t.Parallel()
 	srv, _ := newServer(t)

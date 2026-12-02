@@ -47,7 +47,7 @@ func (d Deliverer) Send(ctx context.Context, p Push) {
 	}
 }
 
-// Digest tells the user's phones how many notifications a quiet focus phase
+// Digest tells the user's phones how many notifications a dnd mode's quiet phase
 // kept back. The app writes "N unread messages" itself.
 func (d Deliverer) Digest(ctx context.Context, ws, userID int64, count int) {
 	w, ok := d.workspace(ctx, ws)
@@ -129,6 +129,8 @@ func (d Deliverer) send(ctx context.Context, t Token, m push.Message) {
 	}
 	if errors.Is(err, push.ErrBadToken) {
 		// only if it is still the same token; the app may have sent a new one
+		// a dev build's sandbox token lands here too, so leave a trace
+		slog.Info("push token dropped", "session", t.SessionID, "platform", t.Platform, "err", err)
 		err = d.Store.Sessions().DropPushToken(ctx, t.SessionID, t.Value)
 	}
 	if err != nil {

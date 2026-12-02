@@ -171,7 +171,7 @@ func TestBinaryName(t *testing.T) {
 	}
 }
 
-// the open release has no Pro module: putting it over a Pro build turns focus mode off
+// the open release has no Pro module: putting it over a Pro build turns Pro features off
 func TestUpgradeRefusesProBuildWithoutItsURL(t *testing.T) {
 	old := proRevision
 	t.Cleanup(func() { proRevision = old })

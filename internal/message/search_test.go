@@ -30,15 +30,16 @@ func TestSearchWords(t *testing.T) {
 // With every search slot taken, a search answers 503 after searchWithin instead of waiting for a reader.
 func TestSearchBusy(t *testing.T) {
 	h, _, _, _ := fixture(t, 0)
-	old := searchWithin
-	searchWithin = 20 * time.Millisecond
-	defer func() { searchWithin = old }()
-
 	rec := httptest.NewRecorder()
 	h.Search(rec, httptest.NewRequest("GET", "/api/search?q=hello", nil))
 	if rec.Code != 200 {
 		t.Fatalf("free: %d %s", rec.Code, rec.Body)
 	}
+	// short only for the wait: the free search above runs the query in it too,
+	// and a busy machine takes longer than 20ms
+	old := searchWithin
+	searchWithin = 20 * time.Millisecond
+	defer func() { searchWithin = old }()
 	h.searching <- struct{}{}
 	h.searching <- struct{}{}
 	rec = httptest.NewRecorder()

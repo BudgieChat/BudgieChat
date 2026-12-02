@@ -2,8 +2,8 @@
 
 package main
 
-// the closed Pro module; its init registers it with package pro
-import _ "github.com/budgiechat/budgie-pro"
+// the closed Pro module in budgie-cloud; its init registers it with package pro
+import _ "github.com/budgiechat/budgie-cloud/pro"
 
-// proRevision is the chat-pro commit inside, which make release sets
+// proRevision is the last budgie-cloud/pro commit inside, which make release sets
 var proRevision = "unknown"

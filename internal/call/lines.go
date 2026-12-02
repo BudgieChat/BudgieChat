@@ -53,8 +53,8 @@ func (c *record) left(p *peer, now time.Time) {
 }
 
 // openRecordLocked goes on with the call nobody has come back to yet, or starts one.
-// A dm of two gets its one line at the end, a dm with yourself none. In a dm of two
-// the other one calling back into an unanswered call is a new call, so both are missed.
+// A dm with yourself gets no lines. In a dm of two the other one calling back into
+// an unanswered call is a new call, so both are missed.
 func (m *Manager) openRecordLocked(ws, channel, by int64, dmSize int, now time.Time) *record {
 	if c := m.waiting[channel]; c != nil {
 		delete(m.waiting, channel)
@@ -64,7 +64,7 @@ func (m *Manager) openRecordLocked(ws, channel, by int64, dmSize int, now time.T
 		m.endRecordLocked(c)
 	}
 	c := &record{ws: ws, channel: channel, dmSize: dmSize, by: by, startedAt: now, people: map[int64]struct{}{}}
-	if !c.direct() && dmSize != 1 {
+	if dmSize != 1 {
 		m.queueLineLocked(c, model.CallLine{Event: "started", By: by})
 	}
 	return c

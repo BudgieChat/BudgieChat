@@ -1,0 +1,18 @@
+#!/bin/sh
+# Runs ESLint and Prettier on what is staged in web/, so nothing goes in unformatted.
+# A file with unstaged changes goes in whole. Turn on with: git config core.hooksPath .githooks
+set -e
+root="$(git rev-parse --show-toplevel)"
+# in a worktree git sets GIT_DIR, and then --relative takes each cd as the root
+unset GIT_DIR
+cd "$root/web"
+files=$(git diff --cached --name-only --relative --diff-filter=ACMR)
+[ -n "$files" ] || exit 0
+if [ ! -x node_modules/.bin/prettier ]; then
+  echo "pre-commit: run npm install in web first" >&2
+  exit 1
+fi
+scripts=$(echo "$files" | grep -E '^(src/core|test)/.*\.ts$' || true)
+[ -z "$scripts" ] || echo "$scripts" | xargs node_modules/.bin/eslint --fix
+echo "$files" | xargs node_modules/.bin/prettier --write --ignore-unknown --log-level warn
+echo "$files" | xargs git add

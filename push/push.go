@@ -50,7 +50,8 @@ func unavailable(status int) bool {
 type Log struct{}
 
 func (Log) Send(_ context.Context, m Message) error {
-	slog.Info("push", "platform", m.Platform, "collapse", m.Collapse, "clear", m.Clear, "badge", m.Badge)
+	// data holds ids only, so it can go to the log
+	slog.Info("push", "platform", m.Platform, "collapse", m.Collapse, "clear", m.Clear, "badge", m.Badge, "data", m.Data)
 	return nil
 }
 

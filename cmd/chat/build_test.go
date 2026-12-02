@@ -67,24 +67,17 @@ func TestMakeCommittedAndGoWork(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	base := t.TempDir()
-	be, web := filepath.Join(base, "chat-backend"), filepath.Join(base, "chat-clients")
-	for _, d := range []string{be, web} {
-		os.MkdirAll(d, 0o755)
-		git(t, d, "init", "-q")
-	}
+	be := filepath.Join(t.TempDir(), "chat-backend")
+	os.MkdirAll(be, 0o755)
+	git(t, be, "init", "-q")
 	os.MkdirAll(filepath.Join(be, "internal/webui/dist"), 0o755)
 	os.WriteFile(filepath.Join(be, "Makefile"), mk, 0o644)
 	os.WriteFile(filepath.Join(be, "a.go"), []byte("package a\n"), 0o644)
 	os.WriteFile(filepath.Join(be, "internal/webui/dist/index.html"), []byte("old"), 0o644)
-	os.MkdirAll(filepath.Join(web, "apps/web"), 0o755)
-	os.MkdirAll(filepath.Join(web, "apps/mobile"), 0o755)
-	os.WriteFile(filepath.Join(web, "apps/web/src.ts"), []byte("x"), 0o644)
-	os.WriteFile(filepath.Join(web, "apps/mobile/app.ts"), []byte("x"), 0o644)
+	os.MkdirAll(filepath.Join(be, "web/src"), 0o755)
+	os.WriteFile(filepath.Join(be, "web/src/app.ts"), []byte("x"), 0o644)
 	git(t, be, "add", ".")
 	git(t, be, "commit", "-qm", "init")
-	git(t, web, "add", ".")
-	git(t, web, "commit", "-qm", "init")
 
 	ok := func(what string) {
 		t.Helper()
@@ -102,20 +95,17 @@ func TestMakeCommittedAndGoWork(t *testing.T) {
 	ok("clean")
 	os.MkdirAll(filepath.Join(be, ".claude"), 0o755)
 	os.WriteFile(filepath.Join(be, ".claude/x"), []byte("x"), 0o644)
-	os.WriteFile(filepath.Join(web, "scratch.txt"), []byte("x"), 0o644)
+	os.WriteFile(filepath.Join(be, "web/scratch.txt"), []byte("x"), 0o644)
 	ok("untracked files")
 	os.WriteFile(filepath.Join(be, "internal/webui/dist/index.html"), []byte("rebuilt by make web"), 0o644)
-	ok("the web build copied in")
+	ok("the web build written in")
 	os.WriteFile(filepath.Join(be, "a.go"), []byte("package a // changed\n"), 0o644)
 	fails("tracked change in chat-backend", "chat-backend has uncommitted changes")
 	git(t, be, "checkout", "a.go")
 	ok("reverted")
-	os.WriteFile(filepath.Join(web, "apps/mobile/app.ts"), []byte("changed"), 0o644)
-	ok("a change in another app")
-	git(t, web, "checkout", "apps/mobile/app.ts")
-	os.WriteFile(filepath.Join(web, "apps/web/src.ts"), []byte("changed"), 0o644)
-	fails("tracked change in apps/web", "chat-clients has uncommitted changes")
-	git(t, web, "checkout", "apps/web/src.ts")
+	os.WriteFile(filepath.Join(be, "web/src/app.ts"), []byte("changed"), 0o644)
+	fails("tracked change in web", "chat-backend has uncommitted changes")
+	git(t, be, "checkout", "web/src/app.ts")
 	// staged only
 	os.WriteFile(filepath.Join(be, "a.go"), []byte("package a // staged\n"), 0o644)
 	git(t, be, "add", "a.go")
@@ -141,7 +131,7 @@ func TestMakeCommittedAndGoWork(t *testing.T) {
 		t.Fatalf("go.work: %v %s", err, out)
 	}
 	b, _ := os.ReadFile(filepath.Join(be, "go.work"))
-	if strings.Contains(string(b), "STALE") || !strings.Contains(string(b), "../chat-pro") || !strings.Contains(string(b), "toolchain") {
+	if strings.Contains(string(b), "STALE") || !strings.Contains(string(b), "../budgie-cloud") || !strings.Contains(string(b), "toolchain") {
 		t.Fatalf("go.work: %q", b)
 	}
 	// a go.work that is not tracked does not stop the next release

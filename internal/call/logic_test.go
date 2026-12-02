@@ -34,9 +34,9 @@ func TestPickActive(t *testing.T) {
 		{"speaker takes the place of the quietest", []int64{1, 2},
 			[]candidate{{id: 1, speakAt: ago(time.Minute)}, {id: 2, speakAt: ago(10 * time.Second)}, {id: 3, speakAt: ago(0)}},
 			[]int64{3, 2}},
-		{"nobody who spoke within hold is pushed out", []int64{1, 2},
-			[]candidate{{id: 1, speakAt: ago(time.Second)}, {id: 2, speakAt: ago(0)}, {id: 3, speakAt: ago(0)}},
-			[]int64{1, 2}},
+		{"every speaker gets a place, past quiet too", []int64{1, 2},
+			[]candidate{{id: 1, speakAt: ago(time.Second)}, {id: 2, speakAt: ago(0)}, {id: 3, speakAt: ago(0)}, {id: 4, speakAt: ago(0)}, {id: 5}},
+			[]int64{1, 2, 3, 4}},
 		{"silence does not take a place", []int64{1, 2},
 			[]candidate{{id: 1}, {id: 2}, {id: 3, speakAt: ago(time.Minute)}},
 			[]int64{1, 2}},
@@ -70,7 +70,7 @@ func TestAssignSlots(t *testing.T) {
 		{"a voice stays in its slot", [audioSlots]int64{0, 2, 0}, []int64{1, 2}, 9, [audioSlots]int64{1, 2, 0}},
 		{"a gone voice frees its slot", [audioSlots]int64{1, 2, 3}, []int64{3, 4}, 9, [audioSlots]int64{4, 0, 3}},
 		{"the speaker hears three others", [audioSlots]int64{}, []int64{9, 1, 2, 3}, 9, [audioSlots]int64{1, 2, 3}},
-		{"only three fit", [audioSlots]int64{}, []int64{1, 2, 3, 4}, 9, [audioSlots]int64{1, 2, 3}},
+		{"four speakers all fit", [audioSlots]int64{}, []int64{1, 2, 3, 4}, 9, [audioSlots]int64{1, 2, 3, 4}},
 	}
 	for _, c := range cases {
 		if got := assignSlots(c.prev, c.want, c.self); got != c.out {

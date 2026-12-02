@@ -15,12 +15,10 @@ import (
 	"github.com/budgiechat/budgiechat/internal/auth"
 	"github.com/budgiechat/budgiechat/internal/httpx"
 	"github.com/budgiechat/budgiechat/internal/realtime"
+	"github.com/budgiechat/budgiechat/model"
 	"github.com/budgiechat/budgiechat/pro"
 	"github.com/budgiechat/budgiechat/store"
 )
-
-// FocusMode is the feature of do not disturb's focus cycle.
-const FocusMode = "focus_mode"
 
 // Grace is how long Pro stays on after a license ends, so a late payment does
 // not turn it off overnight.
@@ -81,12 +79,17 @@ func (s *Store) On(ws int64, feature string) bool {
 	return ok && slices.Contains(l.Features, feature) && s.now().Before(l.ExpiresAt.Add(Grace))
 }
 
-// Focus is the Pro module's focus rule while the workspace has focus mode, nil otherwise.
-func (s *Store) Focus(ws int64) func(since, now time.Time) (quiet bool, until time.Time) {
-	if !s.On(ws, FocusMode) || s.pro == nil {
+// DNDRule is the Pro rule of d's mode while the workspace's license has it. nil for
+// no dnd, plain dnd, or a mode that is off or unknown: d then works as plain dnd.
+func (s *Store) DNDRule(ws int64, d *model.DND) func(since, now time.Time) (quiet bool, until time.Time) {
+	if d == nil || d.Mode == "" || s.Pro() == nil {
 		return nil
 	}
-	return s.pro.Focus
+	m, ok := s.pro.DNDModes()[d.Mode]
+	if !ok || !s.On(ws, m.Feature) {
+		return nil
+	}
+	return m.Quiet
 }
 
 // Built says if this binary has the Pro module in it.

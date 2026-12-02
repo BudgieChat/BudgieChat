@@ -71,7 +71,13 @@ func tooMany(w http.ResponseWriter, wait time.Duration) {
 }
 
 // take uses one token of the user's bucket, or says how long until there is one.
-func (l *writeLimit) take(ws, userID int64) time.Duration {
+func (l *writeLimit) take(ws, userID int64) time.Duration { return l.use(ws, userID, true) }
+
+// wait is take that keeps the token: a request is turned away before its body is
+// read, and only one that passes its checks pays.
+func (l *writeLimit) wait(ws, userID int64) time.Duration { return l.use(ws, userID, false) }
+
+func (l *writeLimit) use(ws, userID int64, spend bool) time.Duration {
 	n, perMin := l.limits(ws)
 	burst, rate := float64(n), float64(perMin)/60
 	now := l.now()
@@ -87,6 +93,8 @@ func (l *writeLimit) take(ws, userID int64) time.Duration {
 	if b.tokens < 1 {
 		return time.Duration((1 - b.tokens) / rate * float64(time.Second))
 	}
-	b.tokens--
+	if spend {
+		b.tokens--
+	}
 	return 0
 }

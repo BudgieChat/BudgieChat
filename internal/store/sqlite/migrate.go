@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -17,14 +18,31 @@ import (
 //go:embed migrations/*.sql
 var migrations embed.FS
 
-// migrate applies the files in migrations/ that are not applied yet, in name
-// order, each in its own transaction. Before it changes a database that has
-// data it saves a copy next to it, since migrations only go forward.
-func (s *Store) migrate(ctx context.Context) error {
-	return migrateFS(ctx, s, migrations)
+// proPrefix marks the Pro module's migrations in schema_migrations. They make
+// only pro_ tables of their own, so the open build runs on a database that has them.
+const proPrefix = "pro_"
+
+type migration struct {
+	version string
+	fsys    fs.FS
+	file    string
 }
 
-func migrateFS(ctx context.Context, s *Store, fsys fs.FS) error {
+// migrationsIn is the migrations of fsys that match pattern, in name order.
+func migrationsIn(fsys fs.FS, pattern, prefix string) ([]migration, error) {
+	files, err := fs.Glob(fsys, pattern)
+	var ms []migration
+	for _, f := range files {
+		ms = append(ms, migration{prefix + strings.TrimSuffix(path.Base(f), ".sql"), fsys, f})
+	}
+	return ms, err
+}
+
+// migrateFS applies the files in migrations/ of core, then the *.sql of pro
+// (nil for none), that are not applied yet, each in its own transaction. Before
+// it changes a database that has data it saves a copy next to it, since
+// migrations only go forward.
+func migrateFS(ctx context.Context, s *Store, core, pro fs.FS) error {
 	_, err := s.w.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
 		version TEXT PRIMARY KEY,
 		applied_at TIMESTAMP NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER))
@@ -36,42 +54,48 @@ func migrateFS(ctx context.Context, s *Store, fsys fs.FS) error {
 	if err != nil {
 		return err
 	}
-	files, err := fs.Glob(fsys, "migrations/*.sql")
+	known, err := migrationsIn(core, "migrations/*.sql", "")
 	if err != nil {
 		return err
 	}
-	var known, pending []string
-	for _, f := range files {
-		v := strings.TrimSuffix(filepath.Base(f), ".sql")
-		known = append(known, v)
-		if !slices.Contains(applied, v) {
-			pending = append(pending, v)
+	if pro != nil {
+		more, err := migrationsIn(pro, "*.sql", proPrefix)
+		if err != nil {
+			return err
+		}
+		known = append(known, more...)
+	}
+	var pending []migration
+	for _, m := range known {
+		if !slices.Contains(applied, m.version) {
+			pending = append(pending, m)
 		}
 	}
 	// an older binary on a newer database could write rows the new schema does not expect
 	for _, v := range applied {
-		if !slices.Contains(known, v) {
+		isKnown := slices.ContainsFunc(known, func(m migration) bool { return m.version == v })
+		if !isKnown && (pro != nil || !strings.HasPrefix(v, proPrefix)) {
 			return fmt.Errorf("the database has migration %s that this version does not know; run a newer version", v)
 		}
 	}
 	copied := len(pending) > 0 && len(applied) > 0
 	if copied {
-		if err := s.snapshot(ctx, pending[0]); err != nil {
+		if err := s.snapshot(ctx, pending[0].version); err != nil {
 			return fmt.Errorf("copy before migration: %w", err)
 		}
 	}
-	for _, v := range pending {
-		body, err := fs.ReadFile(fsys, "migrations/"+v+".sql")
+	for _, m := range pending {
+		body, err := fs.ReadFile(m.fsys, m.file)
 		if err != nil {
 			return err
 		}
-		if err := apply(ctx, s.w, v, string(body)); err != nil {
-			return fmt.Errorf("migration %s: %w", v, err)
+		if err := apply(ctx, s.w, m.version, string(body)); err != nil {
+			return fmt.Errorf("migration %s: %w", m.version, err)
 		}
-		slog.Info("migration applied", "version", v)
+		slog.Info("migration applied", "version", m.version)
 	}
 	if copied {
-		s.dropOldSnapshots(pending[0])
+		s.dropOldSnapshots(pending[0].version)
 	}
 	return nil
 }

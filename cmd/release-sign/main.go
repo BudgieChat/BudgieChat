@@ -1,6 +1,9 @@
 // Command release-sign makes the release key and signs SHA256SUMS files.
 // budgie upgrade installs a binary only when its SHA256SUMS carries this signature.
 //
+// Only the maintainer who cuts releases runs this. People installing budgie never
+// need it or any key: the public key is baked into cmd/chat/upgrade.go.
+//
 //	go run ./cmd/release-sign -keygen release.key
 //	go run ./cmd/release-sign -key release.key dist/SHA256SUMS dist/pro/SHA256SUMS
 //

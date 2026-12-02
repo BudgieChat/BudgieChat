@@ -47,14 +47,13 @@ func (h *Handler) planNotify(ctx context.Context, tx store.Store, ws int64, m Me
 
 	now := time.Now()
 	msg := notify.Message{SenderID: m.UserID, DM: dm, Reply: root != 0, Urgent: urgent}
-	focus := notify.Focus(h.license.Focus(ws))
 	to := map[int64]int64{}
 	var jobs []notify.Job
 	for _, r := range recipients {
 		if !notify.Eligible(msg, r) {
 			continue
 		}
-		quiet, breakAt := notify.QuietAt(r.DND, now, focus)
+		quiet, breakAt := notify.QuietAt(r.DND, now, h.license.DNDRule(ws, r.DND))
 		if urgent {
 			quiet = notify.Loud
 		}

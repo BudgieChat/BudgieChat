@@ -2,6 +2,7 @@ package server
 
 import (
 	"errors"
+	"io/fs"
 	"net/http"
 	"strings"
 	"testing"
@@ -22,13 +23,17 @@ func (fakePro) Verify(file []byte, uid string) (pro.License, error) {
 	return pro.License{Workspace: uid, Plan: "pro", Features: []string{"focus_mode"}, ExpiresAt: end}, nil
 }
 
-// Focus is quiet for the first hour of dnd, then a break for an hour.
-func (fakePro) Focus(since, now time.Time) (bool, time.Time) {
-	if now.Sub(since) < time.Hour {
-		return true, since.Add(time.Hour)
-	}
-	return false, since.Add(2 * time.Hour)
+// focus is quiet for the first hour of dnd, then a break for an hour.
+func (fakePro) DNDModes() map[string]pro.DNDMode {
+	return map[string]pro.DNDMode{"focus": {Feature: "focus_mode", Quiet: func(since, now time.Time) (bool, time.Time) {
+		if now.Sub(since) < time.Hour {
+			return true, since.Add(time.Hour)
+		}
+		return false, since.Add(2 * time.Hour)
+	}}}
 }
+
+func (fakePro) Migrations() fs.FS { return nil }
 
 // Routes gives one endpoint to read and one to write.
 func (fakePro) Routes(pro.Host) map[string]http.HandlerFunc {

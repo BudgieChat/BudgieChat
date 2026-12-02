@@ -38,7 +38,7 @@ var Registry = map[string]Def{
 	"notify.route_idle_s":          {Default: 120, Min: 10, Max: 3600},
 	"notify.escalate_after_s":      {Default: 120, Min: 10, Max: 3600},
 	"notify.recheck_s":             {Default: 60, Min: 10, Max: 3600},
-	"notify.debounce_s":            {Default: 10, Min: 0, Max: 300},
+	"notify.debounce_s":            {Default: 0, Min: 0, Max: 300},
 	"notify.job_ttl_h":             {Default: 24, Min: 1, Max: 168},
 	"sync.changes_retention_days":  {Default: 30, Min: 1, Max: 365},
 	"write.burst":                  {Default: 10, Min: 1, Max: 1000},  // messages, edits, reactions, uploads and invites a user sends at once

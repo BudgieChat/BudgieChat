@@ -51,7 +51,7 @@ func TestMove(t *testing.T) {
 	if err != nil || n != 2 || where(a) != "s3" || where(b) != "s3" || len(fake.Keys()) != 3 {
 		t.Fatalf("to s3: %d %v, s3 %v", n, err, fake.Keys())
 	}
-	if _, err := os.Stat(stores.Disk.path(Key(a))); !os.IsNotExist(err) {
+	if _, err := os.Stat(stores.Disk.path(Key(ws, a))); !os.IsNotExist(err) {
 		t.Fatalf("disk copy left: %v", err)
 	}
 	// running again finds nothing to do

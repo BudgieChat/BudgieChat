@@ -13,6 +13,33 @@ import (
 	"github.com/budgiechat/budgiechat/model"
 )
 
+func TestMigratePro(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "budgie.db")
+	pro := fstest.MapFS{"0001_x.sql": {Data: []byte("CREATE TABLE pro_x (message_id INTEGER REFERENCES messages)")}}
+	s, err := OpenPro(ctx, path, pro)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var applied int
+	s.DB().QueryRow("SELECT count(*) FROM schema_migrations WHERE version = 'pro_0001_x'").Scan(&applied)
+	s.Close()
+	if applied != 1 {
+		t.Fatal("pro migration not applied")
+	}
+
+	// the open build leaves pro tables alone, so it opens the database
+	if s, err = Open(ctx, path); err != nil {
+		t.Fatalf("open build: %v", err)
+	}
+	s.Close()
+	// an older Pro build must not
+	if _, err := OpenPro(ctx, path, fstest.MapFS{}); err == nil || !strings.Contains(err.Error(), "pro_0001_x") {
+		t.Fatalf("older pro build: %v", err)
+	}
+}
+
 func TestMigrate(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -44,7 +71,7 @@ func TestMigrate(t *testing.T) {
 		body, _ := fs.ReadFile(migrations, f)
 		fsys[f] = &fstest.MapFile{Data: body}
 	}
-	if err := migrateFS(ctx, s, fsys); err != nil {
+	if err := migrateFS(ctx, s, fsys, nil); err != nil {
 		t.Fatal(err)
 	}
 	copyPath := filepath.Join(dir, "backups", "pre-9001_x.db")
@@ -60,13 +87,13 @@ func TestMigrate(t *testing.T) {
 	old.Close()
 
 	// an older binary must not open a newer database
-	if err := migrateFS(ctx, s, migrations); err == nil || !strings.Contains(err.Error(), "9001_x") {
+	if err := migrateFS(ctx, s, migrations, nil); err == nil || !strings.Contains(err.Error(), "9001_x") {
 		t.Fatalf("unknown migration: %v", err)
 	}
 
 	// a broken migration leaves nothing behind
 	fsys["migrations/9002_y.sql"] = &fstest.MapFile{Data: []byte("CREATE TABLE y (a INTEGER); NOT SQL")}
-	if err := migrateFS(ctx, s, fsys); err == nil {
+	if err := migrateFS(ctx, s, fsys, nil); err == nil {
 		t.Fatal("bad migration applied")
 	}
 	var y, applied int
@@ -82,7 +109,7 @@ func TestMigrate(t *testing.T) {
 		t.Fatal(err)
 	}
 	fsys["migrations/9002_y.sql"] = &fstest.MapFile{Data: []byte("CREATE TABLE y (a INTEGER)")}
-	if err := migrateFS(ctx, s, fsys); err != nil {
+	if err := migrateFS(ctx, s, fsys, nil); err != nil {
 		t.Fatal(err)
 	}
 	// raw: Open would refuse it, it has 9001_x that the embedded files do not know
@@ -213,9 +240,9 @@ func TestMigrateRebuild(t *testing.T) {
 			pins TEXT,
 			bot BOOLEAN NOT NULL DEFAULT 0,
 			dnd_since TIMESTAMP,
-			dnd_focus BOOLEAN NOT NULL DEFAULT 0,
 			nick TEXT,
-			title TEXT
+			title TEXT,
+			dnd_mode TEXT NOT NULL DEFAULT ''
 		);
 		INSERT INTO users_new SELECT * FROM users;
 		DROP TABLE users;
@@ -224,7 +251,7 @@ func TestMigrateRebuild(t *testing.T) {
 		CREATE INDEX users_avatar_file_id_idx ON users (avatar_file_id) WHERE avatar_file_id IS NOT NULL;
 		CREATE UNIQUE INDEX users_bot_key ON users (workspace_id) WHERE bot;
 		CREATE UNIQUE INDEX users_nick_key ON users (workspace_id, lower(nick)) WHERE nick IS NOT NULL;`)}
-	if err := migrateFS(ctx, s, fsys); err != nil {
+	if err := migrateFS(ctx, s, fsys, nil); err != nil {
 		t.Fatal(err)
 	}
 	var sessions int
@@ -234,7 +261,7 @@ func TestMigrateRebuild(t *testing.T) {
 	}
 
 	fsys["migrations/9102_broken.sql"] = &fstest.MapFile{Data: []byte("CREATE TABLE y (a INTEGER); DELETE FROM users")}
-	if err := migrateFS(ctx, s, fsys); err == nil || !strings.Contains(err.Error(), "9102") {
+	if err := migrateFS(ctx, s, fsys, nil); err == nil || !strings.Contains(err.Error(), "9102") {
 		t.Fatalf("broken migration: %v", err)
 	}
 	var users, y int

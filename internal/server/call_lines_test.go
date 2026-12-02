@@ -77,8 +77,8 @@ func TestCallLineInAChannel(t *testing.T) {
 		}
 	}
 
-	// who had read everything has nothing new; the one behind counts it
-	if n := unreadOf(t, srv, bob, general); n != 0 {
+	// a start is unread like a message, for everyone but the starter
+	if n := unreadOf(t, srv, bob, general); n != 1 {
 		t.Fatalf("bob's unread: %d", n)
 	}
 	if n := unreadOf(t, srv, admin, general); n != 0 {
@@ -147,15 +147,18 @@ func TestCallLinesInADMOfTwo(t *testing.T) {
 	}
 	adminWS, bobWS := dial(t, srv, admin), dial(t, srv, bob)
 
-	// nobody answers: a missed call is unread for bob and only for him, with a push job
+	// nobody answers: the start and the missed call are unread for bob and only for him, with a push job
 	sendFrame(t, adminWS, map[string]any{"type": "call_join", "channel_id": dmID, "ref": "r"})
 	offer := waitFor(t, adminWS, "call.offer")
+	if _, line := lineOn(t, bobWS); line["event"] != "started" || line["by"] != adminID {
+		t.Fatalf("started line: %v", line)
+	}
 	sendFrame(t, adminWS, map[string]any{"type": "call_leave", "session": offer["session"]})
 	msg, line := lineOn(t, bobWS)
 	if line["event"] != "ended" || line["by"] != adminID || line["people"] != 1.0 || line["missed"] != true || line["seconds"] == nil {
 		t.Fatalf("missed line: %v", msg)
 	}
-	if n := unreadOf(t, srv, bob, dmID); n != 1 {
+	if n := unreadOf(t, srv, bob, dmID); n != 2 {
 		t.Fatalf("bob's unread: %d", n)
 	}
 	if n := unreadOf(t, srv, admin, dmID); n != 0 {
@@ -174,23 +177,27 @@ func TestCallLinesInADMOfTwo(t *testing.T) {
 		t.Fatal("the read did not close the job")
 	}
 
-	// answered: both in, both out. No unread, no push, no missed
+	// answered: both in, both out. The push that waited on the start is dropped, no missed
 	time.Sleep(1100 * time.Millisecond)
 	sendFrame(t, adminWS, map[string]any{"type": "call_join", "channel_id": dmID, "ref": "r2"})
 	offer = waitFor(t, adminWS, "call.offer")
+	if _, line := lineOn(t, bobWS); line["event"] != "started" {
+		t.Fatalf("started line: %v", line)
+	}
+	if _, _, _, ok := heldJob(t, db, bobID, dmID); !ok {
+		t.Fatal("no push job for the start")
+	}
 	sendFrame(t, bobWS, map[string]any{"type": "call_join", "channel_id": dmID, "ref": "b"})
 	bobOffer := waitFor(t, bobWS, "call.offer")
 	sendFrame(t, adminWS, map[string]any{"type": "call_leave", "session": offer["session"]})
 	sendFrame(t, bobWS, map[string]any{"type": "call_leave", "session": bobOffer["session"]})
+	lineOn(t, adminWS) // its start
 	_, line = lineOn(t, adminWS)
 	if line["event"] != "ended" || line["people"] != 2.0 {
 		t.Fatalf("answered line: %v", line)
 	}
 	if _, ok := line["missed"]; ok {
 		t.Fatalf("answered and missed: %v", line)
-	}
-	if n := unreadOf(t, srv, bob, dmID); n != 0 {
-		t.Fatalf("bob's unread: %d", n)
 	}
 	if _, _, _, ok := heldJob(t, db, bobID, dmID); ok {
 		t.Fatal("a push job for an answered call")

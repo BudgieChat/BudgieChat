@@ -409,9 +409,9 @@ func TestPeopleComingAndGoingNeedNoNewOffer(t *testing.T) {
 	}
 }
 
-// Four people talk at once and a listener has three slots. Voices are only rerouted,
-// and each outgoing track stays one unbroken stream for the browser.
-func TestSpeakersShareThreeSlots(t *testing.T) {
+// Five people talk at once and nobody stops for breath. A quiet listener still
+// hears every one of them, and each track stays one unbroken stream for the browser.
+func TestEverySpeakerIsHeard(t *testing.T) {
 	e := newEnv(t)
 	var cs []*client
 	for i := int64(1); i <= 6; i++ {
@@ -420,18 +420,17 @@ func TestSpeakersShareThreeSlots(t *testing.T) {
 		cs = append(cs, c)
 	}
 	listener := cs[5]
-	// 5 and 6 have spoken last, the rest stayed silent
-	eventually(t, "the listener hears 5", func() bool {
-		cs[4].speak(3, 20)
-		return listener.heardFrom(5) > 0
+	eventually(t, "the listener hears all five", func() bool {
+		for _, c := range cs[:5] {
+			c.speak(4, 20)
+		}
+		for i := int64(1); i <= 5; i++ {
+			if listener.heardFrom(i) == 0 {
+				return false
+			}
+		}
+		return true
 	})
-	// 6 is the one listening, so the others fill up to three of its slots
-	for i := 0; i < 3; i++ {
-		eventually(t, "the listener hears the speaker", func() bool {
-			cs[i].speak(4, 20)
-			return listener.heardFrom(int64(i+1)) > 0
-		})
-	}
 	listener.mu.Lock()
 	tracks := len(listener.voice)
 	for id, pkts := range listener.voice {
@@ -444,7 +443,7 @@ func TestSpeakersShareThreeSlots(t *testing.T) {
 		}
 	}
 	listener.mu.Unlock()
-	if tracks > audioSlots {
+	if tracks != 5 {
 		t.Fatalf("%d voice tracks", tracks)
 	}
 	if got := listener.heardFrom(6); got != 0 {
@@ -578,8 +577,12 @@ func TestNewViewerGetsAKeyframeAndRequestsAreSpaced(t *testing.T) {
 
 	// many requests in one go make one more, a gap later, not many
 	before := sharer.plis.Load()
-	receivers := viewer.pc.GetReceivers()
-	ssrc := uint32(receivers[len(receivers)-1].Track().SSRC())
+	var ssrc uint32
+	for _, tr := range viewer.pc.GetTransceivers() {
+		if tr.Mid() == "5" { // the screen
+			ssrc = uint32(tr.Receiver().Track().SSRC())
+		}
+	}
 	for range 20 {
 		if err := viewer.pc.WriteRTCP([]rtcp.Packet{&rtcp.PictureLossIndication{MediaSSRC: ssrc}}); err != nil {
 			t.Fatal(err)

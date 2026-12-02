@@ -5,6 +5,8 @@ package realtime
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -152,11 +154,53 @@ func (h *Hub) Serve(w http.ResponseWriter, r *http.Request) {
 	// registered before hello goes out: a client that acts right after hello misses nothing
 	h.add(cn)
 	defer h.remove(cn)
+	slog.Info("websocket opened", "socket", cn.opened, "user", cn.user, "platform", s.Platform)
+	type failure struct {
+		stage string
+		err   error
+	}
+	failures := make(chan failure, 1)
+	fail := func(stage string, err error) {
+		select {
+		case failures <- failure{stage, err}:
+		default:
+		}
+		cancel()
+	}
+	defer func() {
+		code, reason := cn.closedWith()
+		stage := "server"
+		if code == 0 {
+			select {
+			case f := <-failures:
+				stage, code = f.stage, websocket.CloseStatus(f.err)
+				switch {
+				case code != -1:
+					reason = "peer close"
+				case errors.Is(f.err, context.DeadlineExceeded):
+					reason = "timeout"
+				case errors.Is(f.err, io.EOF), errors.Is(f.err, io.ErrUnexpectedEOF):
+					reason = "eof"
+				default:
+					reason = "transport error"
+				}
+			default:
+				reason = "canceled"
+			}
+		}
+		slog.Info("websocket closed", "socket", cn.opened, "user", cn.user, "platform", s.Platform,
+			"stage", stage, "code", int(code), "reason", reason)
+	}()
 	if h.Recheck != nil && !h.Recheck(r) {
+		cn.close(closeEnded, "session ended")
 		c.Close(closeEnded, "session ended")
 		return
 	}
-	h.write(ctx, c, map[string]any{"type": "hello", "user_id": strconv.FormatInt(s.UserID, 10)})
+	if err := h.write(ctx, c, map[string]any{"type": "hello", "user_id": strconv.FormatInt(s.UserID, 10)}); err != nil {
+		fail("hello", err)
+		c.CloseNow()
+		return
+	}
 	h.seen(s.ID)
 
 	// reads have their own ctx: a canceled one makes Read drop the socket at once,
@@ -168,13 +212,16 @@ func (h *Hub) Serve(w http.ResponseWriter, r *http.Request) {
 		// a panic on one client's frame closes that socket, not the server
 		defer func() {
 			if r := recover(); r != nil {
-				slog.Error("socket read panicked", "user", cn.user, "err", r)
+				slog.Error("socket read panicked", "socket", cn.opened, "user", cn.user)
 			}
 		}()
 		for {
 			// reading also handles pongs
 			_, b, err := c.Read(rctx)
 			if err != nil {
+				if ctx.Err() == nil {
+					fail("read", err)
+				}
 				return
 			}
 			if !cn.frames.take(time.Now()) {
@@ -197,10 +244,15 @@ func (h *Hub) Serve(w http.ResponseWriter, r *http.Request) {
 			err := c.Ping(pctx)
 			pcancel()
 			if err != nil {
-				cancel()
+				if ctx.Err() == nil {
+					fail("ping", err)
+				}
 				return
 			}
 			h.seen(s.ID)
+			if !cn.device.mobile {
+				h.refresh(cn.ws, cn.user, "heartbeat")
+			}
 		}
 	}()
 
@@ -218,6 +270,9 @@ func (h *Hub) Serve(w http.ResponseWriter, r *http.Request) {
 			err := c.Write(wctx, websocket.MessageText, msg)
 			wcancel()
 			if err != nil {
+				if ctx.Err() == nil {
+					fail("write", err)
+				}
 				c.CloseNow()
 				return
 			}
@@ -225,11 +280,11 @@ func (h *Hub) Serve(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (h *Hub) write(ctx context.Context, c *websocket.Conn, event any) {
+func (h *Hub) write(ctx context.Context, c *websocket.Conn, event any) error {
 	b, _ := json.Marshal(event)
 	wctx, cancel := context.WithTimeout(ctx, writeLimit)
 	defer cancel()
-	c.Write(wctx, websocket.MessageText, b)
+	return c.Write(wctx, websocket.MessageText, b)
 }
 
 // handle reads one event from a client. Unknown or broken events are dropped.
@@ -247,10 +302,12 @@ func (h *Hub) handle(ctx context.Context, cn *conn, b []byte) {
 	switch e.Type {
 	case "activity":
 		h.mu.Lock()
-		e.activity.at = time.Now()
-		cn.device.act = e.activity
+		if h.live(cn) {
+			e.activity.at = time.Now()
+			cn.device.act = e.activity
+			h.refreshLocked(cn.ws, cn.user, "activity")
+		}
 		h.mu.Unlock()
-		h.refresh(cn.ws, cn.user)
 	case "presence_sub":
 		h.subscribe(cn, e.UserIDs)
 	case "view":
@@ -302,8 +359,8 @@ func (h *Hub) add(cn *conn) {
 	h.opened++
 	cn.opened = h.opened
 	h.users[cn.user][cn] = struct{}{}
+	h.refreshLocked(cn.ws, cn.user, "socket opened")
 	h.mu.Unlock()
-	h.refresh(cn.ws, cn.user)
 }
 
 func (h *Hub) remove(cn *conn) {
@@ -315,8 +372,8 @@ func (h *Hub) remove(cn *conn) {
 	}
 	h.unwatch(cn)
 	h.unview(cn)
+	h.refreshLocked(cn.ws, cn.user, "socket closed")
 	h.mu.Unlock()
-	h.refresh(cn.ws, cn.user)
 	if h.Calls != nil {
 		code, _ := cn.closedWith()
 		h.Calls.SocketGone(cn.socket(), code == closeEnded)

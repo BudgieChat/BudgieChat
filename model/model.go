@@ -28,19 +28,20 @@ type User struct {
 }
 
 // DND is a user's do not disturb. Until nil means until they turn it off; a
-// past Until means it is over. Focus is the Pro cycle of quiet and open phases.
+// past Until means it is over. Mode "" is plain dnd; the Pro module adds the
+// others and the server does not know what they mean.
 type DND struct {
 	Since time.Time  `json:"since"`
 	Until *time.Time `json:"until"`
-	Focus bool       `json:"focus"`
+	Mode  string     `json:"mode"`
 }
 
 // NewDND is the DND of the users columns; nil when since is null.
-func NewDND(since, until *time.Time, focus bool) *DND {
+func NewDND(since, until *time.Time, mode string) *DND {
 	if since == nil {
 		return nil
 	}
-	return &DND{Since: *since, Until: until, Focus: focus}
+	return &DND{Since: *since, Until: until, Mode: mode}
 }
 
 // Login is what a login checks.
@@ -145,11 +146,13 @@ type ChannelAccess struct {
 }
 
 // Webhook posts into one channel as its own bot user, UserID. Name is that user's.
-// Secret checks the signature of a sender that signs; nil: not checked.
+// Secret checks the signature of a sender that signs; nil: not checked. Paused:
+// its channel is archived, so posts get 404 until it is unarchived.
 type Webhook struct {
 	ID, WorkspaceID, ChannelID, UserID int64
 	Name                               string
 	Secret                             *string
+	Paused                             bool
 	CreatedBy                          int64
 	CreatedAt                          time.Time
 }
@@ -186,6 +189,8 @@ type Message struct {
 	// Call is a line the server writes about a call, see CallLine. Its body is empty
 	// and clients write the text.
 	Call json.RawMessage `json:"call,omitempty"`
+
+	PinnedBy *int64 `json:"pinned_by,string"` // who pinned it to its channel, null when not pinned
 }
 
 // CallLine is what a message says about a call.
@@ -282,7 +287,7 @@ type Job struct {
 	UserID, ChannelID, RootID, MessageID int64
 	RunAt                                time.Time
 	Urgent                               bool // a "notify anyway" dm
-	Held                                 bool // focus mode keeps it for the next break
+	Held                                 bool // a dnd mode keeps it for the next break
 }
 
 // DueJob is a job whose time came, with what the worker needs to decide and push.

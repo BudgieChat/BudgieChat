@@ -49,8 +49,8 @@ func Route(devices []Device, routeIdle time.Duration) (session int64, active boo
 }
 
 // RunAt is when the worker first looks at a new job. A user at a device gets
-// escalateAfter to read it there before the phone buzzes; anyone else gets a
-// short debounce, so a quick read from another device wins the race.
+// escalateAfter to read it there before the phone buzzes; anyone else gets
+// debounce, 0 by default: the push goes on the next tick.
 func RunAt(now time.Time, active bool, escalateAfter, debounce time.Duration) time.Time {
 	if active {
 		return now.Add(escalateAfter)

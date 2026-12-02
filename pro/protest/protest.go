@@ -30,25 +30,29 @@ import (
 
 const setupCode = "ABCDEFGH2345"
 
-// Server is a test server on an empty database. Its workspace has a license
-// for every feature: the module's own license check is not under test here.
+// Server is a test server on an empty database with the module's migrations.
+// Its workspace has a license for the features New got: the module's own
+// license check is not under test here.
 type Server struct {
 	*httptest.Server
 	Store store.Store
 	t     testing.TB
 }
 
-// licensed takes any license file as good.
-type licensed struct{ pro.Pro }
+// licensed takes any license file as good, for its features.
+type licensed struct {
+	pro.Pro
+	features []string
+}
 
-func (licensed) Verify(_ []byte, uid string) (pro.License, error) {
-	return pro.License{Workspace: uid, Plan: "pro", Features: []string{license.FocusMode},
+func (l licensed) Verify(_ []byte, uid string) (pro.License, error) {
+	return pro.License{Workspace: uid, Plan: "pro", Features: l.features,
 		ExpiresAt: time.Now().Add(365 * 24 * time.Hour)}, nil
 }
 
-func New(t testing.TB, p pro.Pro) *Server {
+func New(t testing.TB, p pro.Pro, features ...string) *Server {
 	t.Helper()
-	db := testdb.New(t)
+	db := testdb.NewPro(t, p.Migrations())
 	st, err := settings.Load(context.Background(), auth.Guard(db))
 	if err != nil {
 		t.Fatal(err)
@@ -56,7 +60,7 @@ func New(t testing.TB, p pro.Pro) *Server {
 	a := auth.New(db, func(int64) int { return 90 })
 	hub := realtime.NewHub(a.Seen, func(int64) time.Duration { return time.Minute })
 	srv := httptest.NewServer(server.New(server.Deps{Store: db, Settings: st, Auth: a, Hub: hub,
-		Disk: file.Disk{Dir: t.TempDir()}, Push: push.Log{}, License: license.New(auth.Guard(db), licensed{p}, hub),
+		Disk: file.Disk{Dir: t.TempDir()}, Push: push.Log{}, License: license.New(auth.Guard(db), licensed{p, features}, hub),
 		SetupCode: setupCode}))
 	t.Cleanup(srv.Close)
 	return &Server{Server: srv, Store: db, t: t}

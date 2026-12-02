@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"strings"
 
@@ -45,6 +46,11 @@ var _ store.Store = (*Store)(nil)
 
 // Open opens (or creates) the database file and brings its schema up to date.
 func Open(ctx context.Context, path string) (*Store, error) {
+	return OpenPro(ctx, path, nil)
+}
+
+// OpenPro is Open that also applies the Pro module's migrations, nil for none.
+func OpenPro(ctx context.Context, path string, pro fs.FS) (*Store, error) {
 	// times are unix milliseconds; foreign keys are off unless every connection turns them on
 	dsn := "file:" + strings.NewReplacer("%", "%25", "?", "%3f", "#", "%23").Replace(path) +
 		"?_timefmt=unixepoch_milli&_pragma=busy_timeout(10000)&_pragma=journal_mode(wal)" +
@@ -72,7 +78,7 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	}
 	ck.SetMaxOpenConns(1)
 	s := &Store{w: w, r: r, ck: ck, path: path}
-	if err := s.migrate(ctx); err != nil {
+	if err := migrateFS(ctx, s, migrations, pro); err != nil {
 		s.Close()
 		return nil, err
 	}
@@ -194,6 +200,22 @@ func (s *Store) Files() store.FileStore           { return files{s} }
 func (s *Store) Notify() store.NotifyStore        { return notify{s} }
 func (s *Store) Keys() store.KeyStore             { return keys{s} }
 func (s *Store) Reminders() store.ReminderStore   { return reminders{s} }
+func (s *Store) SQL() store.Querier               { return rawSQL{s} }
+
+// rawSQL writes through the writer and reads through a reader, like the store.
+type rawSQL struct{ s *Store }
+
+func (q rawSQL) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	return q.s.wr().ExecContext(ctx, query, args...)
+}
+
+func (q rawSQL) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	return q.s.rd().QueryContext(ctx, query, args...)
+}
+
+func (q rawSQL) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	return q.s.rd().QueryRowContext(ctx, query, args...)
+}
 
 // fail turns driver errors into store errors.
 func fail(err error) error {

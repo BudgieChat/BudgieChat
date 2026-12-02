@@ -3,6 +3,7 @@ package notify
 import (
 	"context"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/budgiechat/budgiechat/model"
@@ -31,10 +32,10 @@ type Worker struct {
 
 	// Reminders fire every second next to the pushes; nil for none. Set it before Run.
 	Reminders Reminders
-	// Focus is the workspace's focus rule, nil when focus mode is off there.
-	// Publish and Digest tell the user how many notifications a quiet focus
-	// phase kept back: on the socket, and on the phones when away. Set them before Run.
-	Focus   func(ws int64) Focus
+	// DNDRule is the rule of a dnd's mode in the workspace, nil for plain dnd.
+	// Publish and Digest tell the user how many notifications a quiet phase
+	// kept back: on the socket, and on the phones when away. Set them before Run.
+	DNDRule func(ws int64, d *model.DND) Rule
 	Publish func(users []int64, event map[string]any, notify map[int64]int64)
 	Digest  func(ctx context.Context, ws, userID int64, count int)
 }
@@ -140,7 +141,7 @@ func (w *Worker) Once(ctx context.Context) (int, error) {
 		for _, j := range jobs {
 			key := model.JobKey{UserID: j.UserID, ChannelID: j.ChannelID, RootID: j.RootID}
 			_, active := Route(w.devices(j.UserID), w.sec(j.WS, "notify.route_idle_s"))
-			quiet, breakAt := QuietAt(j.DND, now, w.focus(j.WS))
+			quiet, breakAt := QuietAt(j.DND, now, w.rule(j.WS, j.DND))
 			state := JobState{Read: j.Read, Deleted: j.Deleted, Deactivated: j.Deactivated, Urgent: j.Urgent, Held: j.Held,
 				Quiet: quiet, CreatedAt: j.CreatedAt}
 			ttl := time.Duration(w.setting(j.WS, "notify.job_ttl_h")) * time.Hour
@@ -170,16 +171,7 @@ func (w *Worker) Once(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	// tokens and badges are read after commit, from a reader: the badge sums
-	// over every channel and held the writer 0.5-1.3 s for 100 jobs
-	for _, j := range send {
-		p, err := buildPush(ctx, w.st, j)
-		if err != nil {
-			slog.Warn("push not sent", "user", j.UserID, "err", err)
-			continue
-		}
-		w.send(ctx, p)
-	}
+	w.sendAll(ctx, send)
 	for _, d := range digest {
 		session, active := Route(w.devices(d.UserID), w.sec(d.WS, "notify.route_idle_s"))
 		if w.Publish != nil {
@@ -192,11 +184,54 @@ func (w *Worker) Once(ctx context.Context) (int, error) {
 	return taken, nil
 }
 
-func (w *Worker) focus(ws int64) Focus {
-	if w.Focus == nil {
+// pushers is how many users get their pushes at once. A push waits on the relay
+// and Apple or Google, so one at a time leaves the last of a busy channel tens of seconds behind.
+const pushers = 32
+
+// sendAll sends the pushes of a batch, users side by side. One user's pushes go one
+// after another, in job order: each carries the badge, and an older one landing
+// last would set the phone's count back.
+func (w *Worker) sendAll(ctx context.Context, jobs []model.DueJob) {
+	byUser := map[int64][]model.DueJob{}
+	var users []int64
+	for _, j := range jobs {
+		if _, ok := byUser[j.UserID]; !ok {
+			users = append(users, j.UserID)
+		}
+		byUser[j.UserID] = append(byUser[j.UserID], j)
+	}
+	slots := make(chan struct{}, pushers)
+	var wg sync.WaitGroup
+	for _, u := range users {
+		slots <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-slots }()
+			// a panic here would take the process down: the caller's guard does not see this goroutine
+			defer func() {
+				if r := recover(); r != nil {
+					slog.Error("push panicked", "user", u, "err", r)
+				}
+			}()
+			for _, j := range byUser[u] {
+				// tokens and badges are read after commit, from a reader: the badge sums
+				// over every channel and held the writer 0.5-1.3 s for 100 jobs
+				p, err := buildPush(ctx, w.st, j)
+				if err != nil {
+					slog.Warn("push not sent", "user", j.UserID, "err", err)
+					continue
+				}
+				w.send(ctx, p)
+			}
+		})
+	}
+	wg.Wait()
+}
+
+func (w *Worker) rule(ws int64, d *model.DND) Rule {
+	if w.DNDRule == nil {
 		return nil
 	}
-	return w.Focus(ws)
+	return w.DNDRule(ws, d)
 }
 
 // buildPush makes the push of a job with the tokens of the user's mobile sessions.

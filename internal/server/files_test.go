@@ -20,6 +20,7 @@ import (
 	"github.com/budgiechat/budgiechat/internal/file"
 	"github.com/budgiechat/budgiechat/internal/realtime"
 	"github.com/budgiechat/budgiechat/internal/settings"
+	"github.com/budgiechat/budgiechat/internal/store/sqlite"
 	"github.com/budgiechat/budgiechat/internal/testdb"
 	"github.com/budgiechat/budgiechat/push"
 )
@@ -125,7 +126,7 @@ func TestUploadAndDownload(t *testing.T) {
 	_, lost := upload(t, srv, admin, "lost.txt", "text/plain", []byte("x"))
 	lostID, _ := strconv.ParseInt(lost["id"].(string), 10, 64)
 	dir, _ := dataDirs.Load(srv.URL)
-	os.Remove(filepath.Join(dir.(string), file.Key(lostID)))
+	os.Remove(storedPath(t, db, dir.(string), lostID))
 	if resp, _ := download(t, srv, admin, lost["id"].(string)); resp.StatusCode != 404 {
 		t.Fatalf("file missing on disk: %d", resp.StatusCode)
 	}
@@ -230,7 +231,7 @@ func TestUploadDiskErrors(t *testing.T) {
 	}
 	id := out["id"].(string)
 	n, _ := strconv.ParseInt(id, 10, 64)
-	stored := filepath.Join(dir, filepath.FromSlash(file.Key(n)))
+	stored := storedPath(t, db, dir, n)
 	os.Chmod(stored, 0)
 	t.Cleanup(func() { os.Chmod(stored, 0o600) })
 	if resp, _ := download(t, srv, admin, id); resp.StatusCode != 500 {
@@ -350,4 +351,14 @@ func TestDownloadGuards(t *testing.T) {
 			t.Errorf("%s: %v", f.name, h)
 		}
 	}
+}
+
+// storedPath is where a disk file is, read from its row.
+func storedPath(t *testing.T, db *sqlite.Store, dir string, id int64) string {
+	t.Helper()
+	var key string
+	if err := db.DB().QueryRow("SELECT storage_key FROM files WHERE id = ?", id).Scan(&key); err != nil {
+		t.Fatal(err)
+	}
+	return filepath.Join(dir, filepath.FromSlash(key))
 }

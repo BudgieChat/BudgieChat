@@ -2,6 +2,7 @@ package realtime
 
 import (
 	"encoding/json"
+	"log/slog"
 	"slices"
 	"strconv"
 	"time"
@@ -57,17 +58,20 @@ type presenceEvent struct {
 }
 
 // refresh works out the status of a user again and tells the watchers if it changed.
-// ponytail: status moves only when an event comes; apps report activity every 30
-// seconds, so a desktop going idle is seen within that time
-func (h *Hub) refresh(ws, user int64) {
+func (h *Hub) refresh(ws, user int64, cause string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.refreshLocked(ws, user, cause)
+}
+
+func (h *Hub) refreshLocked(ws, user int64, cause string) {
 	var devices []device
 	for cn := range h.users[user] {
 		devices = append(devices, cn.device)
 	}
 	st := status(devices, time.Now(), h.awayAfter(ws))
-	if st == h.statusOf(user) {
+	old := h.statusOf(user)
+	if st == old {
 		return
 	}
 	if st == "offline" {
@@ -75,6 +79,7 @@ func (h *Hub) refresh(ws, user int64) {
 	} else {
 		h.status[user] = st
 	}
+	slog.Info("presence changed", "user", user, "from", old, "to", st, "sockets", len(devices), "cause", cause)
 	b, _ := json.Marshal(presenceEvent{Type: "presence", UserID: user, Status: st})
 	for cn := range h.watchers[user] {
 		if cn.ws == ws { // user ids are global; never tell another workspace

@@ -11,15 +11,17 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 )
 
-// Disk keeps files under Dir (DATA_DIR/files) as ab/cd/<id>; uploads land in tmp/ first.
+// Disk keeps files under Dir (DATA_DIR/files) as ws/<workspace>/ab/cd/<id>; uploads land in tmp/ first.
 type Disk struct{ Dir string }
 
-// Key is where a file lives inside Dir. Two levels keep folders small.
-func Key(id int64) string {
-	return fmt.Sprintf("%02x/%02x/%d", id&0xff, (id>>8)&0xff, id)
+// Key is where a file lives, in Dir or a bucket. A workspace's files share one
+// prefix, so they go or get copied together; two levels keep folders small.
+func Key(ws, id int64) string {
+	return fmt.Sprintf("ws/%d/%02x/%02x/%d", ws, id&0xff, (id>>8)&0xff, id)
 }
 
 func (d Disk) path(key string) string { return filepath.Join(d.Dir, filepath.FromSlash(key)) }
@@ -27,7 +29,9 @@ func (d Disk) path(key string) string { return filepath.Join(d.Dir, filepath.Fro
 func (d Disk) tmp(id int64) string { return filepath.Join(d.Dir, "tmp", strconv.FormatInt(id, 10)) }
 
 // lost is where a stored file goes when no row knows it; see sweep.
-func (d Disk) lost(id int64) string { return filepath.Join(d.Dir, "lost", strconv.FormatInt(id, 10)) }
+func (d Disk) lost(ws, id int64) string {
+	return filepath.Join(d.Dir, "lost", strconv.FormatInt(ws, 10), strconv.FormatInt(id, 10))
+}
 
 // room says if n more bytes leave enough free space for the database and the
 // admin's cleanup: 1 GB, or 5% on a disk smaller than 20 GB.
@@ -58,7 +62,7 @@ func (d Disk) writeTmp(id int64, r io.Reader) (int64, error) {
 	return n, err
 }
 
-func (d Disk) NewKey(id int64) string { return Key(id) }
+func (d Disk) NewKey(ws, id int64) string { return Key(ws, id) }
 
 // Put moves a finished upload in its place. It never replaces a file there: that
 // id may belong to another copy of the database. The folder is synced so the
@@ -114,27 +118,39 @@ func (d Disk) removeTmp(id int64) {
 	}
 }
 
+// found is a stored or lost file: its workspace and mtime.
+type found struct {
+	ws  int64
+	mod time.Time
+}
+
 // list returns the stored, tmp and lost files by id, with their mtimes.
-// Names that are not ids are left alone.
-func (d Disk) list() (stored, tmp, lost map[int64]time.Time, err error) {
-	stored, tmp, lost = map[int64]time.Time{}, map[int64]time.Time{}, map[int64]time.Time{}
-	tmpDir, lostDir := filepath.Join(d.Dir, "tmp"), filepath.Join(d.Dir, "lost")
+// Names that are not ids, and paths of no known shape, are left alone.
+func (d Disk) list() (stored map[int64]found, tmp map[int64]time.Time, lost map[int64]found, err error) {
+	stored, tmp, lost = map[int64]found{}, map[int64]time.Time{}, map[int64]found{}
 	err = filepath.WalkDir(d.Dir, func(p string, e fs.DirEntry, err error) error {
 		if err != nil || !e.Type().IsRegular() {
 			return err
 		}
 		id, perr := strconv.ParseInt(e.Name(), 10, 64)
 		info, ierr := e.Info()
-		if perr != nil || ierr != nil {
+		rel, rerr := filepath.Rel(d.Dir, p)
+		if perr != nil || ierr != nil || rerr != nil {
 			return nil
 		}
+		// tmp/<id>, lost/<ws>/<id> or ws/<ws>/ab/cd/<id>
+		parts := strings.Split(filepath.ToSlash(rel), "/")
 		switch {
-		case filepath.Dir(p) == tmpDir:
+		case len(parts) == 2 && parts[0] == "tmp":
 			tmp[id] = info.ModTime()
-		case filepath.Dir(p) == lostDir:
-			lost[id] = info.ModTime()
-		case p == d.path(Key(id)):
-			stored[id] = info.ModTime()
+		case len(parts) == 3 && parts[0] == "lost":
+			if ws, err := strconv.ParseInt(parts[1], 10, 64); err == nil && d.lost(ws, id) == p {
+				lost[id] = found{ws, info.ModTime()}
+			}
+		case len(parts) == 5 && parts[0] == "ws":
+			if ws, err := strconv.ParseInt(parts[1], 10, 64); err == nil && d.path(Key(ws, id)) == p {
+				stored[id] = found{ws, info.ModTime()}
+			}
 		}
 		return nil
 	})

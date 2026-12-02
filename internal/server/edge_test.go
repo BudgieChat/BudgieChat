@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -121,7 +120,7 @@ func TestResetLinksOfDeactivatedAdmin(t *testing.T) {
 	if n := countRows(t, db, "SELECT count(*) FROM users WHERE id IN (?, ?) AND reset_hash IS NOT NULL", bobID, frankID); n != 0 {
 		t.Fatalf("reset hash left: %d", n)
 	}
-	// again
+	// a second deactivate still works
 	if code, _ := call(t, srv, "POST", "/api/users/"+eveID+"/deactivate", ada, nil); code != 204 {
 		t.Fatalf("second deactivate: %d", code)
 	}
@@ -140,7 +139,7 @@ func TestResetLinksOfDeactivatedAdmin(t *testing.T) {
 			t.Fatalf("%s: old link of reactivated admin: %d %v", name, code, out)
 		}
 	}
-	// still fine
+	// links from another admin and from the shell still work
 	if code, out := call(t, srv, "POST", "/api/reset/"+adasForCarol, "", body); code != 200 {
 		t.Fatalf("other admin's link: %d %v", code, out)
 	}
@@ -253,6 +252,7 @@ func TestPushTokenCharset(t *testing.T) {
 	if n := countRows(t, db, "SELECT count(*) FROM sessions WHERE push_token IS NOT NULL"); n != 0 {
 		t.Fatalf("bad tokens stored: %d", n)
 	}
+	// a valid ios token
 	if code := put(ios, "AbCdEf0123456789"); code != 204 {
 		t.Fatalf("ios hex: %d", code)
 	}
@@ -744,7 +744,7 @@ func TestFileSizeMismatch(t *testing.T) { // not parallel: swaps the default log
 	writeBurst(t, srv, ada)
 	dir, _ := dataDirs.Load(srv.URL)
 	diskPath := func(id string) string {
-		return filepath.Join(dir.(string), file.Key(mustInt(id)))
+		return storedPath(t, db, dir.(string), mustInt(id))
 	}
 
 	// every upload path stores size == bytes on disk

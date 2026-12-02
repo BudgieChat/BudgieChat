@@ -36,13 +36,13 @@ func TestDNDAndUrgent(t *testing.T) {
 	dmID := dm["id"].(string)
 	general := channels(t, srv, admin)["general"]["id"].(string)
 
-	// until turned off; no Pro, so no focus
+	// until turned off; no Pro, so no dnd modes
 	if code, me := call(t, srv, "PATCH", "/api/me", bob, map[string]any{"dnd": map[string]any{}}); code != 200 ||
 		me["dnd"].(map[string]any)["until"] != nil || me["dnd"].(map[string]any)["since"] == nil {
 		t.Fatalf("dnd: %d %v", code, me)
 	}
-	if code, out := call(t, srv, "PATCH", "/api/me", bob, map[string]any{"dnd": map[string]any{"focus": true}}); code != 403 || out["error"] != "license_required" {
-		t.Fatalf("focus without pro: %d %v", code, out)
+	if code, out := call(t, srv, "PATCH", "/api/me", bob, map[string]any{"dnd": map[string]any{"mode": "focus"}}); code != 403 || out["error"] != "license_required" {
+		t.Fatalf("a mode without pro: %d %v", code, out)
 	}
 
 	send(t, srv, admin, dmID, "quiet one")
@@ -105,7 +105,8 @@ func TestFocusDigest(t *testing.T) {
 	}
 
 	// fakePro is quiet for the first hour
-	if code, me := call(t, srv, "PATCH", "/api/me", bob, map[string]any{"dnd": map[string]any{"focus": true}}); code != 200 || me["dnd"].(map[string]any)["focus"] != true {
+	if code, me := call(t, srv, "PATCH", "/api/me", bob, map[string]any{"dnd": map[string]any{"mode": "focus"}}); code != 200 ||
+		me["dnd"].(map[string]any)["mode"] != "focus" {
 		t.Fatalf("focus: %d %v", code, me)
 	}
 	next(t, bobWS) // user.updated
@@ -123,7 +124,7 @@ func TestFocusDigest(t *testing.T) {
 	// a new end time keeps the cycle
 	_, me = call(t, srv, "GET", "/api/me", bob, nil)
 	since := me["dnd"].(map[string]any)["since"]
-	_, me = call(t, srv, "PATCH", "/api/me", bob, map[string]any{"dnd": map[string]any{"focus": true, "until": time.Now().Add(4 * time.Hour).Format(time.RFC3339)}})
+	_, me = call(t, srv, "PATCH", "/api/me", bob, map[string]any{"dnd": map[string]any{"mode": "focus", "until": time.Now().Add(4 * time.Hour).Format(time.RFC3339)}})
 	if me["dnd"].(map[string]any)["since"] != since {
 		t.Fatalf("since moved: %v, was %v", me["dnd"], since)
 	}
@@ -144,7 +145,7 @@ func TestFocusDigest(t *testing.T) {
 		t.Fatal("job after the digest")
 	}
 
-	// focus turned into plain dnd: what waited still shows once
+	// the mode turned into plain dnd: what waited still shows once
 	db.DB().ExecContext(t.Context(), "UPDATE users SET dnd_since = ?1 WHERE id = ?2", time.Now(), bobID)
 	send(t, srv, admin, dm, "held")
 	next(t, bobWS)
@@ -155,7 +156,7 @@ func TestFocusDigest(t *testing.T) {
 		t.Fatalf("digest on plain dnd: %v", e)
 	}
 	<-pushes
-	call(t, srv, "PATCH", "/api/me", bob, map[string]any{"dnd": map[string]any{"focus": true}})
+	call(t, srv, "PATCH", "/api/me", bob, map[string]any{"dnd": map[string]any{"mode": "focus"}})
 	next(t, bobWS)
 
 	// turning dnd off sends what was held right away

@@ -8,7 +8,7 @@ type JobState struct {
 	Deleted     bool // the last message is deleted
 	Deactivated bool
 	Urgent      bool  // goes through dnd
-	Held        bool  // kept back by focus mode for the digest
+	Held        bool  // kept back by a dnd mode's quiet phase for the digest
 	Quiet       Quiet // what the user's dnd does now
 	CreatedAt   time.Time
 }
@@ -19,8 +19,8 @@ const (
 	Drop   Action = iota // the job is done without a push
 	Wait                 // the user is at a device; look again after Recheck
 	Send                 // push to the phones
-	Hold                 // a quiet focus phase; look again at the break
-	Digest               // a focus break: goes in the user's one "N unread" notification
+	Hold                 // a dnd mode's quiet phase; look again at the break
+	Digest               // a dnd mode's break: goes in the user's one "N unread" notification
 )
 
 // Decide is the worker's choice for one due job.
@@ -37,7 +37,7 @@ func Decide(j JobState, active bool, now time.Time, ttl time.Duration) Action {
 	case j.Quiet == Hush:
 		return Hold
 	case j.Held:
-		// a break, or focus turned into plain dnd: what waited shows once
+		// a break, or the mode turned into plain dnd: what waited shows once
 		return Digest
 	}
 	if active {

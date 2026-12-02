@@ -119,3 +119,28 @@ func TestPresenceStaysInWorkspace(t *testing.T) {
 		t.Fatalf("list across workspaces: %v", got)
 	}
 }
+
+func TestPresenceAcrossSocketsOfSameSession(t *testing.T) {
+	h := newHub()
+	ctx := context.Background()
+	watcher, _ := fake(h, 1, 1, 100, 16)
+	h.handle(ctx, watcher, []byte(`{"type":"presence_sub","user_ids":["2"]}`))
+	events(watcher)
+
+	phone := device{mobile: true, act: activity{Foreground: true, at: time.Now()}}
+	old, _ := fakeDevice(h, 1, 2, 200, 16, phone)
+	newSocket, _ := fakeDevice(h, 1, 2, 200, 16, phone)
+	h.handle(ctx, old, []byte(`{"type":"activity","foreground":false}`))
+	h.remove(old)
+	h.handle(ctx, old, []byte(`{"type":"activity","foreground":false}`))
+	h.handle(ctx, newSocket, []byte(`{"type":"activity","foreground":false}`))
+	h.remove(newSocket)
+	want := []string{
+		`{"type":"presence","user_id":"2","status":"online"}`,
+		`{"type":"presence","user_id":"2","status":"away"}`,
+		`{"type":"presence","user_id":"2","status":"offline"}`,
+	}
+	if got := events(watcher); !slices.Equal(got, want) {
+		t.Fatalf("presence changes: got %v, want %v", got, want)
+	}
+}

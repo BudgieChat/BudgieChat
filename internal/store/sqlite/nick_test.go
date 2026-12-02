@@ -29,7 +29,7 @@ func TestNickMigrationKeepsOldUsers(t *testing.T) {
 			t.Fatalf("%s: %v", q, err)
 		}
 	}
-	if err := migrateFS(ctx, s, migrations); err != nil {
+	if err := migrateFS(ctx, s, migrations, nil); err != nil {
 		t.Fatal(err)
 	}
 	users, err := s.Users().List(ctx, ws)

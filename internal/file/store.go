@@ -27,7 +27,8 @@ func reserve(ctx context.Context, st store.Store, stores Stores, ws, user int64,
 	if err != nil {
 		return model.StoredFile{}, nil, err
 	}
-	f, err := st.Files().Reserve(ctx, ws, user, kind, name, mime, size, quota, where, to.NewKey)
+	f, err := st.Files().Reserve(ctx, ws, user, kind, name, mime, size, quota, where,
+		func(id int64) string { return to.NewKey(ws, id) })
 	return f, to, err
 }
 

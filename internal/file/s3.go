@@ -54,7 +54,7 @@ func (s S3) set() bool {
 
 // NewKey has a random part: an older copy of the database hands out ids again,
 // and its files must not land on the objects of another copy.
-func (s S3) NewKey(id int64) string { return s.Bucket + "/" + Key(id) + "-" + randomHex() }
+func (s S3) NewKey(ws, id int64) string { return s.Bucket + "/" + Key(ws, id) + "-" + randomHex() }
 
 func randomHex() string {
 	b := make([]byte, 6)

@@ -71,7 +71,7 @@ func moveOne(ctx context.Context, st store.Store, d Disk, src, dst Storage, f mo
 	if n != f.Size {
 		return false, fmt.Errorf("%s gave %d bytes, the db says %d", f.Storage, n, f.Size)
 	}
-	key := dst.NewKey(f.ID)
+	key := dst.NewKey(f.WS, f.ID)
 	if err := dst.Put(ctx, key, d.tmp(f.ID), n); err != nil {
 		return false, err
 	}

@@ -206,7 +206,8 @@ func TestAdvHookLimitBeforeBody(t *testing.T) {
 	general := channels(t, srv, admin)["general"]["id"].(string)
 	advSet(t, srv, admin, map[string]any{"webhook.per_s": 1})
 	_, token, _ := newHook(t, srv, admin, general, "s3cret")
-	if code, body, _ := hookPost(t, srv, "/hooks/"+token+"/slack", []byte(`{"text":"one"}`)); code != 401 {
+	push := []byte(`{}`)
+	if code, body, _ := hookPost(t, srv, "/hooks/"+token+"/github", push, "X-GitHub-Event", "ping", "X-Hub-Signature-256", "sha256="+advSign("s3cret", push)); code != 200 {
 		t.Fatalf("first: %d %s", code, body)
 	}
 	before := advCount(t, db, general)
@@ -543,7 +544,7 @@ func TestAdvHookArchived(t *testing.T) {
 	srv, db := newServer(t)
 	admin := setup(t, srv)
 	ch := createChannel(t, srv, admin, "old", "public")
-	_, token, _ := newHook(t, srv, admin, ch, "")
+	id, token, _ := newHook(t, srv, admin, ch, "")
 	db.DB().Exec("UPDATE channels SET archived_at = 1 WHERE id = ?", ch)
 	if c, body, _ := hookPost(t, srv, "/hooks/"+token, []byte(`{"text":"x"}`)); c != 404 {
 		t.Errorf("post into archived: %d %s", c, body)
@@ -553,6 +554,22 @@ func TestAdvHookArchived(t *testing.T) {
 	}
 	if c, out := call(t, srv, "POST", "/api/admin/webhooks", admin, map[string]any{"channel_id": ch, "name": "x"}); c != 400 {
 		t.Errorf("create on archived: %d %v", c, out)
+	}
+	// the list says so, and unarchiving lifts it
+	paused := func() any {
+		_, out := call(t, srv, "GET", "/api/admin/webhooks", admin, nil)
+		return out["webhooks"].([]any)[0].(map[string]any)["paused"]
+	}
+	if p := paused(); p != true {
+		t.Errorf("paused: %v", p)
+	}
+	// a rename leaves it where it is
+	if c, out := call(t, srv, "PATCH", "/api/admin/webhooks/"+id, admin, map[string]any{"name": "y", "channel_id": ch}); c != 200 || out["paused"] != true {
+		t.Errorf("rename while paused: %d %v", c, out)
+	}
+	db.DB().Exec("UPDATE channels SET archived_at = NULL WHERE id = ?", ch)
+	if p := paused(); p != false {
+		t.Errorf("paused after unarchive: %v", p)
 	}
 }
 

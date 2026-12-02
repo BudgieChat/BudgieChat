@@ -34,7 +34,7 @@ func TestUploadSteps(t *testing.T) {
 	d := Disk{Dir: t.TempDir()}
 
 	// reserve the request length, store the real size, give the rest back
-	f, err := db.Files().Reserve(ctx, ws, user, "attachment", "a.txt", "text/plain", 500, 0, "disk", Key)
+	f, err := db.Files().Reserve(ctx, ws, user, "attachment", "a.txt", "text/plain", 500, 0, "disk", func(id int64) string { return Key(ws, id) })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,11 +46,11 @@ func TestUploadSteps(t *testing.T) {
 	var state, key string
 	var size int64
 	db.DB().QueryRow("SELECT state, storage_key, size FROM files WHERE id = ?", id).Scan(&state, &key, &size)
-	if state != "ready" || key != Key(id) || size != 5 || used(t, db, ws) != 5 {
+	if state != "ready" || key != Key(ws, id) || size != 5 || used(t, db, ws) != 5 {
 		t.Fatalf("after confirm: %s %s %d, used %d", state, key, size, used(t, db, ws))
 	}
 	// cleanup took the row while the bytes were stored: they go too
-	g, _ := db.Files().Reserve(ctx, ws, user, "attachment", "b.txt", "text/plain", 5, 0, "disk", Key)
+	g, _ := db.Files().Reserve(ctx, ws, user, "attachment", "b.txt", "text/plain", 5, 0, "disk", func(id int64) string { return Key(ws, id) })
 	d.writeTmp(g.ID, strings.NewReader("hello"))
 	db.Files().Cancel(ctx, ws, g.ID, 5)
 	if err := confirm(ctx, db, d, d.tmp(g.ID), g, 5, 5); !errors.Is(err, errGone) {
@@ -68,7 +68,7 @@ func TestCleanupAndReconcile(t *testing.T) {
 	ws, user := testdb.Seed(t, db)
 	d := Disk{Dir: t.TempDir()}
 	upload := func(kind string, size int64, age time.Duration, ready bool) int64 {
-		f, err := db.Files().Reserve(ctx, ws, user, kind, "f", "text/plain", size, 0, "disk", Key)
+		f, err := db.Files().Reserve(ctx, ws, user, kind, "f", "text/plain", size, 0, "disk", func(id int64) string { return Key(ws, id) })
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -107,7 +107,7 @@ func TestCleanupAndReconcile(t *testing.T) {
 	if used(t, db, ws) != 110 {
 		t.Fatalf("used after: %d", used(t, db, ws))
 	}
-	for _, p := range []string{d.tmp(stuck), d.path(Key(unused))} {
+	for _, p := range []string{d.tmp(stuck), d.path(Key(ws, unused))} {
 		if _, err := os.Stat(p); !os.IsNotExist(err) {
 			t.Fatalf("%s still on disk", p)
 		}
@@ -119,7 +119,7 @@ func TestCleanupAndReconcile(t *testing.T) {
 	if err != nil || used(t, db, ws) != 110 || dbBytes != 90 || diskBytes != 90 {
 		t.Fatalf("reconcile: used %d, db %d, disk %d, %v", used(t, db, ws), dbBytes, diskBytes, err)
 	}
-	os.Remove(d.path(Key(recent)))
+	os.Remove(d.path(Key(ws, recent)))
 	if _, diskBytes, _ := Reconcile(ctx, db, d); diskBytes != 50 {
 		t.Fatalf("disk after a lost file: %d", diskBytes)
 	}
@@ -132,15 +132,15 @@ func TestCleanupAndReconcile(t *testing.T) {
 		os.Chtimes(p, mod, mod)
 		return p
 	}
-	os.Chtimes(d.path(Key(avatar)), old, old)
-	put(d.path(Key(999)), old)                         // a crash, or an older db restored
-	put(d.lost(997), time.Now().Add(-31*24*time.Hour)) // nobody claimed it for 30 days
-	put(d.tmp(995), time.Now().Add(-5*time.Hour))      // a dead upload
-	kept := []string{put(d.path(Key(998)), time.Now()), put(d.tmp(996), time.Now()), d.path(Key(avatar)), d.tmp(fresh)}
+	os.Chtimes(d.path(Key(ws, avatar)), old, old)
+	put(d.path(Key(ws, 999)), old)                         // a crash, or an older db restored
+	put(d.lost(ws, 997), time.Now().Add(-31*24*time.Hour)) // nobody claimed it for 30 days
+	put(d.tmp(995), time.Now().Add(-5*time.Hour))          // a dead upload
+	kept := []string{put(d.path(Key(ws, 998)), time.Now()), put(d.tmp(996), time.Now()), d.path(Key(ws, avatar)), d.tmp(fresh)}
 	if _, _, err := Reconcile(ctx, db, d); err != nil {
 		t.Fatal(err)
 	}
-	for p, want := range map[string]bool{d.path(Key(999)): false, d.lost(999): true, d.lost(997): false, d.tmp(995): false} {
+	for p, want := range map[string]bool{d.path(Key(ws, 999)): false, d.lost(ws, 999): true, d.lost(ws, 997): false, d.tmp(995): false} {
 		if _, err := os.Stat(p); (err == nil) != want {
 			t.Errorf("%s there: %v, want %v", p, err == nil, want)
 		}
@@ -158,10 +158,10 @@ func TestCleanupAndReconcile(t *testing.T) {
 	if _, _, err := Reconcile(ctx, db, d); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(d.path(Key(999))); err != nil {
+	if _, err := os.Stat(d.path(Key(ws, 999))); err != nil {
 		t.Fatalf("lost file not back: %v", err)
 	}
-	if _, err := os.Stat(d.lost(999)); !os.IsNotExist(err) {
+	if _, err := os.Stat(d.lost(ws, 999)); !os.IsNotExist(err) {
 		t.Fatalf("lost copy left: %v", err)
 	}
 }
@@ -207,14 +207,14 @@ func TestUploadKeepsFilesOnDisk(t *testing.T) {
 	db := testdb.New(t)
 	ws, user := testdb.Seed(t, db)
 	d := Disk{Dir: t.TempDir()}
-	os.MkdirAll(filepath.Dir(d.path(Key(7))), 0o750)
-	os.WriteFile(d.path(Key(7)), []byte("newer db"), 0o600)
+	os.MkdirAll(filepath.Dir(d.path(Key(ws, 7))), 0o750)
+	os.WriteFile(d.path(Key(ws, 7)), []byte("newer db"), 0o600)
 
 	os.WriteFile(d.tmp(7), []byte("in between"), 0o600)
-	if err := d.Put(ctx, Key(7), d.tmp(7), 0); !errors.Is(err, fs.ErrExist) {
+	if err := d.Put(ctx, Key(ws, 7), d.tmp(7), 0); !errors.Is(err, fs.ErrExist) {
 		t.Fatalf("move over a stored file: %v", err)
 	}
-	if b, _ := os.ReadFile(d.path(Key(7))); string(b) != "newer db" {
+	if b, _ := os.ReadFile(d.path(Key(ws, 7))); string(b) != "newer db" {
 		t.Fatalf("stored file overwritten: %q", b)
 	}
 
@@ -226,7 +226,7 @@ func TestUploadKeepsFilesOnDisk(t *testing.T) {
 	if len(ids) != 1 {
 		t.Fatalf("reserved %v", ids)
 	}
-	if b, _ := os.ReadFile(d.path(Key(ids[0]))); string(b) != "not ours" {
+	if b, _ := os.ReadFile(d.path(Key(ws, ids[0]))); string(b) != "not ours" {
 		t.Fatalf("failed save removed another file: %q", b)
 	}
 	if _, err := os.Stat(d.tmp(ids[0])); !errors.Is(err, fs.ErrNotExist) {

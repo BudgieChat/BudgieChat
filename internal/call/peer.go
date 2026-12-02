@@ -234,7 +234,17 @@ func (b streamBuffer) WriteWithAttributes(p []byte, a packetio.Attributes) (int,
 	return b.Buffer.Write(p, a)
 }
 
-// checkAnswer refuses an answer that is not for our six fixed tracks. Pion takes any
+// sections is the media of an offer by mid: the client's mic and screen, three
+// voices, the screen at mid 5, then the rest of the voices.
+var sections = func() []string {
+	s := []string{"audio", "video", "audio", "audio", "audio", "video"}
+	for range audioSlots - 3 {
+		s = append(s, "audio")
+	}
+	return s
+}()
+
+// checkAnswer refuses an answer that is not for our fixed tracks. Pion takes any
 // valid SDP, and some of it (a section left out, two SSRCs in a section) crashes a
 // goroutine of its own, out of reach of recover: one client would take the server down.
 func checkAnswer(answer string) error {
@@ -242,7 +252,7 @@ func checkAnswer(answer string) error {
 	if err := d.UnmarshalString(answer); err != nil {
 		return err
 	}
-	kinds := [...]string{"audio", "video", "audio", "audio", "audio", "video"}
+	kinds := sections
 	if len(d.MediaDescriptions) != len(kinds) {
 		return fmt.Errorf("%d media sections", len(d.MediaDescriptions))
 	}
@@ -353,18 +363,28 @@ func (p *peer) negotiate() (string, error) {
 	if _, err := p.pc.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, recv); err != nil {
 		return "", err
 	}
-	for i := range p.voices {
-		s, err := p.addSlot(opus, audioClock, "voice"+strconv.Itoa(i), false)
-		if err != nil {
-			return "", err
+	addVoices := func(from, to int) error {
+		for i := from; i < to; i++ {
+			s, err := p.addSlot(opus, audioClock, "voice"+strconv.Itoa(i), false)
+			if err != nil {
+				return err
+			}
+			p.voices[i] = s
 		}
-		p.voices[i] = s
+		return nil
+	}
+	// clients find the screen at mid 5, so the voices past the third come after it
+	if err := addVoices(0, 3); err != nil {
+		return "", err
 	}
 	s, err := p.addSlot(vp8, videoClock, "screen", true)
 	if err != nil {
 		return "", err
 	}
 	p.screen = s
+	if err := addVoices(3, audioSlots); err != nil {
+		return "", err
+	}
 	p.pc.OnTrack(p.onTrack)
 	p.pc.OnConnectionStateChange(p.onState)
 

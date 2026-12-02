@@ -189,14 +189,14 @@ func testUsers(t *testing.T, st store.Store) {
 	// name and dnd change only when asked; a nil dnd with setDND ends it
 	name, since := "Ada", time.Now().Truncate(time.Millisecond)
 	until := since.Add(time.Hour)
-	must(t, st.Users().Update(ctx, admin, &name, nil, false, nil, true, &model.DND{Since: since, Until: &until, Focus: true}))
+	must(t, st.Users().Update(ctx, admin, &name, nil, false, nil, true, &model.DND{Since: since, Until: &until, Mode: "meeting"}))
 	must(t, st.Users().Update(ctx, admin, nil, nil, false, nil, false, nil))
 	if got, _ := st.Users().Get(ctx, admin); got.DisplayName != "Ada" || got.DND == nil || !got.DND.Since.Equal(since) ||
-		got.DND.Until == nil || !got.DND.Until.Equal(until) || !got.DND.Focus {
+		got.DND.Until == nil || !got.DND.Until.Equal(until) || got.DND.Mode != "meeting" {
 		t.Fatalf("update: %+v %+v", got, got.DND)
 	}
 	must(t, st.Users().Update(ctx, admin, nil, nil, false, nil, true, &model.DND{Since: since}))
-	if got, _ := st.Users().Get(ctx, admin); got.DND == nil || got.DND.Until != nil || got.DND.Focus {
+	if got, _ := st.Users().Get(ctx, admin); got.DND == nil || got.DND.Until != nil || got.DND.Mode != "" {
 		t.Fatalf("dnd until turned off: %+v", got.DND)
 	}
 	must(t, st.Users().Update(ctx, admin, nil, nil, false, nil, true, nil))
@@ -848,6 +848,15 @@ func testMessages(t *testing.T, st store.Store) {
 	if done, _ := st.Messages().Unreact(ctx, m.ID, admin, "🎉"); done {
 		t.Fatal("unreact twice changed something")
 	}
+	if done, _ := st.Messages().Pin(ctx, m.ID, admin); !done {
+		t.Fatal("pin")
+	}
+	if done, _ := st.Messages().Pin(ctx, m.ID, admin); done {
+		t.Fatal("pin twice changed something")
+	}
+	if got, _ := st.Messages().Pinned(ctx, ch); len(got) != 1 || got[0].ID != m.ID || got[0].PinnedBy == nil || *got[0].PinnedBy != admin {
+		t.Fatalf("pinned: %+v", got)
+	}
 	if done, _ := st.Messages().Delete(ctx, m.ID); !done {
 		t.Fatal("delete")
 	}
@@ -857,8 +866,39 @@ func testMessages(t *testing.T, st store.Store) {
 	if _, err := st.Messages().Edit(ctx, m.ID, "again"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("edit deleted: %v", err)
 	}
-	if got, _ := st.Messages().Get(ctx, m.ID); !got.Deleted || got.Body != "" || string(got.Reactions) != "[]" {
+	if got, _ := st.Messages().Get(ctx, m.ID); !got.Deleted || got.Body != "" || string(got.Reactions) != "[]" || got.PinnedBy != nil {
 		t.Fatalf("deleted: %+v", got)
+	}
+	if got, _ := st.Messages().Pinned(ctx, ch); len(got) != 0 {
+		t.Fatalf("a deleted message stays pinned: %+v", got)
+	}
+
+	// pins per channel: the last pinned first, up to MaxPins
+	var last int64
+	for range store.MaxPins {
+		p, err := st.Messages().InsertTop(ctx, ws, other, admin, clientID(), "pin me")
+		must(t, err)
+		if done, err := st.Messages().Pin(ctx, p.ID, admin); !done || err != nil {
+			t.Fatalf("pin %d: %v", p.ID, err)
+		}
+		last = p.ID
+	}
+	more, err := st.Messages().InsertTop(ctx, ws, other, admin, clientID(), "one more")
+	must(t, err)
+	if _, err := st.Messages().Pin(ctx, more.ID, admin); !errors.Is(err, store.ErrQuota) {
+		t.Fatalf("past MaxPins: %v", err)
+	}
+	if got, _ := st.Messages().Pinned(ctx, other); len(got) != store.MaxPins || got[0].ID != last {
+		t.Fatalf("pinned list: %d, first %d", len(got), got[0].ID)
+	}
+	if done, _ := st.Messages().Unpin(ctx, last); !done {
+		t.Fatal("unpin")
+	}
+	if done, _ := st.Messages().Unpin(ctx, last); done {
+		t.Fatal("unpin twice changed something")
+	}
+	if done, _ := st.Messages().Pin(ctx, more.ID, admin); !done {
+		t.Fatal("pin after an unpin")
 	}
 
 	// search: every word, as prefixes, newest first, only the user's channels
@@ -1132,6 +1172,10 @@ func testJobs(t *testing.T, st store.Store) {
 	if due, _ := st.Notify().Due(ctx, now, 10); len(due) != 0 {
 		t.Fatalf("due too early: %+v", due)
 	}
+	upsert(now) // the user left the desk: a sooner message brings the job's time closer
+	if due, _ := st.Notify().Due(ctx, now, 10); len(due) != 1 || due[0].Count != 3 {
+		t.Fatalf("sooner message: %+v", due)
+	}
 	must(t, st.Notify().Pushed(ctx, key, now))
 	if due, _ := st.Notify().Due(ctx, now.Add(time.Hour), 10); len(due) != 0 {
 		t.Fatal("a pushed job is due")
@@ -1150,7 +1194,7 @@ func testJobs(t *testing.T, st store.Store) {
 		t.Fatal("dropped job is due")
 	}
 
-	// focus mode: a held job keeps its break time; an urgent message ends the
+	// dnd modes: a held job keeps its break time; an urgent message ends the
 	// hold and brings the time closer; Release makes held jobs due now
 	put := func(j model.Job) {
 		t.Helper()
@@ -1189,11 +1233,11 @@ func testJobs(t *testing.T, st store.Store) {
 		t.Fatalf("release: %+v", due)
 	}
 	since := now.Add(-time.Minute)
-	must(t, st.Users().Update(ctx, bob, nil, nil, false, nil, true, &model.DND{Since: since, Focus: true}))
-	if due, _ := st.Notify().Due(ctx, now, 10); len(due) != 1 || due[0].DND == nil || !due[0].DND.Since.Equal(since) || !due[0].DND.Focus {
+	must(t, st.Users().Update(ctx, bob, nil, nil, false, nil, true, &model.DND{Since: since, Mode: "meeting"}))
+	if due, _ := st.Notify().Due(ctx, now, 10); len(due) != 1 || due[0].DND == nil || !due[0].DND.Since.Equal(since) || due[0].DND.Mode != "meeting" {
 		t.Fatalf("dnd of a due job: %+v", due)
 	}
-	if list, _, _ := st.Notify().Recipients(ctx, ch, m.ID, 0, []int64{bob}); len(list) != 1 || list[0].DND == nil || !list[0].DND.Focus {
+	if list, _, _ := st.Notify().Recipients(ctx, ch, m.ID, 0, []int64{bob}); len(list) != 1 || list[0].DND == nil || list[0].DND.Mode != "meeting" {
 		t.Fatalf("dnd of a recipient: %+v", list)
 	}
 	must(t, st.Users().Update(ctx, bob, nil, nil, false, nil, true, nil))
@@ -1989,7 +2033,7 @@ func testCallLines(t *testing.T, st store.Store) {
 		t.Fatalf("search: %v %v", found, err)
 	}
 
-	// a job goes back to a message that notifies: a missed call does, another line does not
+	// a job goes back to a message that notifies: a missed call or a start does, an end does not
 	now := time.Now()
 	job := func(m model.Message) {
 		t.Helper()
@@ -2018,13 +2062,29 @@ func testCallLines(t *testing.T, st store.Store) {
 	before, err := st.Messages().InsertTop(ctx, ws, ch, admin, clientID(), "x")
 	must(t, err)
 	job(before)
-	_, err = st.Messages().InsertCall(ctx, ws, ch, admin, started, false)
+	_, err = st.Messages().InsertCall(ctx, ws, ch, admin, `{"event":"ended","by":"1","seconds":5,"people":2}`, false)
 	must(t, err)
 	last, err := st.Messages().InsertTop(ctx, ws, ch, admin, clientID(), "x")
 	must(t, err)
 	job(last)
 	if got := back(last); got != before.ID {
 		t.Fatalf("job went to %d, past the line to %d", got, before.ID)
+	}
+
+	// the end of a call drops the jobs still waiting on its start, and only those
+	must(t, st.Notify().Drop(ctx, model.JobKey{UserID: bob, ChannelID: ch}))
+	start, err := st.Messages().InsertCall(ctx, ws, ch, admin, started, true)
+	must(t, err)
+	if cursor(bob) == *start.Seq {
+		t.Fatal("an unread line moved bob")
+	}
+	job(start)
+	must(t, st.Notify().UpsertJobs(ctx, []model.Job{{UserID: carol, ChannelID: ch, MessageID: last.ID, RunAt: now}}))
+	must(t, st.Notify().DropCallPending(ctx, ch))
+	list, err := st.Notify().Due(ctx, now.Add(time.Second), 10)
+	must(t, err)
+	if len(list) != 1 || list[0].UserID != carol {
+		t.Fatalf("jobs after the end: %+v", list)
 	}
 }
 
@@ -2231,6 +2291,25 @@ func testWebhooks(t *testing.T, st store.Store) {
 	}
 	if list, _ := st.Channels().Hooks(ctx, other); len(list) != 1 || list[0].ID != c.ID {
 		t.Fatalf("other hooks: %+v", list)
+	}
+
+	// an update renames the bot user; nil takes the secret off
+	ch2, err := st.Channels().Create(ctx, ws, "public", "ci", admin)
+	must(t, err)
+	must(t, st.Channels().UpdateHook(ctx, ws, b.ID, ch2, "Sentry prod", &secret))
+	must(t, st.Channels().UpdateHook(ctx, ws, a.ID, ch, "GitHub", nil))
+	if got, err := st.Channels().Hook(ctx, []byte("hb")); err != nil || got.ChannelID != ch2 || got.Name != "Sentry prod" ||
+		got.Secret == nil || *got.Secret != "s" {
+		t.Fatalf("updated: %+v %v", got, err)
+	}
+	if got, _ := st.Channels().Hook(ctx, []byte("ha2")); got.Secret != nil {
+		t.Fatalf("secret not taken off: %+v", got)
+	}
+	if err := st.Channels().UpdateHook(ctx, other, a.ID, ch, "x", nil); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("update from another workspace: %v", err)
+	}
+	if u, _ := st.Users().Get(ctx, a.UserID); u.DisplayName != "GitHub" {
+		t.Fatalf("another workspace renamed the bot: %+v", u)
 	}
 
 	// the user stays, so old messages keep the name

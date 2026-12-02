@@ -112,7 +112,7 @@ func TestSetRejects(t *testing.T) {
 	if err := db.DB().QueryRow("SELECT count(*) FROM settings").Scan(&n); err != nil || n != 0 {
 		t.Fatalf("row count %d, err %v", n, err)
 	}
-	if got := Get[int](s, ws, "notify.debounce_s"); got != 10 {
+	if got := Get[int](s, ws, "notify.debounce_s"); got != 0 {
 		t.Errorf("notify.debounce_s = %d, want default", got)
 	}
 }

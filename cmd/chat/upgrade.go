@@ -43,7 +43,7 @@ func mustReleaseKey(s string) ed25519.PublicKey {
 // upgrade puts the newest release in place of this binary and restarts the service.
 // ponytail: open binaries only; the pro channel comes with budgie-cloud's /v1/download and the bdg_ key
 func upgrade(ctx context.Context, out io.Writer) error {
-	// the open release has no Pro module: focus mode would be gone
+	// the open release has no Pro module: Pro features would be gone
 	if proRevision != "" && os.Getenv("BUDGIE_URL") == "" {
 		return errors.New("this is a Pro build and the public release is the open one; " +
 			"set BUDGIE_URL to the folder of your Pro release, or ask Budgie for the new binary")

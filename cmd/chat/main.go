@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
@@ -199,7 +200,11 @@ func run() error {
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return err
 	}
-	db, err := sqlite.Open(ctx, filepath.Join(dataDir, "budgie.db"))
+	var proMigrations fs.FS
+	if p := pro.Get(); p != nil {
+		proMigrations = p.Migrations()
+	}
+	db, err := sqlite.OpenPro(ctx, filepath.Join(dataDir, "budgie.db"), proMigrations)
 	if err != nil {
 		return err
 	}
@@ -295,12 +300,14 @@ func run() error {
 		Handler: server.New(server.Deps{Store: db, Settings: st, Auth: a, Hub: hub, Disk: disk, Push: sender,
 			License: lic, SetupCode: setupCode, Worker: worker, Calls: calls}),
 		ReadHeaderTimeout: 10 * time.Second,
+		// go's default is 1 MB; real requests, webhooks too, send a few KB
+		MaxHeaderBytes: 64 << 10,
 		// a body that never comes must not hold the conn, also on routes that do not read
 		// it. Uploads extend it with SetBodyDeadline; a websocket hijack clears it
 		ReadTimeout: 30 * time.Second,
 		IdleTimeout: 2 * time.Minute,
 	}
-	// after server.New, which gives it the reminders and focus mode
+	// after server.New, which gives it the reminders and the dnd modes
 	bg.Go(func() { keep(ctx, "notify worker", worker.Run) })
 	// Shutdown does not wait for hijacked websockets
 	srv.RegisterOnShutdown(hub.CloseAll)

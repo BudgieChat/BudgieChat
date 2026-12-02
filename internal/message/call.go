@@ -26,7 +26,8 @@ func (h *Handler) DMSize(ctx context.Context, ws, channel, user int64) (int, err
 	return len(members), err
 }
 
-// WriteCall writes a call's line. Only a missed call notifies. No write rule of the
+// WriteCall writes a call's line. A started or missed line notifies like a message;
+// an ended one drops the pushes still waiting on the call. No write rule of the
 // channel applies: the call ran, and an encrypted dm gets no text from it.
 func (h *Handler) WriteCall(ctx context.Context, ws, channel int64, line model.CallLine) error {
 	raw, err := json.Marshal(line)
@@ -41,10 +42,16 @@ func (h *Handler) WriteCall(ctx context.Context, ws, channel int64, line model.C
 		var to map[int64]int64
 		err = h.st.Tx(ctx, func(tx store.Store) error {
 			var err error
-			if m, err = tx.Messages().InsertCall(ctx, ws, channel, line.By, string(raw), line.Missed); err != nil {
+			notifies := line.Missed || line.Event == "started"
+			if m, err = tx.Messages().InsertCall(ctx, ws, channel, line.By, string(raw), notifies); err != nil {
 				return err
 			}
-			if line.Missed {
+			if line.Event == "ended" {
+				if err = tx.Notify().DropCallPending(ctx, channel); err != nil {
+					return err
+				}
+			}
+			if notifies {
 				if to, err = h.planNotify(ctx, tx, ws, m, nil, false); err != nil {
 					return err
 				}

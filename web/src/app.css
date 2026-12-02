@@ -1,0 +1,200 @@
+@import 'tailwindcss';
+
+/* Inter and JetBrains Mono, OFL 1.1 (licenses next to the files). Latin and
+   Latin Extended only, so Turkish fits. The browser loads a face when text needs it. */
+@font-face {
+  font-family: 'Inter';
+  src: url('./fonts/Inter-Regular-latin.woff2') format('woff2');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Inter';
+  src: url('./fonts/Inter-SemiBold-latin.woff2') format('woff2');
+  font-weight: 600;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Inter';
+  src: url('./fonts/Inter-Bold-latin.woff2') format('woff2');
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Inter';
+  src: url('./fonts/Inter-Italic-latin.woff2') format('woff2');
+  font-weight: 400;
+  font-style: italic;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Inter';
+  src: url('./fonts/Inter-BoldItalic-latin.woff2') format('woff2');
+  font-weight: 700;
+  font-style: italic;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'JetBrains Mono';
+  src: url('./fonts/JetBrainsMono-Regular-latin.woff2') format('woff2');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'JetBrains Mono';
+  src: url('./fonts/JetBrainsMono-Italic-latin.woff2') format('woff2');
+  font-weight: 400;
+  font-style: italic;
+  font-display: swap;
+}
+
+/* The design's colors. Text colors pass 4.5:1 on the grounds they sit on. */
+@theme {
+  --font-sans: Inter, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  --font-mono: 'JetBrains Mono', Menlo, Consolas, monospace;
+
+  --color-desk: #e7ebe4; /* behind the panels */
+  --color-panel: #fcfdfb;
+  --color-stage: #f4f6f1; /* behind the message cards */
+  --color-sage: #f1f4ef;
+  --color-hover: #eef1ec;
+  --color-tile: #e4eae1;
+  --color-line: #e3e8e0;
+  --color-edge: #d3dacf; /* button borders */
+  --color-field: #c9d1c5; /* input borders */
+
+  --color-ink: #18201b;
+  --color-ink-2: #4a544d;
+  --color-meta: #5f6a62; /* the 13px text */
+  --color-dim: #66716a; /* muted channels */
+  --color-faint: #8a948c;
+
+  --color-accent: #25379a;
+  --color-accent-dark: #1b2873;
+  --color-mine: #eeeff7; /* my messages, 8% accent on white */
+  --color-mine-line: #cfd3e9;
+  --color-error: #ff412b; /* borders and icons */
+  --color-error-text: #cc2a17;
+  --color-error-bg: #fde7e3;
+  --color-alarm-line: #f2b8ae;
+  --color-alarm-ink: #8a1c0f; /* text on error-bg */
+  --color-ok-text: #1f5c3a;
+  --color-ok-bg: #e3f1e8;
+  --color-ok-line: #bfddca;
+  --color-quiet: #fff8e5; /* do not disturb's card */
+  --color-quiet-line: #f3e3b3;
+
+  --color-mention: #b45309;
+  --color-mention-bg: #fff6d8;
+  --color-mention-line: #f0d68a;
+  --color-mention-chip: #fadf8e;
+  --color-mention-ink: #4a3200;
+  --color-new: #d97706;
+  --color-new-ink: #92400e;
+  --color-new-bg: #fdefc8;
+  --color-unread: #2b332e;
+  --color-online: #2e8b57;
+  --color-away: #b7791f;
+}
+
+html,
+body {
+  background: var(--color-desk);
+  color: var(--color-ink);
+  font-family: var(--font-sans);
+  overscroll-behavior: none;
+}
+
+/* message text size; inputs stay 16 on phones so iOS does not zoom */
+body {
+  font-size: 14px;
+}
+
+/* code shows what was typed, no ligatures */
+code,
+pre,
+kbd {
+  font-variant-ligatures: none;
+}
+
+/* in the base layer, so a utility like focus-visible:outline-none still wins */
+@layer base {
+  :where(a, button, input, select, textarea, summary):focus-visible {
+    outline: 3px solid var(--color-accent);
+    outline-offset: 2px;
+  }
+}
+
+/* Shared controls: 40 px buttons, 44 px inputs, 36 px icon-only actions. */
+@utility btn {
+  @apply inline-flex h-10 shrink-0 cursor-pointer items-center justify-center gap-2 rounded-xl border border-edge bg-white px-4 text-[13px] font-semibold whitespace-nowrap text-ink no-underline hover:bg-hover disabled:cursor-not-allowed disabled:opacity-50;
+}
+@utility btn-primary {
+  @apply border-accent bg-accent font-bold text-white hover:bg-accent-dark;
+}
+@utility btn-danger {
+  @apply border-alarm-line text-error-text hover:bg-error-bg;
+}
+@utility btn-icon {
+  @apply inline-flex size-10 shrink-0 cursor-pointer items-center justify-center rounded-xl border border-edge bg-white text-ink hover:bg-hover disabled:cursor-not-allowed disabled:opacity-50;
+}
+@utility btn-ghost {
+  @apply inline-flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-[10px] border-0 bg-transparent text-ink hover:bg-hover;
+}
+@utility input {
+  @apply min-h-11 w-full rounded-xl border-[1.5px] border-field bg-white px-3.5 py-2.5 text-base leading-6 text-ink placeholder:text-meta md:text-sm focus:border-accent focus:outline-none;
+  /* the browser's own arrow ignores padding and sits on the edge, so draw it: 14 px in, like the text */
+  &:is(select) {
+    appearance: none;
+    padding-right: 38px;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='%2318201b'%3E%3Cpath fill-rule='evenodd' d='M1.646 4.646a.5.5 0 0 1 .708 0L8 10.293l5.646-5.647a.5.5 0 0 1 .708.708l-6 6a.5.5 0 0 1-.708 0l-6-6a.5.5 0 0 1 0-.708'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 14px center;
+    background-size: 14px;
+    cursor: pointer;
+  }
+}
+@utility link {
+  @apply font-semibold text-accent hover:text-accent-dark hover:underline;
+}
+/* security notes: a step to take (check), or a sign someone may be in between (alarm) */
+@utility check-card {
+  @apply flex flex-wrap items-center gap-2 rounded-[14px] border border-edge bg-white px-3.5 py-2.5 text-sm leading-normal text-ink;
+}
+@utility alarm-card {
+  @apply flex flex-wrap items-center gap-2 rounded-[14px] border border-alarm-line bg-error-bg px-3.5 py-2.5 text-sm leading-normal text-alarm-ink;
+}
+@utility label {
+  @apply text-xs font-bold text-meta;
+}
+@utility chip {
+  @apply inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-bold;
+}
+
+/* Code token colors; the server names the kinds. All pass 4.5:1 on the stage. */
+.tok-keyword {
+  color: #a626a4;
+}
+.tok-string {
+  color: #2e7d32;
+}
+.tok-comment {
+  color: #5f6a62;
+  font-style: italic;
+}
+.tok-number {
+  color: #8a5a00;
+}
+.tok-type {
+  color: #80530a;
+}
+.tok-function {
+  color: #2f5fc4;
+}
+.tok-operator {
+  color: #0b6e99;
+}

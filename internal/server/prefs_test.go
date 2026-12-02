@@ -13,7 +13,7 @@ func TestPatchMe(t *testing.T) {
 
 	code, me := call(t, srv, "PATCH", "/api/me", admin, map[string]any{"display_name": "  Ada L.  ", "dnd": map[string]any{"until": "2030-01-02T03:04:05Z"}})
 	if dnd, _ := me["dnd"].(map[string]any); code != 200 || me["display_name"] != "Ada L." || dnd["until"] != "2030-01-02T03:04:05Z" ||
-		dnd["focus"] != false || me["limits"] == nil {
+		dnd["mode"] != "" || me["limits"] == nil {
 		t.Fatalf("patch: %d %v", code, me)
 	}
 	if e := next(t, bobWS); e["type"] != "user.updated" || e["user"].(map[string]any)["display_name"] != "Ada L." {

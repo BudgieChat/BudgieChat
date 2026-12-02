@@ -16,6 +16,6 @@
 !/cmd/soak/chunks/0[01]?.json
 !/cmd/soak/chunks/020.json
 /.claude/
-# joins ../chat-pro, the closed Pro module, for official builds
+# joins ../budgie-cloud, which has the closed Pro module, for official builds
 go.work
 go.work.sum

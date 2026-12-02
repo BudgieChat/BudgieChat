@@ -3,6 +3,7 @@ package license
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"net/http"
 	"strings"
 	"testing"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/budgiechat/budgiechat/internal/realtime"
 	"github.com/budgiechat/budgiechat/internal/testdb"
+	"github.com/budgiechat/budgiechat/model"
 	"github.com/budgiechat/budgiechat/pro"
 )
 
@@ -30,7 +32,46 @@ func (fakePro) Verify(file []byte, uid string) (pro.License, error) {
 
 func (fakePro) Routes(pro.Host) map[string]http.HandlerFunc { return nil }
 
-func (fakePro) Focus(since, now time.Time) (bool, time.Time) { return true, now.Add(time.Minute) }
+func (fakePro) Migrations() fs.FS { return nil }
+
+func (fakePro) DNDModes() map[string]pro.DNDMode {
+	return map[string]pro.DNDMode{"focus": {Feature: "focus_mode",
+		Quiet: func(since, now time.Time) (bool, time.Time) { return true, now.Add(time.Minute) }}}
+}
+
+func TestDNDRule(t *testing.T) {
+	ctx := context.Background()
+	db := testdb.New(t)
+	ws, _ := testdb.Seed(t, db)
+	w, _ := db.Workspaces().Get(ctx, ws)
+	end := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	db.Workspaces().SetLicense(ctx, ws, "ok|"+w.UID+"|focus_mode|"+end.Format(time.RFC3339))
+	s, err := Load(ctx, db, fakePro{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.now = func() time.Time { return end.Add(-time.Hour) }
+	for _, tt := range []struct {
+		dnd  *model.DND
+		rule bool
+	}{
+		{nil, false},
+		{&model.DND{}, false},
+		{&model.DND{Mode: "focus"}, true},
+		{&model.DND{Mode: "meeting"}, false}, // the module has no such mode
+	} {
+		if got := s.DNDRule(ws, tt.dnd) != nil; got != tt.rule {
+			t.Errorf("%+v: rule %v", tt.dnd, got)
+		}
+	}
+	s.now = func() time.Time { return end.Add(Grace) }
+	if s.DNDRule(ws, &model.DND{Mode: "focus"}) != nil {
+		t.Error("rule after the license ended")
+	}
+	if open, _ := Load(ctx, db, nil, nil); open.DNDRule(ws, &model.DND{Mode: "focus"}) != nil {
+		t.Error("rule in the open source build")
+	}
+}
 
 func TestOnAndGrace(t *testing.T) {
 	ctx := context.Background()

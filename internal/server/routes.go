@@ -68,7 +68,7 @@ func New(d Deps) http.Handler {
 	}
 	if d.Worker != nil {
 		d.Worker.Reminders = messages
-		d.Worker.Focus = func(ws int64) notify.Focus { return lic.Focus(ws) }
+		d.Worker.DNDRule = lic.DNDRule
 		d.Worker.Publish = hub.Publish
 		d.Worker.Digest = deliver.Digest
 	}
@@ -135,6 +135,9 @@ func New(d Deps) http.Handler {
 	mux.Handle("DELETE /api/messages/{id}", a.Require(writes.wrap(messages.Delete)))
 	mux.Handle("PUT /api/messages/{id}/reactions/{emoji}", a.Require(writes.wrap(messages.React)))
 	mux.Handle("DELETE /api/messages/{id}/reactions/{emoji}", a.Require(writes.wrap(messages.Unreact)))
+	mux.Handle("PUT /api/messages/{id}/pin", a.Require(writes.wrap(messages.Pin)))
+	mux.Handle("DELETE /api/messages/{id}/pin", a.Require(writes.wrap(messages.Unpin)))
+	mux.Handle("GET /api/channels/{id}/pins", a.Require(messages.Pinned))
 	mux.Handle("POST /api/reminders", a.Require(writes.wrap(messages.CreateReminder)))
 	mux.Handle("GET /api/reminders", a.Require(messages.ListReminders))
 	mux.Handle("POST /api/reminders/{id}/done", a.Require(writes.wrap(messages.DoneReminder)))
@@ -157,10 +160,11 @@ func New(d Deps) http.Handler {
 	mux.Handle("GET /api/admin/storage", a.RequireAdmin(uploads.Storage))
 	mux.Handle("POST /api/admin/storage/test", a.RequireAdmin(writes.wrap(uploads.TestStorage)))
 
-	hooks := &webhooks{db: db, hub: hub, msgs: messages, limit: newHookLimit(st)}
+	hooks := &webhooks{db: db, hub: hub, msgs: messages, limit: newHookLimit(st), seen: newDeliveries()}
 	mux.Handle("GET /api/admin/webhooks", a.RequireAdmin(hooks.list))
 	mux.Handle("POST /api/admin/webhooks", a.RequireAdmin(writes.wrap(hooks.create)))
 	mux.Handle("POST /api/admin/webhooks/{id}/token", a.RequireAdmin(writes.wrap(hooks.token)))
+	mux.Handle("PATCH /api/admin/webhooks/{id}", a.RequireAdmin(writes.wrap(hooks.update)))
 	mux.Handle("DELETE /api/admin/webhooks/{id}", a.RequireAdmin(hooks.delete))
 	// no session and no Origin: senders are servers, the token in the url is the key
 	mux.HandleFunc("POST /hooks/{token}", hooks.receive)

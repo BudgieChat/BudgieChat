@@ -3,6 +3,7 @@ package testdb
 
 import (
 	"context"
+	"io/fs"
 	"path/filepath"
 	"testing"
 
@@ -12,7 +13,13 @@ import (
 // New opens a fresh migrated database in a temp dir and closes it when the test ends.
 func New(t testing.TB) *sqlite.Store {
 	t.Helper()
-	db, err := sqlite.Open(context.Background(), filepath.Join(t.TempDir(), "test.db"))
+	return NewPro(t, nil)
+}
+
+// NewPro is New with the Pro module's migrations too.
+func NewPro(t testing.TB, pro fs.FS) *sqlite.Store {
+	t.Helper()
+	db, err := sqlite.OpenPro(context.Background(), filepath.Join(t.TempDir(), "test.db"), pro)
 	if err != nil {
 		t.Fatal(err)
 	}

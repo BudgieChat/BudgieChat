@@ -24,7 +24,8 @@ const msgCols = `m.id, m.channel_id, m.user_id, m.parent_id, m.seq, m.client_id,
 		FROM files WHERE message_id = m.id), '[]'),
 	CASE WHEN m.e2e IS NOT NULL THEN json_set(m.e2e, '$.keys', json((SELECT json_group_array(json_object(
 		'user_id', CAST(k.user_id AS TEXT), 'kid', CAST(k.kid AS TEXT), 'enc', k.enc) ORDER BY k.user_id, k.kid)
-		FROM message_keys k WHERE k.message_id = m.id))) END, m.ref_id, m.call`
+		FROM message_keys k WHERE k.message_id = m.id))) END, m.ref_id, m.call,
+	(SELECT pinned_by FROM pinned_messages WHERE message_id = m.id)`
 
 const msgFrom = " FROM messages m LEFT JOIN threads t ON t.root_id = m.id "
 
@@ -40,7 +41,7 @@ func scanInto(r *sql.Rows, m *model.Message, before ...any) error {
 	var reactions, files string
 	var e2e, call *string
 	err := r.Scan(append(before, &m.ID, &m.ChannelID, &m.UserID, &m.ParentID, &m.Seq, &clientID, &m.Body, &m.EditedAt,
-		&m.Deleted, &m.CreatedAt, &m.ReplyCount, &m.LastReplyAt, &reactions, &files, &e2e, &m.RefID, &call)...)
+		&m.Deleted, &m.CreatedAt, &m.ReplyCount, &m.LastReplyAt, &reactions, &files, &e2e, &m.RefID, &call, &m.PinnedBy)...)
 	m.ClientID = uuidText(clientID)
 	m.Reactions, m.Files = []byte(reactions), []byte(files)
 	if e2e != nil {
@@ -118,9 +119,9 @@ func (s messages) InsertTop(ctx context.Context, ws, channelID, userID int64, cl
 }
 
 // InsertCall writes a call's line. It takes the next seq like InsertTop, but whoever
-// had read everything still has, the writer no more than others. A missed call stays
-// unread for those who were called.
-func (s messages) InsertCall(ctx context.Context, ws, channelID, userID int64, call string, missed bool) (model.Message, error) {
+// had read everything still has, the writer no more than others. An unread line
+// (started, or missed) stays unread for everyone but the writer.
+func (s messages) InsertCall(ctx context.Context, ws, channelID, userID int64, call string, unread bool) (model.Message, error) {
 	var id int64
 	err := s.atomic(ctx, func(s *Store) error {
 		var seq int64
@@ -130,7 +131,7 @@ func (s messages) InsertCall(ctx context.Context, ws, channelID, userID int64, c
 		}
 		if _, err := s.wr().ExecContext(ctx, `UPDATE channel_members SET last_read_seq = ?2
 			WHERE channel_id = ?1 AND last_read_seq = ?2 - 1 AND (NOT ?3 OR user_id = ?4)`,
-			channelID, seq, missed, userID); err != nil {
+			channelID, seq, unread, userID); err != nil {
 			return err
 		}
 		return s.wr().QueryRowContext(ctx, `INSERT INTO messages (id, workspace_id, channel_id, user_id, seq, client_id, body, call)
@@ -278,7 +279,7 @@ func (s messages) Delete(ctx context.Context, id int64) (bool, error) {
 		}
 		done = true
 		for _, q := range []string{"DELETE FROM mentions WHERE message_id = ?", "DELETE FROM reactions WHERE message_id = ?",
-			"DELETE FROM message_keys WHERE message_id = ?"} {
+			"DELETE FROM message_keys WHERE message_id = ?", "DELETE FROM pinned_messages WHERE message_id = ?"} {
 			if _, err := s.wr().ExecContext(ctx, q, id); err != nil {
 				return err
 			}
@@ -304,9 +305,9 @@ func (s messages) Delete(ctx context.Context, id int64) (bool, error) {
 		// their own, and for a mentions level channel one that mentions them.
 		// Otherwise the job ends. Only the last 100 are looked at, through the
 		// (channel_id, seq) or (parent_id, id) index: a whole channel scan under
-		// the writer took 80 ms at 300k messages. A call's line notifies only when missed.
+		// the writer took 80 ms at 300k messages. A call's line notifies when started or missed.
 		recent := `SELECT id, user_id FROM messages WHERE channel_id = ?2 AND parent_id IS NULL AND deleted_at IS NULL
-			AND (call IS NULL OR json_extract(call, '$.missed'))
+			AND (call IS NULL OR json_extract(call, '$.missed') OR json_extract(call, '$.event') = 'started')
 			AND seq < (SELECT seq FROM messages WHERE id = ?1) ORDER BY seq DESC LIMIT 100`
 		if parentID != nil {
 			recent = `SELECT id, user_id FROM messages WHERE parent_id = ?3 AND id < ?1 AND deleted_at IS NULL
@@ -364,6 +365,37 @@ func (s messages) React(ctx context.Context, id, userID int64, emoji string) (bo
 func (s messages) Unreact(ctx context.Context, id, userID int64, emoji string) (bool, error) {
 	return changed(s.wr().ExecContext(ctx, "DELETE FROM reactions WHERE message_id = ? AND user_id = ? AND emoji = ?",
 		id, userID, emoji))
+}
+
+func (s messages) Pin(ctx context.Context, id, userID int64) (bool, error) {
+	var done bool
+	err := s.atomic(ctx, func(s *Store) error {
+		var pins int
+		var there bool
+		err := s.rd().QueryRowContext(ctx, `SELECT count(*), coalesce(max(message_id = ?1), 0) FROM pinned_messages
+			WHERE channel_id = (SELECT channel_id FROM messages WHERE id = ?1)`, id).Scan(&pins, &there)
+		switch {
+		case err != nil:
+			return err
+		case there:
+			return nil
+		case pins >= store.MaxPins:
+			return store.ErrQuota
+		}
+		done, err = changed(s.wr().ExecContext(ctx, `INSERT INTO pinned_messages (message_id, channel_id, pinned_by)
+			SELECT id, channel_id, ? FROM messages WHERE id = ?`, userID, id))
+		return err
+	})
+	return done, err
+}
+
+func (s messages) Unpin(ctx context.Context, id int64) (bool, error) {
+	return changed(s.wr().ExecContext(ctx, "DELETE FROM pinned_messages WHERE message_id = ?", id))
+}
+
+func (s messages) Pinned(ctx context.Context, channelID int64) ([]model.Message, error) {
+	return query(ctx, s.rd(), scanMessage, "SELECT "+msgCols+msgFrom+
+		"JOIN pinned_messages p ON p.message_id = m.id WHERE p.channel_id = ? ORDER BY p.pinned_at DESC, m.id DESC", channelID)
 }
 
 // closeJobs deletes the push jobs a read covers and reports if one was pushed.

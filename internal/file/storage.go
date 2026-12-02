@@ -17,8 +17,8 @@ import (
 // this: whether a file is on this server's disk or in an s3 bucket is a detail
 // of the storage its row names.
 type Storage interface {
-	// NewKey is where the file with this id will be.
-	NewKey(id int64) string
+	// NewKey is where the file with this id of workspace ws will be.
+	NewKey(ws, id int64) string
 	// Put stores the finished upload at the local path tmp as key. It never
 	// replaces bytes already at key.
 	Put(ctx context.Context, key, tmp string, size int64) error

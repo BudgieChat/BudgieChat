@@ -10,9 +10,9 @@ import (
 )
 
 func TestKey(t *testing.T) {
-	for id, want := range map[int64]string{1: "01/00/1", 255: "ff/00/255", 256: "00/01/256", 70000: "70/11/70000"} {
-		if got := Key(id); got != want {
-			t.Errorf("Key(%d) = %s, want %s", id, got, want)
+	for id, want := range map[int64]string{1: "ws/3/01/00/1", 255: "ws/3/ff/00/255", 256: "ws/3/00/01/256", 70000: "ws/3/70/11/70000"} {
+		if got := Key(3, id); got != want {
+			t.Errorf("Key(3, %d) = %s, want %s", id, got, want)
 		}
 	}
 }
@@ -30,10 +30,10 @@ func TestDisk(t *testing.T) {
 	if n, _ := d.size(); n != 0 {
 		t.Fatalf("size with only tmp: %d", n)
 	}
-	if err := d.Put(t.Context(), Key(7), d.tmp(7), 5); err != nil {
+	if err := d.Put(t.Context(), Key(1, 7), d.tmp(7), 5); err != nil {
 		t.Fatal(err)
 	}
-	b, err := os.ReadFile(filepath.Join(d.Dir, "07", "00", "7"))
+	b, err := os.ReadFile(filepath.Join(d.Dir, "ws", "1", "07", "00", "7"))
 	if err != nil || string(b) != "hello" {
 		t.Fatalf("stored file: %q %v", b, err)
 	}
@@ -41,9 +41,9 @@ func TestDisk(t *testing.T) {
 		t.Fatalf("size: %d", n)
 	}
 	d.writeTmp(8, strings.NewReader("x"))
-	on := func(id int64) model.StoredFile { return model.StoredFile{ID: id, Storage: "disk", Key: Key(id)} }
+	on := func(id int64) model.StoredFile { return model.StoredFile{ID: id, Storage: "disk", Key: Key(1, id)} }
 	Stores{Disk: d}.Remove(t.Context(), on(7), on(8), on(9)) // 9 never existed
-	for _, p := range []string{d.path(Key(7)), d.tmp(8)} {
+	for _, p := range []string{d.path(Key(1, 7)), d.tmp(8)} {
 		if _, err := os.Stat(p); !os.IsNotExist(err) {
 			t.Fatalf("%s still there", p)
 		}

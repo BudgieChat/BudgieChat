@@ -7,10 +7,13 @@ import (
 
 	"database/sql"
 	"errors"
+	"slices"
+	"sync"
 	"sync/atomic"
 
 	"github.com/budgiechat/budgiechat/internal/store/sqlite"
 	"github.com/budgiechat/budgiechat/internal/testdb"
+	"github.com/budgiechat/budgiechat/model"
 )
 
 // world is a channel with ada (the writer) and bob, one message in it, and a
@@ -147,7 +150,7 @@ func TestAtDeskWaitsThenPushes(t *testing.T) {
 	}
 }
 
-// A focus break shows the digest on the device in use; the phone gets it only
+// A dnd mode's break shows the digest on the device in use; the phone gets it only
 // when the user is away.
 func TestDigestPushOnlyWhenAway(t *testing.T) {
 	t.Parallel()
@@ -258,5 +261,61 @@ func TestRemindersNotBehindPushes(t *testing.T) {
 	<-done
 	if fired < 1 {
 		t.Fatalf("reminders fired %d times while a push hung", fired)
+	}
+}
+
+// Users get their pushes side by side, at most pushers at once; one user's go
+// one after another, in job order, so an older badge never lands last.
+func TestSendAllParallelPerUserInOrder(t *testing.T) {
+	t.Parallel()
+	x := newWorld(t)
+	var mu sync.Mutex
+	got := map[int64][]int64{}
+	var inFlight atomic.Int32
+	// the first pushers sends wait until all of them are in: that only happens side by side
+	full := make(chan struct{})
+	var fill sync.Once
+	x.w.send = func(_ context.Context, p Push) {
+		n := inFlight.Add(1)
+		defer inFlight.Add(-1)
+		if n > pushers {
+			t.Errorf("%d pushes at once, want at most %d", n, pushers)
+		}
+		if n == pushers {
+			fill.Do(func() { close(full) })
+		}
+		mu.Lock()
+		// a negative id is a push still going: two of one user at once breaks the order
+		if l := got[p.UserID]; len(l) > 0 && l[len(l)-1] < 0 {
+			t.Errorf("user %d got two pushes at once", p.UserID)
+		}
+		got[p.UserID] = append(got[p.UserID], -p.MessageID)
+		mu.Unlock()
+		select {
+		case <-full:
+		case <-time.After(5 * time.Second):
+			t.Errorf("never %d pushes at once", pushers)
+			fill.Do(func() { close(full) })
+		}
+		time.Sleep(time.Millisecond)
+		mu.Lock()
+		l := got[p.UserID]
+		l[len(l)-1] = p.MessageID
+		mu.Unlock()
+	}
+	var jobs []model.DueJob
+	for m := int64(1); m <= 3; m++ {
+		for u := int64(100); u < 140; u++ {
+			jobs = append(jobs, model.DueJob{WS: x.ws, UserID: u, ChannelID: x.ch, MessageID: m})
+		}
+	}
+	x.w.sendAll(context.Background(), jobs)
+	if len(got) != 40 {
+		t.Fatalf("%d users got pushes", len(got))
+	}
+	for u, ms := range got {
+		if !slices.Equal(ms, []int64{1, 2, 3}) {
+			t.Errorf("user %d got %v", u, ms)
+		}
 	}
 }

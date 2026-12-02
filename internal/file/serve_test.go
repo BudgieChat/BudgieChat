@@ -14,7 +14,7 @@ import (
 // Disk.Serve hands out a file only when its size is the row's.
 func TestDiskServeChecksSize(t *testing.T) {
 	d := Disk{Dir: t.TempDir()}
-	key := Key(42)
+	key := Key(1, 42)
 	os.MkdirAll(filepath.Dir(d.path(key)), 0o700)
 	os.WriteFile(d.path(key), []byte("hello world"), 0o600)
 	serve := func(size int64, hdr ...string) (*httptest.ResponseRecorder, error) {

@@ -1,13 +1,17 @@
--- First schema. Ids come from the app (package id), never from SQLite; JSON sends them as strings.
--- Times are unix milliseconds in TIMESTAMP columns, so the driver reads them as time.Time.
--- users and channels are never hard deleted by the app.
+-- Baseline schema of the open server: every table, index and trigger it needs,
+-- in one file. Later migrations are named <unix seconds>_<what>.sql and run in
+-- name order after this one.
 
 CREATE TABLE workspaces (
     id INTEGER PRIMARY KEY,
     name TEXT NOT NULL,
     storage_used INTEGER NOT NULL DEFAULT 0, -- sum of file sizes in bytes
     last_rev INTEGER NOT NULL DEFAULT 0, -- the workspace's last changes.rev
-    created_at TIMESTAMP NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER))
+    created_at TIMESTAMP NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER)),
+    uid TEXT NOT NULL DEFAULT '',
+    relay_secret TEXT NOT NULL DEFAULT '',
+    secret TEXT NOT NULL DEFAULT '',
+    license TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE users (
@@ -20,10 +24,19 @@ CREATE TABLE users (
     avatar_file_id INTEGER REFERENCES files ON DELETE SET NULL,
     dnd_until TIMESTAMP,
     deactivated_at TIMESTAMP,
-    created_at TIMESTAMP NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER))
+    created_at TIMESTAMP NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER)),
+    reset_hash BLOB,
+    reset_until TIMESTAMP,
+    reset_by INTEGER REFERENCES users,
+    bot BOOLEAN NOT NULL DEFAULT 0,
+    dnd_since TIMESTAMP,
+    nick TEXT,
+    title TEXT,
+    dnd_mode TEXT NOT NULL DEFAULT ''
 );
--- lower() folds ASCII only
+
 CREATE UNIQUE INDEX users_email_key ON users (workspace_id, lower(email));
+
 CREATE INDEX users_avatar_file_id_idx ON users (avatar_file_id) WHERE avatar_file_id IS NOT NULL;
 
 CREATE TABLE sessions (
@@ -36,7 +49,9 @@ CREATE TABLE sessions (
     last_seen_at TIMESTAMP NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER)),
     created_at TIMESTAMP NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER))
 );
+
 CREATE INDEX sessions_user_id_idx ON sessions (user_id);
+
 CREATE UNIQUE INDEX sessions_push_token_key ON sessions (user_id, push_token) WHERE push_token IS NOT NULL;
 
 CREATE TABLE invites (
@@ -50,7 +65,6 @@ CREATE TABLE invites (
     used_at TIMESTAMP
 );
 
--- only values that differ from the defaults in code
 CREATE TABLE settings (
     workspace_id INTEGER NOT NULL REFERENCES workspaces,
     key TEXT NOT NULL,
@@ -69,11 +83,11 @@ CREATE TABLE channels (
     last_seq INTEGER NOT NULL DEFAULT 0, -- only top level messages get a seq
     created_by INTEGER NOT NULL REFERENCES users,
     archived_at TIMESTAMP,
-    created_at TIMESTAMP NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER)),
+    created_at TIMESTAMP NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER)), encrypted BOOLEAN NOT NULL DEFAULT 0,
     CHECK ((kind = 'dm') = (name IS NULL)),
     CHECK ((kind = 'dm') = (dm_key IS NOT NULL))
 );
-CREATE UNIQUE INDEX channels_name_key ON channels (workspace_id, lower(name)) WHERE kind <> 'dm';
+
 CREATE UNIQUE INDEX channels_dm_key_key ON channels (workspace_id, dm_key) WHERE dm_key IS NOT NULL;
 
 CREATE TABLE channel_members (
@@ -85,6 +99,7 @@ CREATE TABLE channel_members (
     joined_at TIMESTAMP NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER)),
     PRIMARY KEY (channel_id, user_id)
 ) WITHOUT ROWID;
+
 CREATE INDEX channel_members_user_id_idx ON channel_members (user_id);
 
 CREATE TABLE messages (
@@ -98,27 +113,25 @@ CREATE TABLE messages (
     body TEXT NOT NULL, -- raw markdown
     edited_at TIMESTAMP,
     deleted_at TIMESTAMP,
-    created_at TIMESTAMP NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER)),
+    created_at TIMESTAMP NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER)), e2e TEXT, ref_id INTEGER REFERENCES messages ON DELETE SET NULL, call TEXT,
     CHECK ((parent_id IS NULL) = (seq IS NOT NULL))
 );
--- queries must write "parent_id IS NULL" to use the partial indexes
+
 CREATE UNIQUE INDEX messages_channel_seq_key ON messages (channel_id, seq) WHERE parent_id IS NULL;
+
 CREATE INDEX messages_parent_id_idx ON messages (parent_id, id) WHERE parent_id IS NOT NULL;
+
 CREATE UNIQUE INDEX messages_client_id_key ON messages (user_id, client_id);
 
--- search index over body. prefix: 2 to 4 letter prefixes are read from their
--- own index; without it a prefix of a common word merges huge lists in memory
--- (seconds on 10M messages, and an out of memory panic under ncruces' 32 MB
--- limit on 32-bit). detail=none keeps rowids only: no phrase search, and the
--- index is smaller.
-CREATE VIRTUAL TABLE messages_fts USING fts5(body, content = 'messages', content_rowid = 'id', prefix = '2 3 4', detail = none);
 CREATE TRIGGER messages_fts_insert AFTER INSERT ON messages BEGIN
     INSERT INTO messages_fts (rowid, body) VALUES (new.id, new.body);
 END;
+
 CREATE TRIGGER messages_fts_update AFTER UPDATE OF body ON messages BEGIN
     INSERT INTO messages_fts (messages_fts, rowid, body) VALUES ('delete', old.id, old.body);
     INSERT INTO messages_fts (rowid, body) VALUES (new.id, new.body);
 END;
+
 CREATE TRIGGER messages_fts_delete AFTER DELETE ON messages BEGIN
     INSERT INTO messages_fts (messages_fts, rowid, body) VALUES ('delete', old.id, old.body);
 END;
@@ -130,11 +143,7 @@ CREATE TABLE threads (
     last_reply_id INTEGER NOT NULL,
     last_reply_at TIMESTAMP NOT NULL
 );
--- thread_unread in the channel list reads one channel's recent threads
-CREATE INDEX threads_channel_last_reply_idx ON threads (channel_id, last_reply_at);
 
--- channel_id, seq and root_id are copied from the message,
--- so unread mention counts do not join messages
 CREATE TABLE mentions (
     message_id INTEGER NOT NULL REFERENCES messages,
     user_id INTEGER NOT NULL REFERENCES users,
@@ -144,7 +153,9 @@ CREATE TABLE mentions (
     PRIMARY KEY (message_id, user_id),
     CHECK ((seq IS NULL) <> (root_id IS NULL))
 ) WITHOUT ROWID;
+
 CREATE INDEX mentions_channel_idx ON mentions (user_id, channel_id, seq) WHERE seq IS NOT NULL;
+
 CREATE INDEX mentions_thread_channel_idx ON mentions (user_id, channel_id, root_id, message_id) WHERE root_id IS NOT NULL;
 
 CREATE TABLE reactions (
@@ -158,9 +169,10 @@ CREATE TABLE reactions (
 CREATE TABLE thread_follows (
     root_id INTEGER NOT NULL REFERENCES messages,
     user_id INTEGER NOT NULL REFERENCES users,
-    last_read_id INTEGER NOT NULL DEFAULT 0,
+    last_read_id INTEGER NOT NULL DEFAULT 0, unread BOOLEAN NOT NULL DEFAULT 0,
     PRIMARY KEY (root_id, user_id)
 ) WITHOUT ROWID;
+
 CREATE INDEX thread_follows_user_idx ON thread_follows (user_id, root_id);
 
 CREATE TABLE files (
@@ -174,14 +186,16 @@ CREATE TABLE files (
     mime TEXT NOT NULL,
     size INTEGER NOT NULL,
     storage_key TEXT NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER))
+    created_at TIMESTAMP NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER)),
+    storage TEXT NOT NULL DEFAULT 'disk' CHECK (storage IN ('disk', 's3'))
 );
+
 CREATE INDEX files_message_id_idx ON files (message_id) WHERE message_id IS NOT NULL;
+
 CREATE INDEX files_unattached_idx ON files (created_at) WHERE message_id IS NULL AND kind = 'attachment';
+
 CREATE INDEX files_uploading_idx ON files (created_at) WHERE state = 'uploading';
 
--- insert only sync log, no fks. rev counts per workspace from workspaces.last_rev,
--- so it is never reused after a prune. One writer at a time, so rev order is commit order.
 CREATE TABLE changes (
     workspace_id INTEGER NOT NULL,
     rev INTEGER NOT NULL,
@@ -191,7 +205,6 @@ CREATE TABLE changes (
     PRIMARY KEY (workspace_id, rev)
 );
 
--- open jobs only, a closed job is deleted. root_id 0 means channel level.
 CREATE TABLE notify_jobs (
     user_id INTEGER NOT NULL,
     channel_id INTEGER NOT NULL,
@@ -201,7 +214,75 @@ CREATE TABLE notify_jobs (
     run_at TIMESTAMP NOT NULL,
     state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'pushed')),
     pushed_at TIMESTAMP,
-    created_at TIMESTAMP NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER)), -- start of this round, for notify.job_ttl_h
+    created_at TIMESTAMP NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER)), urgent BOOLEAN NOT NULL DEFAULT 0, held BOOLEAN NOT NULL DEFAULT 0, -- start of this round, for notify.job_ttl_h
     PRIMARY KEY (user_id, channel_id, root_id)
 ) WITHOUT ROWID;
+
 CREATE INDEX notify_jobs_run_at_idx ON notify_jobs (run_at) WHERE state = 'pending';
+
+CREATE INDEX thread_follows_unread_idx ON thread_follows (user_id, root_id) WHERE unread = 1;
+
+CREATE VIRTUAL TABLE messages_fts USING fts5(body, content = 'messages', content_rowid = 'id', prefix = '2 3 4 5 6 7 8', detail = none);
+-- automerge 4: inserts merge the search index themselves
+INSERT INTO messages_fts (messages_fts, rank) VALUES ('automerge', 4);
+
+CREATE INDEX changes_message_rev_idx ON changes (message_id, rev);
+
+CREATE INDEX notify_jobs_last_message_idx ON notify_jobs (last_message_id);
+
+CREATE UNIQUE INDEX channels_name_key ON channels (workspace_id, lower(name)) WHERE kind = 'public';
+
+CREATE INDEX changes_channel_rev_idx ON changes (channel_id, rev);
+
+CREATE TABLE user_keys (
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users ON DELETE CASCADE,
+    box TEXT NOT NULL,
+    sign TEXT NOT NULL,
+    locked TEXT,
+    created_at TIMESTAMP NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER)),
+    recovery_locked TEXT
+);
+
+CREATE INDEX user_keys_user_idx ON user_keys (user_id, id);
+
+CREATE TABLE reminders (
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users ON DELETE CASCADE,
+    message_id INTEGER NOT NULL REFERENCES messages ON DELETE CASCADE,
+    remind_at TIMESTAMP NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'sent', 'done')),
+    sent_at TIMESTAMP,
+    done_at TIMESTAMP,
+    created_at TIMESTAMP NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER))
+);
+
+CREATE INDEX reminders_due_idx ON reminders (remind_at) WHERE state = 'pending';
+
+CREATE INDEX reminders_user_idx ON reminders (user_id, state, remind_at);
+
+CREATE UNIQUE INDEX users_nick_key ON users (workspace_id, lower(nick)) WHERE nick IS NOT NULL;
+
+CREATE UNIQUE INDEX users_bot_key ON users (workspace_id) WHERE bot AND email = '';
+
+CREATE TABLE webhooks (
+    id INTEGER PRIMARY KEY,
+    workspace_id INTEGER NOT NULL REFERENCES workspaces,
+    channel_id INTEGER NOT NULL REFERENCES channels,
+    user_id INTEGER NOT NULL REFERENCES users,
+    token_hash BLOB NOT NULL UNIQUE,
+    secret TEXT,
+    created_by INTEGER NOT NULL REFERENCES users,
+    created_at TIMESTAMP NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER))
+);
+
+CREATE INDEX webhooks_workspace_idx ON webhooks (workspace_id);
+
+CREATE TABLE pinned_messages (
+    message_id INTEGER PRIMARY KEY REFERENCES messages ON DELETE CASCADE,
+    channel_id INTEGER NOT NULL REFERENCES channels ON DELETE CASCADE,
+    pinned_by INTEGER NOT NULL REFERENCES users,
+    pinned_at TIMESTAMP NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER))
+);
+
+CREATE INDEX pinned_messages_channel_idx ON pinned_messages (channel_id, pinned_at);

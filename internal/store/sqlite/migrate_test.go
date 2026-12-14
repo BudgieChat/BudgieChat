@@ -9,8 +9,6 @@ import (
 	"strings"
 	"testing"
 	"testing/fstest"
-
-	"github.com/budgiechat/budgiechat/model"
 )
 
 func TestMigratePro(t *testing.T) {
@@ -122,79 +120,6 @@ func TestMigrate(t *testing.T) {
 	copy3.Close()
 	if _, err := os.Stat(copyPath); n != 2 || !os.IsNotExist(err) {
 		t.Fatalf("copy has %d workspaces, old copy: %v", n, err)
-	}
-}
-
-// a database at 0001 with data: 0002 marks the follows that have replies past
-// their read cursor, 0003 indexes the old messages again, 0005 turns automerge on,
-// 0006 gives the old workspaces each their own uid, 0010 a relay secret and the
-// uid that belongs to it, 0012 a secret and no password hashes
-func TestMigrateData(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	path := filepath.Join(t.TempDir(), "budgie.db")
-	raw, err := sql.Open("sqlite3", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	raw.SetMaxOpenConns(1)
-	initSQL, _ := fs.ReadFile(migrations, "migrations/0001_init.sql")
-	// foreign keys off: only the rows the migration reads
-	for _, q := range []string{"PRAGMA foreign_keys = off", string(initSQL),
-		"CREATE TABLE schema_migrations (version TEXT PRIMARY KEY, applied_at TIMESTAMP NOT NULL DEFAULT 0)",
-		"INSERT INTO schema_migrations (version) VALUES ('0001_init')",
-		"INSERT INTO threads (root_id, channel_id, last_reply_id, last_reply_at) VALUES (1, 1, 10, 0)",
-		"INSERT INTO thread_follows (root_id, user_id, last_read_id) VALUES (1, 1, 10), (1, 2, 5), (1, 3, 0)",
-		"INSERT INTO messages (id, workspace_id, channel_id, user_id, seq, client_id, body) VALUES (1, 1, 1, 1, 1, x'00', 'toplantı sonrası')",
-		"INSERT INTO workspaces (id, name) VALUES (1, 'a'), (2, 'b')",
-		"INSERT INTO users (id, workspace_id, email, display_name, password_hash, role) VALUES (1, 1, 'a@x.co', 'A', '$2a$10$old', 'admin')",
-	} {
-		if _, err := raw.ExecContext(ctx, q); err != nil {
-			t.Fatal(err)
-		}
-	}
-	raw.Close()
-	s, err := Open(ctx, path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
-	got, err := query(ctx, s.DB(), scanInt, "SELECT user_id FROM thread_follows WHERE unread ORDER BY user_id")
-	if err != nil || len(got) != 2 || got[0] != 2 || got[1] != 3 {
-		t.Fatalf("unread follows: %v %v", got, err)
-	}
-	var auto string
-	s.DB().QueryRow("SELECT v FROM messages_fts_config WHERE k = 'automerge'").Scan(&auto)
-	if auto != "4" {
-		t.Fatalf("automerge is %q", auto)
-	}
-	ids, err := query(ctx, s.DB(), scanInt, `SELECT rowid FROM messages_fts WHERE messages_fts MATCH '"sonra"*'`)
-	if err != nil || len(ids) != 1 {
-		t.Fatalf("search after the rebuild: %v %v", ids, err)
-	}
-	var uids, distinct int
-	s.DB().QueryRow("SELECT count(*), count(DISTINCT uid) FROM workspaces WHERE length(uid) = 32").Scan(&uids, &distinct)
-	if uids != 2 || distinct != 2 {
-		t.Fatalf("workspace uids: %d, distinct %d", uids, distinct)
-	}
-	rows, err := query(ctx, s.DB(), func(r *sql.Rows) (model.Workspace, error) {
-		var w model.Workspace
-		return w, r.Scan(&w.UID, &w.RelaySecret)
-	}, "SELECT uid, relay_secret FROM workspaces")
-	for _, w := range rows {
-		if len(w.RelaySecret) != 64 || w.UID != model.RelayUID(w.RelaySecret) {
-			t.Fatalf("relay secret %q, uid %q", w.RelaySecret, w.UID)
-		}
-	}
-	if err != nil || len(rows) != 2 || rows[0].RelaySecret == rows[1].RelaySecret {
-		t.Fatalf("relay secrets: %v %v", rows, err)
-	}
-	// old bcrypt hashes cannot check an auth_key: everyone needs a reset link
-	var secrets, hashes int
-	s.DB().QueryRow("SELECT count(DISTINCT secret) FROM workspaces WHERE length(secret) = 64").Scan(&secrets)
-	s.DB().QueryRow("SELECT count(*) FROM users WHERE password_hash <> ''").Scan(&hashes)
-	if secrets != 2 || hashes != 0 {
-		t.Fatalf("workspace secrets %d, hashes left %d", secrets, hashes)
 	}
 }
 

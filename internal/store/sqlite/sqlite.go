@@ -24,7 +24,7 @@ import (
 
 func init() {
 	sqlite3.AutoExtension(fts5.Register)
-	sqlite3.AutoExtension(hash.Register) // sha256() for the relay uid, see 0010_relay_secret
+	sqlite3.AutoExtension(hash.Register) // sha256() for the relay uid, see users.go
 }
 
 // readers: more than a few made the lock cost grow faster than reads under load

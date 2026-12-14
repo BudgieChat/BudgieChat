@@ -4,9 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/ed25519"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -21,23 +19,25 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/budgiechat/budgiechat/internal/releasekey"
 )
 
 // version is the release this binary is, which make release sets
 var version = "dev"
 
-// releaseKey checks the signature on SHA256SUMS; cmd/release-sign makes it.
-// A development key until the production one is made offline.
-var releaseKey = mustReleaseKey("hheTXjlpQGImTlAly/puvu3HGhh5ybhFrOgvQBS2AEk=")
+// releaseKey checks both signatures on SHA256SUMS; cmd/release-sign makes it.
+// Its seed is kept offline by the maintainer.
+var releaseKey = mustReleaseKey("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")
 
 const releaseURL = "https://github.com/budgiechat/budgiechat/releases/latest/download"
 
-func mustReleaseKey(s string) ed25519.PublicKey {
-	b, err := base64.StdEncoding.DecodeString(s)
-	if err != nil || len(b) != ed25519.PublicKeySize {
+func mustReleaseKey(s string) releasekey.Key {
+	k, err := releasekey.ParseKey(s)
+	if err != nil {
 		panic("bad release public key")
 	}
-	return b
+	return k
 }
 
 // upgrade puts the newest release in place of this binary and restarts the service.
@@ -112,7 +112,7 @@ func restart(ctx context.Context, out io.Writer) error {
 
 type release struct {
 	base   string // the folder with SHA256SUMS, its .sig and the binaries
-	key    ed25519.PublicKey
+	key    releasekey.Key
 	client *http.Client
 }
 
@@ -126,12 +126,11 @@ func (r release) install(ctx context.Context, exe, name, current string) (string
 	if err != nil {
 		return "", err
 	}
-	sig, err := r.get(ctx, "SHA256SUMS.sig", 1<<10)
+	sig, err := r.get(ctx, "SHA256SUMS.sig", 1<<13)
 	if err != nil {
 		return "", err
 	}
-	s, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(sig)))
-	if err != nil || !ed25519.Verify(r.key, sums, s) {
+	if r.key.Verify(sums, sig) != nil {
 		return "", errors.New("SHA256SUMS is not signed by Budgie; nothing was installed")
 	}
 	next, hashes, err := parseSums(sums)

@@ -1,7 +1,7 @@
 # testdb, webui and the fake mail and s3 servers are not counted in coverage
 COVERPKG = $(shell go list ./internal/... | grep -v -e /internal/testdb -e /internal/webui -e /internal/mail/mailtest -e /internal/file/s3test | paste -sd, -)
 
-.PHONY: dev test vuln web release tidy committed go.work
+.PHONY: dev test vuln web release tagged publish tidy committed go.work
 
 dev:
 	go run ./cmd/chat
@@ -23,7 +23,7 @@ web:
 # joins ../budgie-cloud, which has the closed Pro module in pro/; not in git. The toolchain line keeps
 # workspace builds on go.mod's toolchain. Phony, so a release always writes it fresh.
 go.work:
-	printf 'go 1.26.0\n\ntoolchain go1.27.4\n\nuse (\n\t.\n\t../budgie-cloud\n)\n' > go.work
+	printf 'go 1.27.0\n\ntoolchain go1.27.4\n\nuse (\n\t.\n\t../budgie-cloud\n)\n' > go.work
 
 # go mod tidy reads every build tag and would look for the closed module online
 tidy:
@@ -49,7 +49,7 @@ release: committed vuln web go.work
 	@test -z "$$(git -C ../budgie-cloud status --porcelain -- pro)" || (echo "budgie-cloud/pro has uncommitted changes" && exit 1)
 	@! go list -deps -tags pro ./cmd/chat | grep budgie-cloud/ | grep -v 'budgie-cloud/pro$$' || (echo "the pro build pulls in budgie-cloud packages other than pro" && exit 1)
 	@! grep -q EeQdQu+LuEB2W6iB0fOG+FQEKF+l7L5vmV4meAnD8XM= ../budgie-cloud/pro/license.go || (echo "budgie-cloud/pro still has the development license key" && exit 1)
-	@! grep -q hheTXjlpQGImTlAly/puvu3HGhh5ybhFrOgvQBS2AEk= cmd/chat/upgrade.go || (echo "cmd/chat/upgrade.go still has the development release key" && exit 1)
+	@! grep -q uf4g77CV4lOd9dRp5Y0UVrUQdAhTsWhI5pPh5z7yL48= cmd/chat/upgrade.go || (echo "cmd/chat/upgrade.go still has the development release key" && exit 1)
 	go test github.com/budgiechat/budgie-cloud/pro/...
 	rm -rf dist && mkdir -p dist/pro
 	for a in amd64 arm64 armv7 armv6; do \
@@ -61,3 +61,21 @@ release: committed vuln web go.work
 	cd dist && (echo "version $(VERSION)" && shasum -a 256 budgie-linux-*) > SHA256SUMS
 	cd dist/pro && (echo "version $(VERSION)" && shasum -a 256 budgie-linux-*) > SHA256SUMS
 	go run ./cmd/release-sign -key "$(RELEASE_KEY)" dist/SHA256SUMS dist/pro/SHA256SUMS
+
+# publish puts dist/ on the GitHub release of tag v$(VERSION): the tag must be on HEAD,
+# on origin/main and pushed. Run it again to publish the same tag again after a failed
+# or broken upload: the binaries are built anew and the release's files replaced.
+# dist/pro never goes to GitHub.
+#   git tag -a v1.2.3 -m v1.2.3 && git push origin v1.2.3
+#   make publish VERSION=1.2.3 RELEASE_KEY=/safe/place/release.key
+tagged:
+	@test "$$(git describe --exact-match --tags HEAD 2>/dev/null)" = "v$(VERSION)" || (echo "HEAD is not tagged v$(VERSION)" && exit 1)
+	@git fetch -q origin main && git merge-base --is-ancestor HEAD origin/main || (echo "v$(VERSION) is not on origin/main" && exit 1)
+	@git ls-remote --exit-code --tags origin "refs/tags/v$(VERSION)" >/dev/null || (echo "push the tag first: git push origin v$(VERSION)" && exit 1)
+
+publish: tagged release
+	cd dist && if gh release view "v$(VERSION)" >/dev/null 2>&1; then \
+		gh release upload "v$(VERSION)" install.sh SHA256SUMS SHA256SUMS.sig budgie-linux-* --clobber; \
+	else \
+		gh release create "v$(VERSION)" --verify-tag --title "v$(VERSION)" --generate-notes install.sh SHA256SUMS SHA256SUMS.sig budgie-linux-*; \
+	fi

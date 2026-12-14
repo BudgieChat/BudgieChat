@@ -2,10 +2,7 @@ package main
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"io"
@@ -15,21 +12,25 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/budgiechat/budgiechat/internal/releasekey"
 )
 
 // fakeRelease serves a signed release folder; edit changes the files before they are served.
-func fakeRelease(t *testing.T, ver string, edit func(files map[string]string)) (release, ed25519.PublicKey) {
+func fakeRelease(t *testing.T, ver string, edit func(files map[string]string)) release {
 	t.Helper()
-	pub, key, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
+	seed := releasekey.NewSeed()
+	key := mustKey(t, seed)
 	bin := "new binary " + ver
 	sum := sha256.Sum256([]byte(bin))
 	sums := "version " + ver + "\n" + hex.EncodeToString(sum[:]) + "  budgie-linux-arm64\n"
+	sig, err := releasekey.Sign(seed, []byte(sums))
+	if err != nil {
+		t.Fatal(err)
+	}
 	files := map[string]string{
 		"SHA256SUMS":         sums,
-		"SHA256SUMS.sig":     base64.StdEncoding.EncodeToString(ed25519.Sign(key, []byte(sums))) + "\n",
+		"SHA256SUMS.sig":     string(sig),
 		"budgie-linux-arm64": bin,
 	}
 	if edit != nil {
@@ -44,7 +45,20 @@ func fakeRelease(t *testing.T, ver string, edit func(files map[string]string)) (
 		w.Write([]byte(b))
 	}))
 	t.Cleanup(srv.Close)
-	return release{base: srv.URL + "/dl", key: pub, client: srv.Client()}, pub
+	return release{base: srv.URL + "/dl", key: key, client: srv.Client()}
+}
+
+func mustKey(t *testing.T, seed []byte) releasekey.Key {
+	t.Helper()
+	pub, err := releasekey.PublicKey(seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := releasekey.ParseKey(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return key
 }
 
 func fakeExe(t *testing.T) string {
@@ -66,7 +80,7 @@ func read(t *testing.T, name string) string {
 }
 
 func TestUpgradeInstallsNewer(t *testing.T) {
-	r, _ := fakeRelease(t, "1.2.0", nil)
+	r := fakeRelease(t, "1.2.0", nil)
 	exe := fakeExe(t)
 	next, err := r.install(context.Background(), exe, "budgie-linux-arm64", "1.1.9")
 	if err != nil || next != "1.2.0" {
@@ -88,7 +102,7 @@ func TestUpgradeInstallsNewer(t *testing.T) {
 }
 
 func TestUpgradeDevTakesAnyRelease(t *testing.T) {
-	r, _ := fakeRelease(t, "0.1.0", nil)
+	r := fakeRelease(t, "0.1.0", nil)
 	if next, err := r.install(context.Background(), fakeExe(t), "budgie-linux-arm64", "dev"); err != nil || next != "0.1.0" {
 		t.Fatalf("install = %q, %v", next, err)
 	}
@@ -104,13 +118,15 @@ func TestUpgradeRefuses(t *testing.T) {
 		"older release":           {ver: "1.1.0", current: "1.2.0", want: "older"},
 		"bad signature": {ver: "1.3.0", current: "1.2.0", want: "not signed",
 			edit: func(f map[string]string) { f["SHA256SUMS"] = strings.Replace(f["SHA256SUMS"], "1.3.0", "9.9.9", 1) }},
+		"only the ed25519 line": {ver: "1.3.0", current: "1.2.0", want: "not signed",
+			edit: func(f map[string]string) { f["SHA256SUMS.sig"], _, _ = strings.Cut(f["SHA256SUMS.sig"], "\n") }},
 		"no signature": {ver: "1.3.0", current: "1.2.0", want: "404",
 			edit: func(f map[string]string) { delete(f, "SHA256SUMS.sig") }},
 		"binary does not match": {ver: "1.3.0", current: "1.2.0", want: "does not match",
 			edit: func(f map[string]string) { f["budgie-linux-arm64"] = "evil" }},
 	} {
 		t.Run(name, func(t *testing.T) {
-			r, _ := fakeRelease(t, c.ver, c.edit)
+			r := fakeRelease(t, c.ver, c.edit)
 			exe := fakeExe(t)
 			next, err := r.install(ctx, exe, "budgie-linux-arm64", c.current)
 			if c.want == "" {
@@ -128,8 +144,8 @@ func TestUpgradeRefuses(t *testing.T) {
 }
 
 func TestUpgradeOtherKey(t *testing.T) {
-	r, _ := fakeRelease(t, "1.3.0", nil)
-	r.key, _, _ = ed25519.GenerateKey(rand.Reader)
+	r := fakeRelease(t, "1.3.0", nil)
+	r.key = mustKey(t, releasekey.NewSeed())
 	if _, err := r.install(context.Background(), fakeExe(t), "budgie-linux-arm64", "1.2.0"); err == nil || !strings.Contains(err.Error(), "not signed") {
 		t.Fatalf("err = %v", err)
 	}

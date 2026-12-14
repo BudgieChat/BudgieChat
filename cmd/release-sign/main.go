@@ -1,5 +1,6 @@
 // Command release-sign makes the release key and signs SHA256SUMS files.
-// budgie upgrade installs a binary only when its SHA256SUMS carries this signature.
+// budgie upgrade installs a binary only when its SHA256SUMS carries both signatures,
+// ed25519 and ML-DSA-65; see internal/releasekey.
 //
 // Only the maintainer who cuts releases runs this. People installing budgie never
 // need it or any key: the public key is baked into cmd/chat/upgrade.go.
@@ -12,14 +13,14 @@
 package main
 
 import (
-	"crypto/ed25519"
-	"crypto/rand"
 	"encoding/base64"
 	"errors"
 	"flag"
 	"fmt"
 	"os"
 	"strings"
+
+	"github.com/budgiechat/budgiechat/internal/releasekey"
 )
 
 func main() {
@@ -35,7 +36,8 @@ func run() error {
 	flag.Parse()
 
 	if *keygen != "" {
-		pub, key, err := ed25519.GenerateKey(rand.Reader)
+		seed := releasekey.NewSeed()
+		pub, err := releasekey.PublicKey(seed)
 		if err != nil {
 			return err
 		}
@@ -44,13 +46,13 @@ func run() error {
 		if err != nil {
 			return err
 		}
-		if _, err := fmt.Fprintln(f, base64.StdEncoding.EncodeToString(key.Seed())); err != nil {
+		if _, err := fmt.Fprintln(f, base64.StdEncoding.EncodeToString(seed)); err != nil {
 			return err
 		}
 		if err := f.Close(); err != nil {
 			return err
 		}
-		fmt.Println(base64.StdEncoding.EncodeToString(pub))
+		fmt.Println(pub)
 		return nil
 	}
 
@@ -62,17 +64,19 @@ func run() error {
 		return err
 	}
 	seed, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(b)))
-	if err != nil || len(seed) != ed25519.SeedSize {
+	if err != nil || len(seed) != releasekey.SeedSize {
 		return errors.New("the key file is not a release key")
 	}
-	key := ed25519.NewKeyFromSeed(seed)
 	for _, name := range flag.Args() {
 		sums, err := os.ReadFile(name)
 		if err != nil {
 			return err
 		}
-		sig := base64.StdEncoding.EncodeToString(ed25519.Sign(key, sums))
-		if err := os.WriteFile(name+".sig", []byte(sig+"\n"), 0o644); err != nil {
+		sig, err := releasekey.Sign(seed, sums)
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(name+".sig", sig, 0o644); err != nil {
 			return err
 		}
 	}

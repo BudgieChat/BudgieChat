@@ -867,6 +867,30 @@ func TestJoinsAreLimited(t *testing.T) {
 	}
 }
 
+func TestCallStartsAreLimited(t *testing.T) {
+	e := newEnv(t)
+	s := e.socket(1)
+	for ch := int64(1); ch <= callStarts; ch++ {
+		e.offer(s, ch)
+		e.ready(1)
+	}
+	// back into a call that is still running is not a new one
+	e.offer(s, callStarts)
+	e.ready(1)
+	e.frame(s, "call_join", map[string]any{"channel_id": "99", "ref": "spam"})
+	errs := e.hub.socketEvents(s.ID, "call.error")
+	if len(errs) != 1 || errs[0]["code"] != errTooMany || errs[0]["ref"] != "spam" {
+		t.Fatalf("errors: %v", errs)
+	}
+	e.m.tick(time.Now().Add(callStarts * callStartEvery))
+	e.m.mu.Lock()
+	_, left := e.m.starts[1]
+	e.m.mu.Unlock()
+	if left {
+		t.Fatal("tick did not clean up")
+	}
+}
+
 func TestAccess(t *testing.T) {
 	e := newEnv(t)
 	e.denied.Store(true)

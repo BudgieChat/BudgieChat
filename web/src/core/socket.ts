@@ -243,16 +243,6 @@ export class Socket {
     this.send({ type: 'presence_sub', user_ids: this.watched })
     this.sendActivity()
     void this.o.calls.reconnected()
-
-    // pins that failed to load keep encrypted dms shut: the network is back, so again
-    const { e2e } = this.o
-
-    if (this.s.e2e.pinsReady === 'failed' && e2e.hasMyKey()) {
-      e2e.loadPins().then(
-        () => e2e.retryFailed(),
-        () => {},
-      )
-    }
   }
 
   private async resync(sock: SocketLike) {
@@ -282,7 +272,7 @@ export class Socket {
   }
 
   private apply(e: ServerEvent) {
-    const { state, e2e, calls, notify } = this.o
+    const { state, calls, notify } = this.o
     const uid = this.s.me?.workspace.uid ?? ''
 
     switch (e.type) {
@@ -363,25 +353,6 @@ export class Socket {
         return
       }
 
-      case 'key_request':
-        e2e.loadRequests().catch(() => {})
-
-        return
-      case 'key_request.given':
-        // someone gave my old messages back; others may still give theirs
-        e2e.retryFailed()
-        state.clearMessages()
-        state.reopen().catch(() => {})
-
-        return
-      case 'key_request.closed':
-        // my old messages came back: load what is on screen again
-        if (e2e.requestClosed(e.channel_id, e.user_id)) {
-          state.clearMessages()
-          state.reopen().catch(() => {})
-        }
-
-        return
       case 'license.updated':
         // encrypted messages lock or open with it: load what is on screen again
         state
@@ -418,7 +389,7 @@ export class Socket {
   }
 
   // The server sets notify on the one device that should show a message; this shows it
-  // unless it is on screen. An encrypted message is not decrypted for a notification.
+  // unless it is on screen. A dm's message is not decrypted for a notification.
   private showNotification(m: Message) {
     const s = this.s
     const ch = s.channels[m.channel_id]
@@ -432,7 +403,22 @@ export class Socket {
 
     if (onScreen) return
 
-    const { title, body } = notificationText(m, ch, nameOf(s, m.user_id), (id) => nameOf(s, id))
+    // what does not open says nothing of itself; budgie's rows say only that they are reminders
+    const p = this.o.e2e.plainOf(m)
+
+    if (p === 'hidden') return
+
+    const { title, body } =
+      p === 'system' && !m.call
+        ? { title: 'Budgie', body: 'Reminder' }
+        : notificationText(
+            m,
+            ch,
+            nameOf(s, m.user_id),
+            (id) => nameOf(s, id),
+            undefined,
+            typeof p !== 'object' || this.o.e2e.isDm(m.channel_id, ch),
+          )
 
     notify.show({
       key: collapseKey(s.me.workspace.uid, m.channel_id, m.parent_id),

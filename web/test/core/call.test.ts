@@ -448,6 +448,36 @@ describe('when things break', () => {
     expect(client.error).toMatch(/lost the connection/)
   })
 
+  it('a socket that never comes back still closes the mic at the deadline', async () => {
+    const pc = await joined()
+
+    clock = 1_000
+    client.socketLost()
+    const t = timers.find((t) => t.ms === 20_000)!
+
+    clock = 21_000
+    t.f()
+    expect(pc.closed).toBe(true)
+    expect(client.channel).toBe(undefined)
+    expect(mics[0].stop).toHaveBeenCalled()
+    expect(client.error).toMatch(/lost the connection/)
+  })
+
+  it('the deadline of an earlier drop does nothing', async () => {
+    await joined()
+
+    clock = 1_000
+    client.socketLost()
+    const t = timers.find((t) => t.ms === 20_000)!
+
+    client.socketBack()
+    clock = 2_000
+    client.socketLost()
+    t.f()
+    expect(client.channel).toBe('7')
+    expect(mics[0].stop).not.toHaveBeenCalled()
+  })
+
   it('a short drop joins again', async () => {
     await joined()
     clock = 1_000

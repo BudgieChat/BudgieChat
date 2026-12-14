@@ -4,28 +4,35 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"strconv"
 
 	"github.com/budgiechat/budgiechat/model"
 )
 
-// An encrypted dm message, base64 throughout: the message key opens ct
-// (XChaCha20-Poly1305 with a 24 byte nonce); each member gets the message key
-// sealed to their box key (crypto_box_seal: 32 + 48 bytes); the sender signs
-// with Ed25519 (64 bytes).
+// An encrypted dm message, v6, base64 throughout. A fresh key K opens ct
+// (XChaCha20-Poly1305, 24 byte nonce); kc commits to K. K is sealed to every
+// member's current key, one copy each. The sender signs with Ed25519 (64
+// bytes); clients check it, the server cannot forge one anyway.
 type sealed struct {
-	V     int    `json:"v"`
-	Kid   string `json:"kid"` // the sender's
-	Nonce string `json:"nonce"`
-	CT    string `json:"ct"`
-	Sig   string `json:"sig"`
-	Keys  []struct {
-		UserID string `json:"user_id"`
-		Kid    string `json:"kid"`
-		Enc    string `json:"enc"`
-	} `json:"keys"`
+	V     int          `json:"v"`
+	Kid   string       `json:"kid"` // the sender's
+	Nonce string       `json:"nonce"`
+	CT    string       `json:"ct"`
+	KC    string       `json:"kc"`
+	Keys  []sealedCopy `json:"keys"`
+	Sig   string       `json:"sig"`
 }
+
+// sealedCopy is K sealed to one member's key.
+type sealedCopy struct {
+	UserID string `json:"user_id"`
+	Kid    string `json:"kid"`
+	Enc    string `json:"enc"`
+}
+
+// encLen is one copy of K: an X-Wing ciphertext (1120), a nonce (24) and K
+// sealed with XChaCha20-Poly1305 (32 + 16)
+const encLen = 1120 + 24 + 32 + 16
 
 func bytesOf(s string) int {
 	b, err := base64.StdEncoding.DecodeString(s)
@@ -35,43 +42,45 @@ func bytesOf(s string) int {
 	return len(b)
 }
 
-// readEnvelope reads the envelope of an encrypted dm message or edit from sender.
-// kids is the newest kid of every member with a key. It returns the envelope
-// to store, without its keys, and the keys. The signature is not checked here:
-// clients do, the server cannot forge one anyway.
-func readEnvelope(env []byte, sender int64, kids map[int64]int64) (string, []model.MessageKey, error) {
+// readEnvelope reads the envelope of an encrypted dm message or edit from
+// sender. keys is the current key of each active member, nil for one with
+// none. The copies must be exactly one per active member at their current
+// kid, else errKeysChanged: the client reads the keys again. It returns the
+// envelope to store, only its known fields.
+func readEnvelope(env []byte, sender int64, keys map[int64]*model.Key) (string, error) {
 	var e sealed
 	if err := json.Unmarshal(env, &e); err != nil {
-		return "", nil, errors.New("e2e is not an envelope")
+		return "", errors.New("e2e is not an envelope")
 	}
-	own, hasKey := kids[sender]
+	own := keys[sender]
 	switch {
-	case !hasKey:
-		// nobody could open it, and the dm would take no plain text after it
-		return "", nil, errors.New("you have no key to send encrypted messages with")
-	case e.V != 1:
-		return "", nil, errors.New("e2e.v must be 1")
-	case bytesOf(e.Nonce) != 24 || bytesOf(e.Sig) != 64 || bytesOf(e.CT) < 16:
-		return "", nil, errors.New("e2e needs a 24 byte nonce, a 64 byte sig and a ct, base64")
-	case e.Kid != strconv.FormatInt(own, 10):
-		return "", nil, errKeysChanged
-	case len(e.Keys) != len(kids):
-		return "", nil, fmt.Errorf("%w: e2e.keys must have one key for each member", errKeysChanged)
+	case own == nil:
+		// the client sealed with a key the server does not have: it reads its keys again
+		return "", errKeysChanged
+	case e.V != 6:
+		return "", errors.New("e2e.v must be 6")
+	case bytesOf(e.Nonce) != 24 || bytesOf(e.Sig) != 64 || bytesOf(e.CT) < 16 || bytesOf(e.KC) != 32:
+		return "", errors.New("e2e needs a 24 byte nonce, a 64 byte sig, a 32 byte kc and a ct, base64")
+	case e.Kid != own.Kid:
+		return "", errKeysChanged
 	}
-	keys := make([]model.MessageKey, 0, len(e.Keys))
 	seen := map[int64]bool{}
-	for _, k := range e.Keys {
-		user, err1 := strconv.ParseInt(k.UserID, 10, 64)
-		kid, err2 := strconv.ParseInt(k.Kid, 10, 64)
-		if err1 != nil || err2 != nil || seen[user] || bytesOf(k.Enc) != 80 {
-			return "", nil, errors.New("e2e.keys needs a user_id, a kid and an 80 byte enc for each member, once")
+	for _, c := range e.Keys {
+		id, err := strconv.ParseInt(c.UserID, 10, 64)
+		if err != nil || strconv.FormatInt(id, 10) != c.UserID || seen[id] || bytesOf(c.Enc) != encLen {
+			return "", errors.New("e2e.keys needs one copy per member: a user id, a kid and a 1192 byte enc")
 		}
-		if cur, ok := kids[user]; !ok || cur != kid {
-			return "", nil, errKeysChanged
+		seen[id] = true
+		k, member := keys[id]
+		if !member || k == nil || k.Kid != c.Kid {
+			return "", errKeysChanged
 		}
-		seen[user] = true
-		keys = append(keys, model.MessageKey{UserID: user, Kid: kid, Enc: k.Enc})
 	}
-	stored, err := json.Marshal(map[string]any{"v": e.V, "kid": e.Kid, "nonce": e.Nonce, "ct": e.CT, "sig": e.Sig})
-	return string(stored), keys, err
+	for id, k := range keys {
+		if k == nil || !seen[id] {
+			return "", errKeysChanged
+		}
+	}
+	stored, err := json.Marshal(e)
+	return string(stored), err
 }

@@ -51,11 +51,12 @@ func TestDNDAndUrgent(t *testing.T) {
 	}
 	path := "/api/channels/" + dmID + "/messages"
 	urgentID := clientID()
-	if code, out := call(t, srv, "POST", path, admin, map[string]any{"client_id": urgentID, "body": "prod is down", "urgent": true}); code != 201 {
+	sealed := sealedFor(t, srv, admin, dmID)
+	if code, out := call(t, srv, "POST", path, admin, map[string]any{"client_id": urgentID, "e2e": sealed, "urgent": true}); code != 201 {
 		t.Fatalf("urgent: %d %v", code, out)
 	}
 	// a retry of it is not a second urgent message
-	if code, out := call(t, srv, "POST", path, admin, map[string]any{"client_id": urgentID, "body": "prod is down", "urgent": true}); code != 200 {
+	if code, out := call(t, srv, "POST", path, admin, map[string]any{"client_id": urgentID, "e2e": sealed, "urgent": true}); code != 200 {
 		t.Fatalf("urgent retry: %d %v", code, out)
 	}
 	if held, urgent, _, ok := heldJob(t, db, bobID, dmID); !ok || held || !urgent {
@@ -77,10 +78,10 @@ func TestFailedUrgentKeepsSlot(t *testing.T) {
 	_, bobID := join(t, srv, admin, "bob@example.com")
 	_, dm := call(t, srv, "POST", "/api/dms", admin, map[string]any{"user_ids": []string{bobID}})
 	path := "/api/channels/" + dm["id"].(string) + "/messages"
-	if code, out := call(t, srv, "POST", path, admin, map[string]any{"client_id": clientID(), "body": "down", "urgent": true, "parent_id": "999999"}); code != 400 {
+	if code, out := call(t, srv, "POST", path, admin, map[string]any{"client_id": clientID(), "e2e": sealedFor(t, srv, admin, dm["id"].(string)), "urgent": true, "parent_id": "999999"}); code != 400 {
 		t.Fatalf("urgent with a bad parent: %d %v", code, out)
 	}
-	if code, out := call(t, srv, "POST", path, admin, map[string]any{"client_id": clientID(), "body": "down", "urgent": true}); code != 201 {
+	if code, out := call(t, srv, "POST", path, admin, map[string]any{"client_id": clientID(), "e2e": sealedFor(t, srv, admin, dm["id"].(string)), "urgent": true}); code != 201 {
 		t.Fatalf("urgent after a failed one: %d %v", code, out)
 	}
 }

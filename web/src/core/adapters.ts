@@ -89,14 +89,9 @@ export interface Sodium {
     nonce: Uint8Array,
     key: Uint8Array,
   ): Uint8Array
-  crypto_box_keypair(): KeyPair
-  crypto_box_seal(message: Bytes, publicKey: Uint8Array): Uint8Array
-  crypto_box_seal_open(
-    cipher: Uint8Array,
-    publicKey: Uint8Array,
-    privateKey: Uint8Array,
-  ): Uint8Array
-  crypto_scalarmult_base(privateKey: Uint8Array): Uint8Array
+  crypto_kem_xwing_seed_keypair(seed: Uint8Array): KeyPair
+  crypto_kem_xwing_enc(publicKey: Uint8Array): { ciphertext: Uint8Array; sharedSecret: Uint8Array }
+  crypto_kem_xwing_dec(ciphertext: Uint8Array, privateKey: Uint8Array): Uint8Array
   crypto_sign_keypair(): KeyPair
   crypto_sign_detached(message: Bytes, privateKey: Uint8Array): Uint8Array
   crypto_sign_verify_detached(signature: Uint8Array, message: Bytes, publicKey: Uint8Array): boolean

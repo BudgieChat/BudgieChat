@@ -1,24 +1,25 @@
 import { readFileSync } from 'node:fs'
 import sodium from 'libsodium-wrappers-sumo'
 import { expect, it } from 'vitest'
-import { KDF, makeCrypto } from '../../src/core/crypto'
+import { KDF, makeCrypto, type MyKey, type Where } from '../../src/core/crypto'
 
 await sodium.ready
 const {
   credentials,
   derive,
+  keyId,
   lock,
   open,
   openFile,
-  openPins,
+  opened,
+  parseRecoveryCode,
   publicOf,
-  reseal,
-  restoreCode,
+  recoveryKey,
   seal,
   sealFile,
-  sealPins,
   securityCode,
   unlock,
+  verify,
 } = makeCrypto(sodium as never)
 
 // the server's Go reads the same files (internal/user/cred_test.go)
@@ -74,7 +75,10 @@ it('seals the secret keys so only the same password opens them', async () => {
 
   // the opened box key is the one whose public key the server keeps
   expect(
-    sodium.to_base64(sodium.crypto_scalarmult_base(secret.box), sodium.base64_variants.ORIGINAL),
+    sodium.to_base64(
+      sodium.crypto_kem_xwing_seed_keypair(secret.box).publicKey,
+      sodium.base64_variants.ORIGINAL,
+    ),
   ).toBe(c.key.box)
   expect(unlock(c.key.locked, (await derive('wrong', c.salt, KDF)).dmKey)).toBeNull()
   // sealed again with another key, the old one no longer opens it
@@ -93,41 +97,14 @@ it('opens keys the server binary sealed for install.sh', async () => {
   const secret = unlock(go.key.locked, dmKey)!
   const b64 = (b: Uint8Array) => sodium.to_base64(b, sodium.base64_variants.ORIGINAL)
 
-  expect(b64(sodium.crypto_scalarmult_base(secret.box))).toBe(go.key.box)
+  expect(b64(sodium.crypto_kem_xwing_seed_keypair(secret.box).publicKey)).toBe(go.key.box)
   expect(b64(secret.sign.slice(32))).toBe(go.key.sign)
-})
+  // the same kid, and the recovery code the Go binary showed opens the same key
+  expect(keyId(go.key.box, go.key.sign)).toBe(go.kid)
+  const raw = parseRecoveryCode(go.recovery_code)!
+  const viaCode = unlock(go.key.recovery_locked, recoveryKey(raw))!
 
-it('seals a message for every member and opens it only as signed', async () => {
-  await sodium.ready
-
-  const key = (kid: string) => {
-    const box = sodium.crypto_box_keypair()
-    const sign = sodium.crypto_sign_keypair()
-
-    return { kid, box: box.privateKey, sign: sign.privateKey }
-  }
-  const ada = key('1')
-  const bob = key('2')
-  const eve = key('3')
-  const to = [ada, bob].map((k, i) => ({
-    user_id: String(i + 1),
-    kid: k.kid,
-    box: publicOf(k).box,
-  }))
-  const where = { channel_id: '9', parent_id: null, client_id: 'c1', sender_id: '1' }
-  const e = seal({ body: 'hi ☕' }, where, ada, to)
-  const adaSign = publicOf(ada).sign
-
-  expect(open(e, where, adaSign, [bob], '2')).toEqual({ body: 'hi ☕' })
-  expect(open(e, where, adaSign, [ada], '1')).toEqual({ body: 'hi ☕' })
-  // not a member; a moved message; another sender's name; a swapped text
-  expect(open(e, where, adaSign, [eve], '3')).toBeNull()
-  expect(open(e, { ...where, channel_id: '10' }, adaSign, [bob], '2')).toBeNull()
-  expect(open(e, { ...where, sender_id: '3' }, adaSign, [bob], '2')).toBeNull()
-  expect(
-    open({ ...e, ct: seal({ body: 'evil' }, where, ada, to).ct }, where, adaSign, [bob], '2'),
-  ).toBeNull()
-  expect(open(e, where, publicOf(eve).sign, [bob], '2')).toBeNull()
+  expect(b64(viaCode.sign)).toBe(b64(secret.sign))
 })
 
 it('encrypts files in pieces that cannot be cut', async () => {
@@ -150,240 +127,90 @@ it('encrypts files in pieces that cannot be cut', async () => {
   expect(openFile(changed, f.key, f.header)).toBeNull()
 })
 
-it('gives both sides the same security code', async () => {
-  await sodium.ready
-  const a = publicOf({
-    kid: '1',
-    box: sodium.crypto_box_keypair().privateKey,
-    sign: sodium.crypto_sign_keypair().privateKey,
-  })
-  const b = publicOf({
-    kid: '2',
-    box: sodium.crypto_box_keypair().privateKey,
-    sign: sodium.crypto_sign_keypair().privateKey,
-  })
+it('gives both sides the same security code', () => {
+  const a = publicOf(newKey())
+  const b = publicOf(newKey())
   const code = securityCode(a, b)
 
   expect(code).toEqual(securityCode(b, a))
   expect(code).toHaveLength(12)
   expect(code.every((g) => /^\d{5}$/.test(g))).toBe(true)
-  const me = {
-    kid: '1',
-    box: sodium.crypto_box_keypair().privateKey,
-    sign: sodium.crypto_sign_keypair().privateKey,
-  }
-
-  expect(openPins(sealPins({ '2': b }, me), me)).toEqual({ '2': b })
-  expect(
-    openPins(sealPins({}, me), { ...me, box: sodium.crypto_box_keypair().privateKey }),
-  ).toBeNull()
+  expect(securityCode(a, publicOf(newKey()))).not.toEqual(code)
 })
 
-it('seals a message key again for a new key, and gives a stable code', async () => {
-  const key = (kid: string) => ({
-    kid,
-    box: sodium.crypto_box_keypair().privateKey,
-    sign: sodium.crypto_sign_keypair().privateKey,
-  })
-  const ada = key('1')
-  const bob = key('2')
-  const adaNew = key('3')
-  const where = { channel_id: '9', parent_id: null, client_id: 'c1', sender_id: '1' }
-  const to = [
-    { user_id: '1', kid: ada.kid, box: publicOf(ada).box },
-    { user_id: '2', kid: bob.kid, box: publicOf(bob).box },
-  ]
-  const e = seal({ body: 'old' }, where, ada, to)
-  const adaSign = publicOf(ada).sign
-  // bob gives ada's new key the message key; ada opens the message with it
-  const enc = reseal(e, where, adaSign, [bob], '2', publicOf(adaNew).box)!
-  const restored = { ...e, keys: [...e.keys, { user_id: '1', kid: adaNew.kid, enc }] }
+it('makes a recovery code that opens what it sealed, typed any way', async () => {
+  const c = await credentials('pw')
+  const raw = parseRecoveryCode(c.code.toLowerCase().replace(/-/g, ' ').replace(/0/g, 'o'))!
+  const secret = unlock(c.body.key.recovery_locked, recoveryKey(raw))!
 
-  expect(open(restored, where, adaSign, [adaNew], '1')).toEqual({ body: 'old' })
-  // not for a message of another conversation, whatever the server says
-  expect(
-    reseal(e, { ...where, channel_id: '10' }, adaSign, [bob], '2', publicOf(adaNew).box),
-  ).toBeNull()
-  expect(reseal(e, where, adaSign, [adaNew], '2', publicOf(adaNew).box)).toBeNull() // not bob's to open
-
-  const code = restoreCode(publicOf(adaNew))
-
-  expect(code).toEqual(restoreCode(publicOf(adaNew)))
-  expect(code.join('')).toMatch(/^\d{20}$/)
-  expect(code).not.toEqual(restoreCode(publicOf(ada)))
+  expect(publicOf(opened(secret)).sign).toBe(c.body.key.sign)
+  expect(parseRecoveryCode(c.code + 'A')).toBeNull()
 })
 
-it('gives a restore code that changes in every group from key to key', () => {
-  const rand = () => sodium.to_base64(sodium.randombytes_buf(32), sodium.base64_variants.ORIGINAL)
-  const codes = Array.from({ length: 300 }, () => restoreCode({ box: rand(), sign: rand() }))
+// a key pair as a device holds it, with its kid
+function newKey(): MyKey {
+  return opened({ box: sodium.randombytes_buf(32), sign: sodium.crypto_sign_keypair().privateKey })
+}
 
-  expect(codes.every((c) => c.length === 4 && /^\d{20}$/.test(c.join('')))).toBe(true)
-  expect(new Set(codes.map((c) => c.join(''))).size).toBe(300)
+const pub = (k: MyKey) => publicOf(k)
+const to = (id: string, k: MyKey) => ({ user_id: id, kid: k.kid, box: pub(k).box })
+const where: Where = {
+  channel_id: '9',
+  parent_id: null,
+  client_id: '0b8f8c2e-4b8e-4f0e-9b1e-0c2a6a7d1e11',
+  sender_id: '1',
+}
 
-  // the first group is as random as the last, not a fixed prefix
-  for (let g = 0; g < 4; g++) expect(new Set(codes.map((c) => c[g])).size).toBeGreaterThan(250)
+it('seals a message to each member, and each opens it with their own key', () => {
+  const ada = newKey()
+  const bob = newKey()
+  const e = seal({ body: 'hi' }, where, ada, [to('1', ada), to('2', bob)])
+
+  expect(e.v).toBe(6)
+  expect(e.kid).toBe(ada.kid)
+  expect(verify(e, where, pub(ada).sign)).toBe(true)
+  expect(open(e, [ada], '1')).toEqual({ body: 'hi' })
+  expect(open(e, [bob], '2')).toEqual({ body: 'hi' })
+  // an old key of bob's opens nothing sealed to the new one, nor bob's copy in ada's name
+  expect(open(e, [newKey()], '2')).toBeNull()
+  expect(open(e, [bob], '1')).toBeNull()
 })
 
-it('does not open a copy that holds another key than the signed one', async () => {
-  // one ct, two keys: the signature binds the one the sender sealed with
-  const ada = {
-    kid: '1',
-    box: sodium.crypto_box_keypair().privateKey,
-    sign: sodium.crypto_sign_keypair().privateKey,
-  }
-  const bob = {
-    kid: '2',
-    box: sodium.crypto_box_keypair().privateKey,
-    sign: sodium.crypto_sign_keypair().privateKey,
-  }
-  const where = { channel_id: '9', parent_id: null, client_id: 'c1', sender_id: '1' }
-  const e = seal({ body: 'x' }, where, ada, [{ user_id: '2', kid: '2', box: publicOf(bob).box }])
-  const other = sodium.crypto_aead_xchacha20poly1305_ietf_keygen()
-  const swapped = {
-    ...e,
-    keys: [
-      {
-        user_id: '2',
-        kid: '2',
-        enc: sodium.to_base64(
-          sodium.crypto_box_seal(other, sodium.crypto_scalarmult_base(bob.box)),
-          sodium.base64_variants.ORIGINAL,
-        ),
-      },
-    ],
-  }
+it('signs the place: a moved message or another sender does not check', () => {
+  const ada = newKey()
+  const e = seal({ body: 'hi' }, where, ada, [to('1', ada)])
 
-  expect(open(swapped, where, publicOf(ada).sign, [bob], '2')).toBeNull()
-})
-
-// --- what the signature and the pins bind ---
-
-const newKey = (kid: string) => ({
-  kid,
-  box: sodium.crypto_box_keypair().privateKey,
-  sign: sodium.crypto_sign_keypair().privateKey,
-})
-const b64 = (b: Uint8Array) => sodium.to_base64(b, sodium.base64_variants.ORIGINAL)
-
-it.each([
-  ['another dm', { channel_id: '10' }],
-  ['into a thread', { parent_id: '70' }],
-  ['under another client_id', { client_id: 'c2' }],
-  ["in someone else's name", { sender_id: '3' }],
-])('does not open a message the server moved %s', (_, moved) => {
-  const ada = newKey('1')
-  const bob = newKey('2')
-  const where = { channel_id: '9', parent_id: null, client_id: 'c1', sender_id: '1' }
-  const e = seal({ body: 'yes, approved' }, where, ada, [
-    { user_id: '2', kid: bob.kid, box: publicOf(bob).box },
+  for (const w of [
+    { ...where, channel_id: '10' },
+    { ...where, sender_id: '2' },
+    { ...where, client_id: '0b8f8c2e-4b8e-4f0e-9b1e-0c2a6a7d1e12' },
+    { ...where, parent_id: '5', parent_sender: '1', parent_client: where.client_id },
   ])
-  const adaSign = publicOf(ada).sign
+    expect(verify(e, w, pub(ada).sign)).toBe(false)
 
-  expect(open(e, where, adaSign, [bob], '2')).toEqual({ body: 'yes, approved' })
-  expect(open(e, { ...where, ...moved }, adaSign, [bob], '2')).toBeNull()
-  expect(reseal(e, { ...where, ...moved }, adaSign, [bob], '2', publicOf(ada).box)).toBeNull()
+  expect(verify(e, where, pub(newKey()).sign)).toBe(false)
+  // a copy taken out or swapped breaks it too
+  expect(verify({ ...e, keys: [] }, where, pub(ada).sign)).toBe(false)
 })
 
-it('does not open a reply the server moved out of its thread', () => {
-  const ada = newKey('1')
-  const bob = newKey('2')
-  const where = { channel_id: '9', parent_id: '70', client_id: 'c1', sender_id: '1' }
-  const e = seal({ body: 'no' }, where, ada, [
-    { user_id: '2', kid: bob.kid, box: publicOf(bob).box },
-  ])
-  const adaSign = publicOf(ada).sign
+it('opens nothing whose key commitment does not hold', () => {
+  const ada = newKey()
+  const e = seal({ body: 'hi' }, where, ada, [to('1', ada)])
+  const other = seal({ body: 'other' }, where, ada, [to('1', ada)])
 
-  expect(open(e, where, adaSign, [bob], '2')).toEqual({ body: 'no' })
-  expect(open(e, { ...where, parent_id: null }, adaSign, [bob], '2')).toBeNull()
-  expect(open(e, { ...where, parent_id: '71' }, adaSign, [bob], '2')).toBeNull()
+  expect(open({ ...e, kc: other.kc }, [ada], '1')).toBeNull()
+  expect(open({ ...e, ct: other.ct }, [ada], '1')).toBeNull()
 })
 
-it('opens only the copy addressed to me, not one for another user sealed to my key', () => {
-  const ada = newKey('1')
-  const bob = newKey('2')
-  const where = { channel_id: '9', parent_id: null, client_id: 'c1', sender_id: '1' }
-  // the copy says user 3, but bob's key opens it
-  const e = seal({ body: 'for carol' }, where, ada, [
-    { user_id: '3', kid: bob.kid, box: publicOf(bob).box },
-  ])
-  const adaSign = publicOf(ada).sign
+it('works out the same kid for the same public keys, and another for any other', () => {
+  const k = newKey()
+  const p = pub(k)
 
-  expect(open(e, where, adaSign, [bob], '3')).toEqual({ body: 'for carol' })
-  expect(open(e, where, adaSign, [bob], '2')).toBeNull()
-})
+  expect(keyId(p.box, p.sign)).toBe(k.kid)
+  expect(k.kid).toMatch(/^[0-9a-f]{32}$/)
+  expect(keyId(pub(newKey()).box, p.sign)).not.toBe(k.kid)
+  // the lock keeps the same key under a new dm_key
+  const dm = sodium.randombytes_buf(32)
 
-it('refuses a signature that does not commit to the message key', () => {
-  // the envelope as seal makes it, signed over everything but the hash of the key
-  const ada = newKey('1')
-  const bob = newKey('2')
-  const where = { channel_id: '9', parent_id: null, client_id: 'c1', sender_id: '1' }
-  const key = sodium.crypto_aead_xchacha20poly1305_ietf_keygen()
-  const nonce = sodium.randombytes_buf(sodium.crypto_aead_xchacha20poly1305_ietf_NPUBBYTES)
-  const ct = sodium.crypto_aead_xchacha20poly1305_ietf_encrypt(
-    JSON.stringify({ body: 'two faces' }),
-    'budgie dm v1',
-    null,
-    nonce,
-    key,
-  )
-  const e = {
-    v: 1 as const,
-    kid: ada.kid,
-    nonce: b64(nonce),
-    ct: b64(ct),
-    keys: [
-      {
-        user_id: '2',
-        kid: bob.kid,
-        enc: b64(sodium.crypto_box_seal(key, sodium.crypto_scalarmult_base(bob.box))),
-      },
-    ],
-  }
-  const sign = (commit: string) =>
-    b64(
-      sodium.crypto_sign_detached(
-        JSON.stringify([
-          'budgie-dm-v2',
-          where.channel_id,
-          '',
-          where.client_id,
-          where.sender_id,
-          e.kid,
-          e.nonce,
-          e.ct,
-          commit,
-        ]),
-        ada.sign,
-      ),
-    )
-  const adaSign = publicOf(ada).sign
-  const commit = b64(sodium.crypto_generichash(32, key, 'budgie dm key'))
-
-  // the same envelope with the key in the signature opens: the test builds it right
-  expect(open({ ...e, sig: sign(commit) }, where, adaSign, [bob], '2')).toEqual({
-    body: 'two faces',
-  })
-  expect(open({ ...e, sig: sign('') }, where, adaSign, [bob], '2')).toBeNull()
-})
-
-it('does not open pins sealed by someone who knows only my public key', () => {
-  const me = newKey('1')
-  const mine = sealPins({ '2': { kid: '5' } }, me)
-
-  expect(openPins(mine, me)).toEqual({ '2': { kid: '5' } })
-
-  // the server knows my public box key and how pins are sealed
-  const guess = sodium.crypto_generichash(32, 'budgie pins', sodium.crypto_scalarmult_base(me.box))
-  const nonce = sodium.randombytes_buf(sodium.crypto_aead_xchacha20poly1305_ietf_NPUBBYTES)
-  const ct = sodium.crypto_aead_xchacha20poly1305_ietf_encrypt(
-    JSON.stringify({ '2': { kid: '666' } }),
-    'budgie pins v1',
-    null,
-    nonce,
-    guess,
-  )
-
-  expect(openPins(b64(new Uint8Array([...nonce, ...ct])), me)).toBeNull()
-  // nor with another key of mine
-  expect(openPins(mine, newKey('2'))).toBeNull()
+  expect(opened(unlock(lock(k, dm), dm)!).kid).toBe(k.kid)
 })

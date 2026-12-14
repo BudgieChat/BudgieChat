@@ -20,7 +20,7 @@ import (
 
 var (
 	errNotDM       = errors.New("only direct messages are encrypted")
-	errDMEncrypted = errors.New("this direct message is encrypted; send the message encrypted")
+	errDMEncrypted = errors.New("direct messages are encrypted; send the message encrypted")
 	errKeysChanged = errors.New("a member's key changed; read their keys again and seal the message again")
 )
 
@@ -37,7 +37,7 @@ func envelope(raw json.RawMessage) []byte {
 
 // checkEnvelope writes a 400 and returns false for an envelope with a body, or
 // one bigger than the longest message could make: base64 of up to 4 bytes a
-// character, the keys and the file list.
+// character, and room for the file list.
 func (h *Handler) checkEnvelope(w http.ResponseWriter, ws int64, body string, env []byte) bool {
 	if env == nil {
 		return true
@@ -53,49 +53,48 @@ func (h *Handler) checkEnvelope(w http.ResponseWriter, ws int64, body string, en
 	return true
 }
 
-// mayWrite checks a message for the channel's encryption, inside the transaction.
-// An encrypted dm takes no plain text, and any dm none over https from a
-// sender with a key, not even its first message: there the client can always encrypt.
-func (h *Handler) mayWrite(ctx context.Context, tx store.Store, ws, channelID, userID int64, env []byte, https bool) error {
+// mayWrite checks a message for the channel's encryption, inside the
+// transaction. A dm takes only encrypted messages, except budgie's own
+// reminders; an envelope goes only to a dm.
+func (h *Handler) mayWrite(ctx context.Context, tx store.Store, ws, channelID, userID int64, env []byte) error {
 	a, err := tx.Channels().Access(ctx, ws, channelID, userID)
 	switch {
 	case err != nil:
 		return err
 	case env != nil && a.Kind != "dm":
 		return errNotDM
-	case env == nil && a.Encrypted:
-		return errDMEncrypted
-	case env == nil && a.Kind == "dm" && https:
-		kids, err := tx.Keys().Current(ctx, []int64{userID})
+	case env == nil && a.Kind == "dm":
+		u, err := tx.Users().Get(ctx, userID)
 		if err != nil {
 			return err
 		}
-		if kids[userID] != 0 {
+		if !u.Bot {
 			return errDMEncrypted
 		}
 	}
 	return nil
 }
 
-// seal stores the envelope of message m, once readEnvelope read it, and
-// returns m with it.
+// seal stores the envelope of message m and returns m with it. It must be
+// sealed to every active member as they are now: a member off or with a new
+// key since makes it 409, and the client seals again.
 func (h *Handler) seal(ctx context.Context, tx store.Store, sender int64, m model.Message, env []byte) (model.Message, error) {
 	members, err := tx.Channels().MemberIDs(ctx, m.ChannelID)
 	if err != nil {
 		return m, err
 	}
-	kids, err := tx.Keys().Current(ctx, members)
+	keys, err := tx.Keys().Current(ctx, members)
 	if err != nil {
 		return m, err
 	}
-	stored, keys, err := readEnvelope(env, sender, kids)
+	stored, err := readEnvelope(env, sender, keys)
 	if errors.Is(err, errKeysChanged) {
 		return m, errKeysChanged
 	}
 	if err != nil {
 		return m, badEnvelope{err}
 	}
-	if err := tx.Messages().SetE2E(ctx, m.ID, stored, keys); err != nil {
+	if err := tx.Messages().SetE2E(ctx, m.ID, stored); err != nil {
 		return m, err
 	}
 	return tx.Messages().Get(ctx, m.ID)

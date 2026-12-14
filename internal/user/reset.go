@@ -47,18 +47,56 @@ func (h *Handler) CreateResetLink(w http.ResponseWriter, r *http.Request) {
 	httpx.JSON(w, http.StatusCreated, map[string]any{"token": token, "expires_at": expires})
 }
 
+// ResetKey is GET /api/reset/{token}: the user's current key with its
+// recovery lock, so the app can open it with the recovery code before it
+// sets a new password. It does not use the link. {"key": null} for no key.
+func (h *Handler) ResetKey(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	id, err := h.st.Users().ResetUser(ctx, auth.Hash(r.PathValue("token")), time.Now())
+	if err != nil {
+		resetInvalid(w, r, err)
+		return
+	}
+	key, err := h.st.Keys().Last(ctx, id)
+	if errors.Is(err, store.ErrNotFound) {
+		httpx.JSON(w, http.StatusOK, map[string]any{"key": nil})
+		return
+	}
+	if err != nil {
+		httpx.Internal(w, r, err)
+		return
+	}
+	key.Locked = nil
+	httpx.JSON(w, http.StatusOK, map[string]any{"key": key})
+}
+
 // Reset sets a new password with a reset link and logs in; every other session
-// ends. Keys sealed with the old password cannot be opened now, so they lose
-// locked and a new key pair starts.
+// ends. Two ways: with key, a new key pair and recovery code start, and the
+// old keys stop opening from the server; with kid and locked, the app opened
+// the current key with the recovery code and seals it again with the new
+// password, so nothing is lost.
 func (h *Handler) Reset(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		creds
+		Kid    string `json:"kid"`
+		Locked string `json:"locked"`
 		Device device `json:"device"`
 	}
 	if !httpx.Decode(w, r, &req) {
 		return
 	}
-	if msg := firstProblem(req.creds.check(), req.Device.check()); msg != "" {
+	keep := req.Key == (newKey{})
+	msg := req.creds.check()
+	if keep {
+		_, a := b64(req.AuthKey, keyLen)
+		_, s := b64(req.Salt, saltLen)
+		_, l := b64(req.Locked, -1)
+		msg = ""
+		if !a || !s || !l {
+			msg = "auth_key must be 32 bytes, salt 16 and locked set, all base64"
+		}
+	}
+	if msg = firstProblem(msg, req.Device.check()); msg != "" {
 		httpx.Error(w, http.StatusBadRequest, "invalid_input", msg)
 		return
 	}
@@ -66,7 +104,7 @@ func (h *Handler) Reset(w http.ResponseWriter, r *http.Request) {
 	// UseReset inside the transaction is still the single-use guard
 	ctx := r.Context()
 	tokenHash := auth.Hash(r.PathValue("token"))
-	if ok, err := h.st.Users().ResetValid(ctx, tokenHash, time.Now()); err != nil || !ok {
+	if _, err := h.st.Users().ResetUser(ctx, tokenHash, time.Now()); err != nil {
 		resetInvalid(w, r, err)
 		return
 	}
@@ -80,10 +118,12 @@ func (h *Handler) Reset(w http.ResponseWriter, r *http.Request) {
 		if err := tx.Users().SetPassword(ctx, ws, id, req.cred()); err != nil {
 			return err
 		}
-		if err := tx.Keys().Relock(ctx, id, nil); err != nil {
-			return err
+		if keep {
+			err = tx.Keys().Relock(ctx, id, req.Kid, req.Locked)
+		} else {
+			err = addKey(ctx, tx, id, req.Key)
 		}
-		if err := addKey(ctx, tx, id, req.Key); err != nil {
+		if err != nil {
 			return err
 		}
 		if err := tx.Sessions().DeleteForUser(ctx, id, 0); err != nil {
@@ -95,14 +135,20 @@ func (h *Handler) Reset(w http.ResponseWriter, r *http.Request) {
 		u, err = tx.Users().Get(ctx, id)
 		return err
 	})
+	if errors.Is(err, store.ErrConflict) {
+		keyChanged(w)
+		return
+	}
 	if err != nil {
 		resetInvalid(w, r, err)
 		return
 	}
 	// the new session has no socket yet
 	h.hub.Kick(u.ID, 0)
-	// the new key goes to everyone: their clients seal messages to it from now on
-	h.updated(ctx, u.WorkspaceID, u.ID)
+	// a new key goes to everyone: their clients seal messages to it from now on
+	if !keep {
+		h.updated(ctx, u.WorkspaceID, u.ID)
+	}
 	loggedIn(w, r, http.StatusOK, token, u, req.Device.Platform)
 }
 

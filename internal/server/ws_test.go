@@ -639,11 +639,11 @@ func TestPasswordChangeClosesOtherSockets(t *testing.T) {
 	other := logIn(t, srv, "ada@example.com", "correct horse")
 	mine, theirs := dial(t, srv, admin), dial(t, srv, other)
 	_, keys := call(t, srv, "POST", "/api/me/keys", admin, map[string]any{"auth_key": authKey("correct horse")})
-	kid := keys["keys"].([]any)[0].(map[string]any)["kid"].(string)
+	kid := keys["key"].(map[string]any)["kid"].(string)
 
 	if code, out := call(t, srv, "POST", "/api/me/password", admin, map[string]any{
 		"old_auth_key": authKey("correct horse"), "auth_key": authKey("new horse"), "salt": b64(16),
-		"locked": map[string]any{kid: b64(100)}}); code != 204 {
+		"kid": kid, "locked": b64(100)}); code != 204 {
 		t.Fatalf("change: %d %v", code, out)
 	}
 	if got := closeCode(t, theirs); got != 4001 {

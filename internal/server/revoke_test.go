@@ -284,7 +284,7 @@ func TestResetRaces(t *testing.T) {
 		}
 		bob, bobID := out["token"].(string), out["user"].(map[string]any)["id"].(string)
 		_, keys := call(t, srv, "POST", "/api/me/keys", bob, map[string]any{"auth_key": authKey("bob password")})
-		kid := keys["keys"].([]any)[0].(map[string]any)["kid"].(string)
+		kid := keys["key"].(map[string]any)["kid"].(string)
 		link := resetLink(t, srv, admin, bobID)
 
 		var wg sync.WaitGroup
@@ -297,7 +297,7 @@ func TestResetRaces(t *testing.T) {
 		})
 		wg.Go(func() {
 			call(t, srv, "POST", "/api/me/password", bob, map[string]any{"old_auth_key": authKey("bob password"),
-				"auth_key": authKey("bob changed"), "salt": b64(16), "locked": map[string]any{kid: b64(136)}})
+				"auth_key": authKey("bob changed"), "salt": b64(16), "kid": kid, "locked": b64(136)})
 		})
 		wg.Go(func() {
 			call(t, srv, "POST", "/api/reset/"+link, "", map[string]any{

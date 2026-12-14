@@ -6,12 +6,13 @@
 // dm_key, which seals the user's secret keys and never leaves the device.
 // chat-backend/internal/user/cred.go has the same steps in Go.
 import type { Sodium } from './adapters'
+import { cmpId } from './list'
 import type { Envelope, Kdf, NewKey } from './types'
 
 export type { Envelope, Kdf, NewKey }
 
 export interface SecretKeys {
-  box: Uint8Array // X25519
+  box: Uint8Array // the 32 byte seed of an X-Wing key (ML-KEM-768 + X25519)
   sign: Uint8Array // Ed25519, 64 bytes
 }
 
@@ -20,7 +21,7 @@ export interface MyKey extends SecretKeys {
   kid: string
 }
 
-// A member to seal a message for: their newest box key.
+// A member to seal a message key for: the box key I pinned for them.
 export interface Recipient {
   user_id: string
   kid: string
@@ -29,9 +30,13 @@ export interface Recipient {
 
 // Where binds a message to its place: a server moving it, or putting it in
 // someone else's name, breaks the signature.
+// A reply also names its root by who wrote it and its client_id: the root's server
+// id alone lets a server show another message as that root.
 export interface Where {
   channel_id: string
   parent_id: string | null
+  parent_sender?: string
+  parent_client?: string
   client_id: string
   sender_id: string
 }
@@ -47,6 +52,7 @@ export type Crypto = ReturnType<typeof makeCrypto>
 
 export function makeCrypto(sodium: Sodium) {
   const LOCK_AD = 'budgie key v1'
+  const ascii = (s: string) => Uint8Array.from(s, (ch) => ch.charCodeAt(0))
 
   const b64 = (b: Uint8Array) => sodium.to_base64(b, sodium.base64_variants.ORIGINAL)
   const unb64 = (s: string) => sodium.from_base64(s, sodium.base64_variants.ORIGINAL)
@@ -82,21 +88,100 @@ export function makeCrypto(sodium: Sodium) {
     return { authKey: b64(authKey), dmKey }
   }
 
-  // credentials is what setup, an invite and a reset send for a new password
-  // (body): auth_key, a fresh salt and a new key pair sealed with the new dm_key.
-  // dmKey stays on the device; it opens the keys once the server gave them a kid.
+  // credentials is what setup, an invite and a reset without the code send for
+  // a new password (body): auth_key, a fresh salt and a new key pair sealed with
+  // the new dm_key and with a new recovery code. dmKey stays on the device;
+  // code is shown once, the user writes it down.
   async function credentials(password: string) {
     const salt = b64(sodium.randombytes_buf(16))
     const { authKey, dmKey } = await derive(password, salt, KDF)
-    const box = sodium.crypto_box_keypair()
+    const seed = sodium.randombytes_buf(32)
     const sign = sodium.crypto_sign_keypair()
+    const secret = { box: seed, sign: sign.privateKey }
+    const raw = sodium.randombytes_buf(16)
     const key: NewKey = {
-      box: b64(box.publicKey),
+      box: b64(sodium.crypto_kem_xwing_seed_keypair(seed).publicKey),
       sign: b64(sign.publicKey),
-      locked: lock({ box: box.privateKey, sign: sign.privateKey }, dmKey),
+      locked: lock(secret, dmKey),
+      recovery_locked: lock(secret, recoveryKey(raw)),
+    }
+    const code = recoveryCode(raw)
+
+    sodium.memzero(seed)
+    sodium.memzero(raw)
+
+    return { body: { auth_key: authKey, salt, key }, dmKey, code }
+  }
+
+  // --- the recovery code ---
+
+  // 16 random bytes as 26 characters of Crockford base32 (the last 2 bits zero),
+  // in groups of 4. chat-backend/internal/user/cred.go writes the same.
+  const CROCKFORD = '0123456789ABCDEFGHJKMNPQRSTVWXYZ'
+
+  function recoveryCode(raw: Uint8Array): string {
+    let out = ''
+    let acc = 0
+    let bits = 0
+
+    for (const b of raw) {
+      acc = ((acc << 8) | b) & 0xffff
+      bits += 8
+
+      while (bits >= 5) {
+        bits -= 5
+        out += CROCKFORD[(acc >> bits) & 31]
+      }
     }
 
-    return { body: { auth_key: authKey, salt, key }, dmKey }
+    out += CROCKFORD[(acc << (5 - bits)) & 31]
+
+    return out.match(/.{1,4}/g)!.join('-')
+  }
+
+  // parseRecoveryCode reads what the user typed: any case, O as 0, I and L as 1,
+  // dashes and spaces dropped. null when it is not 26 characters of the alphabet
+  // or the last 2 bits are not zero.
+  function parseRecoveryCode(text: string): Uint8Array | null {
+    const s = text.toUpperCase().replace(/[\s-]/g, '').replace(/O/g, '0').replace(/[IL]/g, '1')
+
+    if (s.length !== 26) return null
+
+    const raw: number[] = []
+    let acc = 0
+    let bits = 0
+
+    for (const ch of s) {
+      const v = CROCKFORD.indexOf(ch)
+
+      if (v < 0) return null
+
+      acc = ((acc << 5) | v) & 0xffff
+      bits += 5
+
+      if (bits >= 8) {
+        bits -= 8
+        raw.push((acc >> bits) & 255)
+      }
+    }
+
+    return (acc & ((1 << bits) - 1)) === 0 ? new Uint8Array(raw) : null
+  }
+
+  // recoveryKey seals the secret keys like dm_key does. The code is random, so no argon2.
+  const recoveryKey = (raw: Uint8Array) => sodium.crypto_generichash(32, 'budgie recovery v1', raw)
+
+  // keyId is the kid of a key pair: 16 bytes of blake2b over a label and both
+  // public keys, lower case hex. The server and every client get the same one,
+  // and one kid is always one key.
+  function keyId(box: string, sign: string): string {
+    const h = sodium.crypto_generichash(
+      16,
+      new Uint8Array([...ascii('budgie kid v6'), ...unb64(box), ...unb64(sign)]),
+      null,
+    )
+
+    return Array.from(h, (b) => b.toString(16).padStart(2, '0')).join('')
   }
 
   // lock seals both secret keys with dm_key: a nonce, then XChaCha20-Poly1305 of both.
@@ -136,127 +221,141 @@ export function makeCrypto(sodium: Sodium) {
     }
   }
 
-  // --- encrypted direct messages ---
+  // --- encrypted direct messages (v6) ---
 
-  const MSG_AD = 'budgie dm v1'
+  // Every message has its own random key K. K opens ct; kc commits to K, so a
+  // sender cannot give two members two texts for one ct. K is sealed to each
+  // recipient's box key, one copy each, and the sender signs it all.
+  const MSG_AD = 'budgie msg v6'
+  const NONCE = 24
+  const XWING_CT = 1120
+  const wrapAD = (userId: string, kid: string) => `budgie wrap v6|${userId}|${kid}`
+  const keyCommit = (K: Uint8Array) => b64(sodium.crypto_generichash(32, 'budgie key commit v6', K))
 
-  // The signature covers a hash of the message key too. XChaCha20-Poly1305 does
-  // not commit to its key, so without it a sender could make one ct that opens
-  // to a different text for each member under a different key.
-  function signed(e: Pick<Envelope, 'kid' | 'nonce' | 'ct'>, w: Where, key: Uint8Array): string {
+  // signed is the bytes the signature covers: a json array of strings, no spaces.
+  // The copies go in by user id as a number ("user_id:kid:enc"). w comes from
+  // what the client knows, not from the server.
+  function signed(e: Omit<Envelope, 'v' | 'sig'>, w: Where): string {
+    const copies = [...e.keys]
+      .sort((a, b) => cmpId(a.user_id, b.user_id))
+      .map((k) => `${k.user_id}:${k.kid}:${k.enc}`)
+
     return JSON.stringify([
-      'budgie-dm-v2',
+      'budgie-dm-v6',
       w.channel_id,
       w.parent_id ?? '',
+      w.parent_sender ?? '',
+      w.parent_client ?? '',
       w.client_id,
       w.sender_id,
       e.kid,
       e.nonce,
       e.ct,
-      b64(sodium.crypto_generichash(32, key, 'budgie dm key')),
+      e.kc,
+      ...copies,
     ])
   }
 
-  // seal encrypts plain under a new message key, seals that key to every
-  // recipient (me too) and signs it all.
+  // An X-Wing ciphertext, then a nonce and K sealed with the shared secret.
+  // The ad names the copy's owner and key: it opens for no one else.
+  function wrap(key: Uint8Array, to: Recipient): string {
+    const { ciphertext, sharedSecret } = sodium.crypto_kem_xwing_enc(unb64(to.box))
+    const nonce = sodium.randombytes_buf(NONCE)
+    const sealed = sodium.crypto_aead_xchacha20poly1305_ietf_encrypt(
+      key,
+      wrapAD(to.user_id, to.kid),
+      null,
+      nonce,
+      sharedSecret,
+    )
+
+    sodium.memzero(sharedSecret)
+
+    return b64(new Uint8Array([...ciphertext, ...nonce, ...sealed]))
+  }
+
+  // unwrap throws when the copy is not for this key
+  function unwrap(enc: string, my: MyKey, myId: string): Uint8Array {
+    const b = unb64(enc)
+    const ss = sodium.crypto_kem_xwing_dec(b.slice(0, XWING_CT), my.box)
+
+    try {
+      return sodium.crypto_aead_xchacha20poly1305_ietf_decrypt(
+        null,
+        b.slice(XWING_CT + NONCE),
+        wrapAD(myId, my.kid),
+        b.slice(XWING_CT, XWING_CT + NONCE),
+        ss,
+      )
+    } finally {
+      sodium.memzero(ss)
+    }
+  }
+
+  // seal encrypts plain ({ body, files }) under a new K, seals K to every
+  // recipient (me among them, from my own key) and signs it all.
   function seal(plain: unknown, w: Where, me: MyKey, to: Recipient[]): Envelope {
-    const key = sodium.crypto_aead_xchacha20poly1305_ietf_keygen()
-    const nonce = sodium.randombytes_buf(sodium.crypto_aead_xchacha20poly1305_ietf_NPUBBYTES)
+    const K = sodium.randombytes_buf(32)
+    const nonce = sodium.randombytes_buf(NONCE)
     const ct = sodium.crypto_aead_xchacha20poly1305_ietf_encrypt(
       JSON.stringify(plain),
       MSG_AD,
       null,
       nonce,
-      key,
+      K,
     )
     const e = {
-      v: 1 as const,
       kid: me.kid,
       nonce: b64(nonce),
       ct: b64(ct),
-      keys: to.map((r) => ({
-        user_id: r.user_id,
-        kid: r.kid,
-        enc: b64(sodium.crypto_box_seal(key, unb64(r.box))),
-      })),
+      kc: keyCommit(K),
+      keys: to.map((r) => ({ user_id: r.user_id, kid: r.kid, enc: wrap(K, r) })),
     }
-    const sig = b64(sodium.crypto_sign_detached(signed(e, w, key), me.sign))
 
-    sodium.memzero(key)
+    sodium.memzero(K)
 
-    return { ...e, sig }
+    return { v: 6, ...e, sig: b64(sodium.crypto_sign_detached(signed(e, w), me.sign)) }
   }
 
-  // keyOf finds the message key in a copy sealed to one of my keys, checks it
-  // against the signature, and decrypts. A key given back may have copies from
-  // several members; junk from one is skipped.
-  function keyOf(
-    e: Envelope,
-    w: Where,
-    senderSign: string,
-    mine: MyKey[],
-    myId: string,
-  ): { key: Uint8Array; plain: Uint8Array } | null {
-    for (const k of e.keys) {
+  // verify checks the signature for w with the sender's sign key
+  function verify(e: Envelope, w: Where, senderSign: string): boolean {
+    try {
+      return sodium.crypto_sign_verify_detached(unb64(e.sig), signed(e, w), unb64(senderSign))
+    } catch {
+      return false
+    }
+  }
+
+  // open finds my copy, checks kc and decrypts; null when nothing opens. mine is
+  // every key this device holds: an old message may be sealed to an old one.
+  function open(e: Envelope, mine: MyKey[], myId: string): unknown {
+    for (const k of e.keys ?? []) {
       const my = k.user_id === myId && mine.find((m) => m.kid === k.kid)
 
       if (!my) continue
 
       try {
-        const key = sodium.crypto_box_seal_open(
-          unb64(k.enc),
-          sodium.crypto_scalarmult_base(my.box),
-          my.box,
-        )
+        const K = unwrap(k.enc, my, myId)
 
-        if (!sodium.crypto_sign_verify_detached(unb64(e.sig), signed(e, w, key), unb64(senderSign)))
-          continue
+        if (K.length !== 32 || keyCommit(K) !== e.kc) continue
 
         const plain = sodium.crypto_aead_xchacha20poly1305_ietf_decrypt(
           null,
           unb64(e.ct),
           MSG_AD,
           unb64(e.nonce),
-          key,
+          K,
         )
 
-        return { key, plain }
+        sodium.memzero(K)
+
+        return JSON.parse(sodium.to_string(plain))
       } catch {
         // the next copy
       }
     }
 
     return null
-  }
-
-  // open checks the signature with the sender's sign key, then decrypts with
-  // whichever of my keys the message was sealed to. null when either fails.
-  function open(e: Envelope, w: Where, senderSign: string, mine: MyKey[], myId: string): unknown {
-    const got = keyOf(e, w, senderSign, mine, myId)
-
-    if (!got) return null
-
-    try {
-      return JSON.parse(sodium.to_string(got.plain))
-    } catch {
-      return null
-    }
-  }
-
-  // reseal gives toBox the key of a message that checks out for w, as open
-  // does. w comes from the caller, not the server: a server that slips in a
-  // message of another conversation gets nothing.
-  function reseal(
-    e: Envelope,
-    w: Where,
-    senderSign: string,
-    mine: MyKey[],
-    myId: string,
-    toBox: string,
-  ): string | null {
-    const got = keyOf(e, w, senderSign, mine, myId)
-
-    return got && b64(sodium.crypto_box_seal(got.key, unb64(toBox)))
   }
 
   const CHUNK = 64 << 10
@@ -353,54 +452,6 @@ export function makeCrypto(sodium: Sodium) {
     return groups
   }
 
-  // Pins are sealed with a key only my box key gives: anyone can seal to my
-  // public key, so a sealed box would let the server write pins for me.
-  function pinsKey(me: MyKey): Uint8Array {
-    return sodium.crypto_generichash(32, 'budgie pins', me.box)
-  }
-
-  function sealPins(pins: unknown, me: MyKey): string {
-    const nonce = sodium.randombytes_buf(sodium.crypto_aead_xchacha20poly1305_ietf_NPUBBYTES)
-    const ct = sodium.crypto_aead_xchacha20poly1305_ietf_encrypt(
-      JSON.stringify(pins),
-      'budgie pins v1',
-      null,
-      nonce,
-      pinsKey(me),
-    )
-
-    return b64(new Uint8Array([...nonce, ...ct]))
-  }
-
-  function openPins(sealed: string, me: MyKey): unknown {
-    const b = unb64(sealed)
-    const n = sodium.crypto_aead_xchacha20poly1305_ietf_NPUBBYTES
-
-    try {
-      const plain = sodium.crypto_aead_xchacha20poly1305_ietf_decrypt(
-        null,
-        b.slice(n),
-        'budgie pins v1',
-        b.slice(0, n),
-        pinsKey(me),
-      )
-
-      return JSON.parse(sodium.to_string(plain))
-    } catch {
-      return null
-    }
-  }
-
-  // restoreCode is what someone who lost their keys reads to the person who
-  // gives them back: 20 digits (66 bits) from their new public keys. Fewer digits
-  // would let a server find another key with the same code by trying.
-  function restoreCode(k: { box: string; sign: string }): string[] {
-    const h = sodium.crypto_generichash(32, 'budgie restore|' + k.box + k.sign, null)
-    const n = h.slice(0, 9).reduce((v, byte) => v * 256n + BigInt(byte), 0n) % 10n ** 20n
-
-    return n.toString().padStart(20, '0').match(/\d{5}/g)!
-  }
-
   // keys as they sit in local storage, base64
   const toStored = (k: MyKey) => ({ kid: k.kid, box: b64(k.box), sign: b64(k.sign) })
   const fromStored = (k: { kid: string; box: string; sign: string }): MyKey => ({
@@ -410,26 +461,39 @@ export function makeCrypto(sodium: Sodium) {
   })
   const publicOf = (k: MyKey) => ({
     kid: k.kid,
-    box: b64(sodium.crypto_scalarmult_base(k.box)),
+    box: b64(sodium.crypto_kem_xwing_seed_keypair(k.box).publicKey),
     sign: b64(k.sign.slice(32)),
   })
+
+  // opened makes MyKey from secret keys a lock gave, with the kid of their public keys
+  function opened(s: SecretKeys): MyKey {
+    const box = b64(sodium.crypto_kem_xwing_seed_keypair(s.box).publicKey)
+
+    return { ...s, kid: keyId(box, b64(s.sign.slice(32))) }
+  }
 
   return {
     derive,
     credentials,
     lock,
     unlock,
+    recoveryCode,
+    parseRecoveryCode,
+    recoveryKey,
+    keyId,
+    signed,
+    wrap,
+    unwrap,
     seal,
+    verify,
     open,
-    reseal,
+    keyCommit,
     sealFile,
     openFile,
     securityCode,
-    sealPins,
-    openPins,
-    restoreCode,
     toStored,
     fromStored,
     publicOf,
+    opened,
   }
 }

@@ -1,16 +1,22 @@
 package server
 
 import (
-	"bytes"
-	"encoding/json"
+	"crypto/rand"
+	"encoding/base64"
 	"fmt"
-	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 )
 
-// kidOf is the newest kid of a user, from the user list.
+// randB64 is n random bytes, base64.
+func randB64(n int) string {
+	b := make([]byte, n)
+	rand.Read(b)
+	return base64.StdEncoding.EncodeToString(b)
+}
+
+// kidOf is the current kid of a user, from the user list.
 func kidOf(t *testing.T, srv *httptest.Server, token, id string) string {
 	t.Helper()
 	_, out := call(t, srv, "GET", "/api/users", token, nil)
@@ -23,29 +29,28 @@ func kidOf(t *testing.T, srv *httptest.Server, token, id string) string {
 	return ""
 }
 
-// env is an envelope from sender to the members, given as id: kid.
+// env is a v6 envelope from the sender's kid with a copy for each member: id to kid.
 func env(senderKid string, members map[string]string) map[string]any {
 	keys := []any{}
 	for id, kid := range members {
-		keys = append(keys, map[string]any{"user_id": id, "kid": kid, "enc": b64(80)})
+		keys = append(keys, map[string]any{"user_id": id, "kid": kid, "enc": randB64(1192)})
 	}
-	return map[string]any{"v": 1, "kid": senderKid, "nonce": b64(24), "ct": b64(40), "sig": b64(64), "keys": keys}
+	return map[string]any{"v": 6, "kid": senderKid, "nonce": b64(24), "ct": b64(40), "kc": b64(32), "keys": keys, "sig": b64(64)}
 }
 
-// e2eSetup is a pro server with a license, the admin, bob and their dm.
+// e2eSetup is a server, the admin, bob and their dm. Bob gets a key of his own,
+// so the two kids differ.
 func e2eSetup(t *testing.T) (srv *httptest.Server, admin, adminID, bob, bobID, dm string) {
 	t.Helper()
-	srv, _ = newServerPro(t, fakePro{})
+	srv, _ = newServer(t)
 	admin = setup(t, srv)
 	unlimited(t, srv, admin)
-	_, me := call(t, srv, "GET", "/api/me", admin, nil)
-	adminID = me["id"].(string)
-	uid := me["workspace"].(map[string]any)["uid"].(string)
-	if code, _ := call(t, srv, "PUT", "/api/admin/license", admin, map[string]any{"license": "ok|" + uid + "|2099-01-01T00:00:00Z"}); code != 200 {
-		t.Fatalf("license: %d", code)
-	}
-	bob, bobID = join(t, srv, admin, "bob@example.com")
-	_, out := call(t, srv, "POST", "/api/dms", admin, map[string]any{"user_ids": []string{bobID}})
+	adminID = myID(t, srv, admin)
+	_, bobID = join(t, srv, admin, "bob@example.com")
+	_, out := call(t, srv, "POST", "/api/reset/"+resetLink(t, srv, admin, bobID), "", map[string]any{
+		"auth_key": authKey("bob password"), "salt": testSalt, "key": freshKey(), "device": app})
+	bob = out["token"].(string)
+	_, out = call(t, srv, "POST", "/api/dms", admin, map[string]any{"user_ids": []string{bobID}})
 	return srv, admin, adminID, bob, bobID, out["id"].(string)
 }
 
@@ -53,11 +58,26 @@ func TestEncryptedDM(t *testing.T) {
 	t.Parallel()
 	srv, admin, adminID, bob, bobID, dm := e2eSetup(t)
 	ak, bk := kidOf(t, srv, admin, adminID), kidOf(t, srv, admin, bobID)
+	if ak == bk || len(ak) != 32 {
+		t.Fatalf("kids: %q %q", ak, bk)
+	}
 	members := map[string]string{adminID: ak, bobID: bk}
 	path := "/api/channels/" + dm + "/messages"
 	general := channels(t, srv, admin)["general"]["id"].(string)
 	bobSocket := dial(t, srv, bob)
 
+	with := func(k string, v any) map[string]any {
+		e := env(ak, members)
+		if v == nil {
+			delete(e, k)
+		} else {
+			e[k] = v
+		}
+		return e
+	}
+	copyOf := func(id, kid string, n int) map[string]any {
+		return map[string]any{"user_id": id, "kid": kid, "enc": randB64(n)}
+	}
 	for _, tt := range []struct {
 		name  string
 		path  string
@@ -65,272 +85,197 @@ func TestEncryptedDM(t *testing.T) {
 		code  int
 		error string
 	}{
-		{"plain body", path, map[string]any{"body": "before"}, 201, ""},
+		{"plain body", path, map[string]any{"body": "hi"}, 409, "dm_encrypted"},
 		{"not a dm", "/api/channels/" + general + "/messages", map[string]any{"e2e": env(ak, members)}, 400, "invalid_input"},
 		{"with body", path, map[string]any{"body": "hi", "e2e": env(ak, members)}, 400, "invalid_input"},
-		{"old kid", path, map[string]any{"e2e": env("999", members)}, 409, "keys_changed"},
-		{"no bob", path, map[string]any{"e2e": env(ak, map[string]string{adminID: ak})}, 409, "keys_changed"},
-		{"not v1", path, map[string]any{"e2e": map[string]any{"v": 2}}, 400, "invalid_input"},
-		{"huge", path, map[string]any{"e2e": map[string]any{"v": 1, "ct": strings.Repeat("a", 200<<10)}}, 400, "too_long"},
+		{"huge", path, map[string]any{"e2e": map[string]any{"v": 6, "ct": strings.Repeat("a", 200<<10)}}, 400, "too_long"},
+		{"not an envelope", path, map[string]any{"e2e": "x"}, 400, "invalid_input"},
+		{"v3", path, map[string]any{"e2e": with("v", 3)}, 400, "invalid_input"},
+		{"short nonce", path, map[string]any{"e2e": with("nonce", b64(23))}, 400, "invalid_input"},
+		{"short sig", path, map[string]any{"e2e": with("sig", b64(63))}, 400, "invalid_input"},
+		{"short ct", path, map[string]any{"e2e": with("ct", b64(15))}, 400, "invalid_input"},
+		{"no kc", path, map[string]any{"e2e": with("kc", nil)}, 400, "invalid_input"},
+		{"short enc", path, map[string]any{"e2e": with("keys", []any{copyOf(adminID, ak, 1191), copyOf(bobID, bk, 1192)})}, 400, "invalid_input"},
+		{"twice", path, map[string]any{"e2e": with("keys", []any{copyOf(adminID, ak, 1192), copyOf(bobID, bk, 1192), copyOf(bobID, bk, 1192)})}, 400, "invalid_input"},
+		{"padded id", path, map[string]any{"e2e": with("keys", []any{copyOf("0"+adminID, ak, 1192), copyOf(bobID, bk, 1192)})}, 400, "invalid_input"},
+		{"old sender kid", path, map[string]any{"e2e": env(strings.Repeat("0", 32), members)}, 409, "keys_changed"},
+		{"bob missing", path, map[string]any{"e2e": env(ak, map[string]string{adminID: ak})}, 409, "keys_changed"},
+		{"bob at an old kid", path, map[string]any{"e2e": env(ak, map[string]string{adminID: ak, bobID: ak})}, 409, "keys_changed"},
+		{"a stranger", path, map[string]any{"e2e": env(ak, map[string]string{adminID: ak, bobID: bk, "1": ak})}, 409, "keys_changed"},
 	} {
 		tt.body["client_id"] = clientID()
-		if code, out := call(t, srv, "POST", tt.path, admin, tt.body); code != tt.code || tt.error != "" && out["error"] != tt.error {
+		if code, out := call(t, srv, "POST", tt.path, admin, tt.body); code != tt.code || out["error"] != tt.error && tt.error != "" {
 			t.Errorf("%s: %d %v", tt.name, code, out)
 		}
 	}
-	next(t, bobSocket) // the plain message
 
-	// the first encrypted message turns the dm encrypted
-	code, m := call(t, srv, "POST", path, admin, map[string]any{"client_id": clientID(), "e2e": env(ak, members)})
-	if code != 201 || m["body"] != "" || len(m["e2e"].(map[string]any)["keys"].([]any)) != 2 || m["locked"] != nil {
+	// only the envelope's own fields stay; the dm turns encrypted
+	e := env(ak, members)
+	e["x"] = 1
+	code, m := call(t, srv, "POST", path, admin, map[string]any{"client_id": clientID(), "e2e": e})
+	if got, _ := m["e2e"].(map[string]any); code != 201 || m["body"] != "" || len(got) != 7 || got["x"] != nil || len(got["keys"].([]any)) != 2 {
 		t.Fatalf("send: %d %v", code, m)
 	}
 	if e := next(t, bobSocket); e["message"].(map[string]any)["e2e"] == nil {
 		t.Fatalf("event without e2e: %v", e)
 	}
-	_, list := call(t, srv, "GET", "/api/channels", bob, nil)
-	for _, c := range list["channels"].([]any) {
-		if c := c.(map[string]any); c["id"] == dm && c["encrypted"] != true {
-			t.Fatalf("dm not encrypted: %v", c)
-		}
-	}
-	if code, out := call(t, srv, "POST", path, bob, map[string]any{"client_id": clientID(), "body": "plain"}); code != 409 || out["error"] != "dm_encrypted" {
-		t.Fatalf("plain after: %d %v", code, out)
-	}
 	id := m["id"].(string)
 	if code, out := call(t, srv, "PATCH", "/api/messages/"+id, admin, map[string]any{"body": "plain edit"}); code != 409 || out["error"] != "dm_encrypted" {
 		t.Fatalf("plain edit: %d %v", code, out)
 	}
+	if code, out := call(t, srv, "PATCH", "/api/messages/"+id, admin, map[string]any{"e2e": env(ak, map[string]string{adminID: ak})}); code != 409 || out["error"] != "keys_changed" {
+		t.Fatalf("edit without bob: %d %v", code, out)
+	}
 	if code, out := call(t, srv, "PATCH", "/api/messages/"+id, admin, map[string]any{"e2e": env(ak, members)}); code != 200 || out["edited_at"] == nil || out["e2e"] == nil {
 		t.Fatalf("edit: %d %v", code, out)
 	}
-	code, reply := call(t, srv, "POST", path, admin, map[string]any{"client_id": clientID(), "parent_id": id, "e2e": env(ak, members)})
-	if code != 201 {
-		t.Fatalf("reply: %d %v", code, reply)
-	}
-	// list and sync carry it; search never finds it
-	_, page := call(t, srv, "GET", path, bob, nil)
-	if msgs := page["messages"].([]any); msgs[len(msgs)-1].(map[string]any)["e2e"] == nil {
-		t.Fatalf("list: %v", page)
-	}
-	_, sync := call(t, srv, "GET", "/api/sync?since=1", bob, nil)
-	if !strings.Contains(fmt.Sprint(sync), "e2e:map[ct:") {
-		t.Fatalf("sync: %v", sync)
-	}
-
-	// without the license nothing changes: encrypted dms need no Pro
-	if code, _ := call(t, srv, "PUT", "/api/admin/license", admin, map[string]any{"license": ""}); code != 200 {
-		t.Fatalf("remove license: %d", code)
-	}
-	_, page = call(t, srv, "GET", path, bob, nil)
-	if last := page["messages"].([]any)[1].(map[string]any); last["e2e"] == nil || last["locked"] != nil {
-		t.Fatalf("open: %v", last)
-	}
-	if code, out := call(t, srv, "POST", path, admin, map[string]any{"client_id": clientID(), "e2e": env(ak, members)}); code != 201 || out["e2e"] == nil {
-		t.Fatalf("send without license: %d %v", code, out)
-	}
-	// every other read carries it too: replies, sync and the events
-	openAll := func(what string, v any) {
-		t.Helper()
-		if s := fmt.Sprint(v); !strings.Contains(s, "e2e:map[") || strings.Contains(s, "locked:true") {
-			t.Fatalf("%s not open: %v", what, v)
-		}
-	}
-	_, got := call(t, srv, "GET", "/api/messages/"+id, bob, nil)
-	openAll("get", got)
-	_, replies := call(t, srv, "GET", "/api/messages/"+id+"/replies", bob, nil)
-	openAll("replies", replies)
-	_, sync = call(t, srv, "GET", "/api/sync?since=1", bob, nil)
-	openAll("sync", sync)
-	// deleting the reply updates its root, which goes out with its envelope
-	if code, _ := call(t, srv, "DELETE", "/api/messages/"+reply["id"].(string), admin, nil); code != 204 {
-		t.Fatalf("delete reply: %d", code)
-	}
-	// events from before the license went come first
-	off := false
-	for i := 0; ; i++ {
-		e := next(t, bobSocket)
-		off = off || e["type"] == "license.updated"
-		if m, _ := e["message"].(map[string]any); off && e["type"] == "message.updated" && m["id"] == id {
-			openAll("event", e)
-			break
-		}
-		if i > 20 {
-			t.Fatal("no update of the root")
-		}
-	}
-	// an encrypted message takes reactions, but no plain text over it
-	sealed := page["messages"].([]any)[1].(map[string]any)["id"].(string)
-	if code, out := call(t, srv, "PUT", "/api/messages/"+sealed+"/reactions/x", bob, nil); code != 204 {
-		t.Fatalf("react without license: %d %v", code, out)
-	}
-	if code, out := call(t, srv, "PATCH", "/api/messages/"+sealed, admin, map[string]any{"body": "over it"}); code != 409 || out["error"] != "dm_encrypted" {
-		t.Fatalf("plain edit of an encrypted message: %d %v", code, out)
-	}
-	// the dm takes no plain text; the plain one from before takes reactions
-	if code, out := call(t, srv, "POST", path, bob, map[string]any{"client_id": clientID(), "body": "still here"}); code != 409 || out["error"] != "dm_encrypted" {
-		t.Fatalf("plain without license: %d %v", code, out)
-	}
-	plainID := page["messages"].([]any)[0].(map[string]any)["id"].(string)
-	if code, out := call(t, srv, "PUT", "/api/messages/"+plainID+"/reactions/x", admin, nil); code != 200 && code != 204 {
-		t.Fatalf("react to plain: %d %v", code, out)
-	}
-	if code, out := call(t, srv, "PATCH", "/api/messages/"+plainID, admin, map[string]any{"body": "still"}); code != 409 || out["error"] != "dm_encrypted" {
-		t.Fatalf("edit plain: %d %v", code, out)
-	}
-	// key recovery needs no license either
-	if code, out := call(t, srv, "POST", "/api/dms/"+dm+"/key-requests", bob, map[string]any{"kid": bk}); code != 204 {
-		t.Fatalf("ask without license: %d %v", code, out)
-	}
-	if _, out := call(t, srv, "GET", "/api/key-requests", admin, nil); len(out["requests"].([]any)) != 1 {
-		t.Fatalf("requests without license: %v", out)
-	}
-
-	// the license back: nothing changes either, the plain one stays plain
-	_, me := call(t, srv, "GET", "/api/me", admin, nil)
-	uid := me["workspace"].(map[string]any)["uid"].(string)
-	if code, _ := call(t, srv, "PUT", "/api/admin/license", admin, map[string]any{"license": "ok|" + uid + "|2099-01-01T00:00:00Z"}); code != 200 {
-		t.Fatalf("license back: %d", code)
-	}
-	if code, out := call(t, srv, "POST", path, bob, map[string]any{"client_id": clientID(), "body": "plain again"}); code != 409 || out["error"] != "dm_encrypted" {
-		t.Fatalf("plain with license back: %d %v", code, out)
-	}
-	if code, out := call(t, srv, "POST", path, admin, map[string]any{"client_id": clientID(), "e2e": env(ak, members)}); code != 201 || out["e2e"] == nil {
-		t.Fatalf("encrypted with license back: %d %v", code, out)
-	}
-	_, page = call(t, srv, "GET", path, bob, nil)
-	for _, v := range page["messages"].([]any) {
-		m := v.(map[string]any)
-		switch {
-		case m["id"] == sealed && (m["e2e"] == nil || m["locked"] != nil):
-			t.Fatalf("not open: %v", m)
-		case m["id"] == plainID && (m["e2e"] != nil || m["body"] != "before"):
-			t.Fatalf("plain one changed: %v", m)
-		}
-	}
-	for _, p := range []string{"/api/messages/" + id, "/api/messages/" + id + "/replies", "/api/sync?since=1"} {
-		_, out := call(t, srv, "GET", p, bob, nil)
-		openAll("with license "+p, out)
-	}
-}
-
-// A client that reached the server over https can encrypt, so its plain text
-// to a dm is turned away, even before the first envelope.
-func TestPlainDMOverHTTPS(t *testing.T) {
-	t.Parallel()
-	srv, admin, _, _, _, dm := e2eSetup(t)
-	send := func(proto string) int {
-		b, _ := json.Marshal(map[string]any{"client_id": clientID(), "body": "plain"})
-		req, _ := http.NewRequest("POST", srv.URL+"/api/channels/"+dm+"/messages", bytes.NewReader(b))
-		req.Header.Set("Authorization", "Bearer "+admin)
-		req.Header.Set("X-Forwarded-Proto", proto) // from a proxy on this machine, so it counts
-		resp, err := srv.Client().Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		resp.Body.Close()
-		return resp.StatusCode
-	}
-	if code := send("https"); code != 409 {
-		t.Fatalf("over https: %d", code)
-	}
-	if code := send("http"); code != 201 {
-		t.Fatalf("over http: %d", code)
-	}
-}
-
-// The open source build takes encrypted messages, with no license at all.
-func TestEncryptedDMWithoutPro(t *testing.T) {
-	t.Parallel()
-	srv, _ := newServer(t)
-	admin := setup(t, srv)
-	bob, bobID := join(t, srv, admin, "bob@example.com")
-	adminID := myID(t, srv, admin)
-	_, dm := call(t, srv, "POST", "/api/dms", admin, map[string]any{"user_ids": []string{bobID}})
-	path := "/api/channels/" + dm["id"].(string) + "/messages"
-	members := map[string]string{adminID: kidOf(t, srv, admin, adminID), bobID: kidOf(t, srv, admin, bobID)}
-	code, out := call(t, srv, "POST", path, admin, map[string]any{"client_id": clientID(), "e2e": env(members[adminID], members)})
-	if code != 201 || out["e2e"] == nil {
-		t.Fatalf("got %d %v", code, out)
-	}
-	if code, out := call(t, srv, "POST", path, bob, map[string]any{"client_id": clientID(), "body": "plain"}); code != 409 || out["error"] != "dm_encrypted" {
-		t.Fatalf("plain after: %d %v", code, out)
-	}
-	id := out["id"].(string)
-	if code, out := call(t, srv, "PATCH", "/api/messages/"+id, admin, map[string]any{"e2e": env(members[adminID], members)}); code != 200 || out["e2e"] == nil {
-		t.Fatalf("edit: %d %v", code, out)
+	if code, out := call(t, srv, "POST", path, bob, map[string]any{"client_id": clientID(), "parent_id": id, "e2e": env(bk, members)}); code != 201 {
+		t.Fatalf("reply: %d %v", code, out)
 	}
 	if code, out := call(t, srv, "PUT", "/api/messages/"+id+"/reactions/x", bob, nil); code != 204 {
 		t.Fatalf("react: %d %v", code, out)
 	}
-}
-
-// Public keys are for everyone in the workspace; the sealed secret ones never.
-// A reset tells the workspace about the new key.
-func TestUserKeysAndPins(t *testing.T) {
-	t.Parallel()
-	srv, admin, _, bob, bobID, _ := e2eSetup(t)
-	code, out := call(t, srv, "GET", "/api/users/"+bobID+"/keys", admin, nil)
-	if keys := out["keys"].([]any); code != 200 || len(keys) != 1 || keys[0].(map[string]any)["locked"] != nil || keys[0].(map[string]any)["box"] == nil {
-		t.Fatalf("keys: %d %v", code, out)
-	}
-	if code, _ := call(t, srv, "GET", "/api/users/999999/keys", admin, nil); code != 404 {
-		t.Fatalf("unknown user: %d", code)
-	}
-
-	if _, out := call(t, srv, "GET", "/api/me/pins", bob, nil); out["pins"] != nil {
-		t.Fatalf("no pins: %v", out)
-	}
-	if code, _ := call(t, srv, "PUT", "/api/me/pins", bob, map[string]any{"pins": "sealed"}); code != 204 {
-		t.Fatalf("put: %d", code)
-	}
-	if _, out := call(t, srv, "GET", "/api/me/pins", bob, nil); out["pins"] != "sealed" {
-		t.Fatalf("pins: %v", out)
-	}
-	if code, _ := call(t, srv, "PUT", "/api/me/pins", bob, map[string]any{"pins": strings.Repeat("a", 65<<10)}); code != 400 {
-		t.Fatalf("long pins: %d", code)
-	}
-
-	adminSocket := dial(t, srv, admin)
-	old := kidOf(t, srv, admin, bobID)
-	call(t, srv, "POST", "/api/reset/"+resetLink(t, srv, admin, bobID), "", map[string]any{
-		"auth_key": authKey("bob new"), "salt": testSalt, "key": testKey, "device": app})
-	e := next(t, adminSocket)
-	if e["type"] != "user.updated" || e["user"].(map[string]any)["key"].(map[string]any)["kid"] == old {
-		t.Fatalf("event: %v", e)
+	// list, replies and sync carry it
+	for _, p := range []string{path, "/api/messages/" + id, "/api/messages/" + id + "/replies", "/api/sync?since=1"} {
+		if _, out := call(t, srv, "GET", p, bob, nil); !strings.Contains(fmt.Sprint(out), "e2e:map[") {
+			t.Fatalf("%s: %v", p, out)
+		}
 	}
 }
 
-// After a reset, a device that kept the old key seals it with the new password;
-// a key something still opens is left alone.
-func TestLockKey(t *testing.T) {
+// A deactivated member gets no copy; a member with no key blocks the dm.
+func TestEncryptedDMMembers(t *testing.T) {
 	t.Parallel()
 	srv, admin, adminID, _, bobID, _ := e2eSetup(t)
-	old := kidOf(t, srv, admin, bobID)
-	_, out := call(t, srv, "POST", "/api/reset/"+resetLink(t, srv, admin, bobID), "", map[string]any{
-		"auth_key": authKey("bob new"), "salt": testSalt, "key": testKey, "device": app})
+	_, carolID := join(t, srv, admin, "carol@example.com")
+	_, out := call(t, srv, "POST", "/api/dms", admin, map[string]any{"user_ids": []string{bobID, carolID}})
+	path := "/api/channels/" + out["id"].(string) + "/messages"
+	ak, bk, ck := kidOf(t, srv, admin, adminID), kidOf(t, srv, admin, bobID), kidOf(t, srv, admin, carolID)
+	all := map[string]string{adminID: ak, bobID: bk, carolID: ck}
+	if code, out := call(t, srv, "POST", path, admin, map[string]any{"client_id": clientID(), "e2e": env(ak, all)}); code != 201 {
+		t.Fatalf("three: %d %v", code, out)
+	}
+	if code, _ := call(t, srv, "POST", "/api/users/"+carolID+"/deactivate", admin, nil); code != 204 {
+		t.Fatalf("deactivate: %d", code)
+	}
+	if code, out := call(t, srv, "POST", path, admin, map[string]any{"client_id": clientID(), "e2e": env(ak, all)}); code != 409 || out["error"] != "keys_changed" {
+		t.Fatalf("copy for carol who is off: %d %v", code, out)
+	}
+	if code, out := call(t, srv, "POST", path, admin, map[string]any{"client_id": clientID(), "e2e": env(ak, map[string]string{adminID: ak, bobID: bk})}); code != 201 {
+		t.Fatalf("without carol: %d %v", code, out)
+	}
+}
+
+// POST /api/me/keys gives the current key and its password lock only.
+func TestMyKeys(t *testing.T) {
+	t.Parallel()
+	srv, admin, adminID, _, _, _ := e2eSetup(t)
+	if code, out := call(t, srv, "POST", "/api/me/keys", admin, map[string]any{"auth_key": authKey("wrong")}); code != 403 || out["error"] != "wrong_password" {
+		t.Fatalf("wrong password: %d %v", code, out)
+	}
+	code, out := call(t, srv, "POST", "/api/me/keys", admin, map[string]any{"auth_key": authKey("correct horse")})
+	k, _ := out["key"].(map[string]any)
+	if code != 200 || k["kid"] != kidOf(t, srv, admin, adminID) || k["locked"] != b64(136) || k["recovery_locked"] != nil || out["has_recovery"] != true {
+		t.Fatalf("keys: %d %v", code, out)
+	}
+}
+
+// A new recovery code needs the password and the current kid.
+func TestSetRecovery(t *testing.T) {
+	t.Parallel()
+	srv, admin, _, bob, bobID, _ := e2eSetup(t)
+	bk := kidOf(t, srv, admin, bobID)
+	put := func(password, kid string) (int, map[string]any) {
+		return call(t, srv, "PUT", "/api/me/recovery", bob, map[string]any{"auth_key": authKey(password), "kid": kid, "recovery_locked": randB64(136)})
+	}
+	if code, out := put("wrong", bk); code != 403 || out["error"] != "wrong_password" {
+		t.Fatalf("wrong password: %d %v", code, out)
+	}
+	if code, out := put("bob password", strings.Repeat("0", 32)); code != 409 || out["error"] != "key_changed" {
+		t.Fatalf("old kid: %d %v", code, out)
+	}
+	rl := randB64(136)
+	if code, _ := call(t, srv, "PUT", "/api/me/recovery", bob, map[string]any{"auth_key": authKey("bob password"), "kid": bk, "recovery_locked": rl}); code != 204 {
+		t.Fatalf("put: %d", code)
+	}
+	_, out := call(t, srv, "GET", "/api/reset/"+resetLink(t, srv, admin, bobID), "", nil)
+	if k := out["key"].(map[string]any); k["recovery_locked"] != rl || k["locked"] != nil || k["kid"] != bk {
+		t.Fatalf("reset key: %v", out)
+	}
+}
+
+// A reset link: GET shows the key without using the link; POST with kid and
+// locked keeps the key, with key it starts a new one.
+func TestResetWithRecoveryCode(t *testing.T) {
+	t.Parallel()
+	srv, admin, _, _, bobID, _ := e2eSetup(t)
+	bk := kidOf(t, srv, admin, bobID)
+	token := resetLink(t, srv, admin, bobID)
+	for range 2 {
+		if code, out := call(t, srv, "GET", "/api/reset/"+token, "", nil); code != 200 || out["key"].(map[string]any)["kid"] != bk {
+			t.Fatalf("get: %d %v", code, out)
+		}
+	}
+	if code, _ := call(t, srv, "GET", "/api/reset/nope", "", nil); code != 404 {
+		t.Fatalf("bad link: %d", code)
+	}
+	keep := func(kid string) (int, map[string]any) {
+		return call(t, srv, "POST", "/api/reset/"+token, "", map[string]any{
+			"auth_key": authKey("bob new"), "salt": testSalt, "kid": kid, "locked": b64(140), "device": app})
+	}
+	// a kid that is not current changes nothing, the link still works
+	if code, out := keep(strings.Repeat("0", 32)); code != 409 || out["error"] != "key_changed" {
+		t.Fatalf("old kid: %d %v", code, out)
+	}
+	code, out := keep(bk)
+	if code != 200 || kidOf(t, srv, admin, bobID) != bk {
+		t.Fatalf("keep: %d %v", code, out)
+	}
 	bob := out["token"].(string)
-	lock := func(kid, password string, locked any) (int, map[string]any) {
-		return call(t, srv, "PUT", "/api/me/keys/"+kid, bob, map[string]any{"auth_key": authKey(password), "locked": locked})
+	_, keys := call(t, srv, "POST", "/api/me/keys", bob, map[string]any{"auth_key": authKey("bob new")})
+	if k := keys["key"].(map[string]any); k["locked"] != b64(140) {
+		t.Fatalf("relocked: %v", keys)
 	}
-	if code, _ := lock(old, "bob new", "not base64!"); code != 400 {
-		t.Fatalf("bad locked: %d", code)
-	}
-	// a session alone does not do: it could put junk where the real key goes
-	if code, out := lock(old, "bob password", b64(136)); code != 403 || out["error"] != "wrong_password" {
-		t.Fatalf("old password: %d %v", code, out)
-	}
-	if code, _ := lock(old, "bob new", b64(136)); code != 204 {
-		t.Fatalf("lock: %d", code)
-	}
-	if code, _ := lock(old, "bob new", b64(136)); code != 404 {
+	if code, _ := keep(bk); code != 404 {
 		t.Fatalf("twice: %d", code)
 	}
-	if code, _ := lock(kidOf(t, srv, admin, adminID), "bob new", b64(136)); code != 404 {
-		t.Fatalf("someone else's: %d", code)
+
+	// without the code: a new key, and the workspace hears of it
+	adminSocket := dial(t, srv, admin)
+	code, out = call(t, srv, "POST", "/api/reset/"+resetLink(t, srv, admin, bobID), "", map[string]any{
+		"auth_key": authKey("bob newer"), "salt": testSalt, "key": freshKey(), "device": app})
+	if code != 200 || kidOf(t, srv, admin, bobID) == bk {
+		t.Fatalf("new key: %d %v", code, out)
+	}
+	if e := next(t, adminSocket); e["type"] != "user.updated" {
+		t.Fatalf("event: %v", e)
+	}
+	// a key without a recovery lock is turned away
+	k := freshKey()
+	delete(k, "recovery_locked")
+	if code, _ := call(t, srv, "POST", "/api/reset/"+resetLink(t, srv, admin, bobID), "", map[string]any{
+		"auth_key": authKey("bob newest"), "salt": testSalt, "key": k, "device": app}); code != 400 {
+		t.Fatalf("no recovery lock: %d", code)
+	}
+}
+
+// A new password seals the current key again; a stale kid is turned away.
+func TestChangePasswordKeepsKey(t *testing.T) {
+	t.Parallel()
+	srv, admin, _, bob, bobID, _ := e2eSetup(t)
+	bk := kidOf(t, srv, admin, bobID)
+	change := func(kid string) (int, map[string]any) {
+		return call(t, srv, "POST", "/api/me/password", bob, map[string]any{"old_auth_key": authKey("bob password"),
+			"auth_key": authKey("bob new"), "salt": testSalt, "kid": kid, "locked": b64(150)})
+	}
+	if code, out := change(strings.Repeat("0", 32)); code != 409 || out["error"] != "key_changed" {
+		t.Fatalf("old kid: %d %v", code, out)
+	}
+	if code, out := change(bk); code != 204 {
+		t.Fatalf("change: %d %v", code, out)
 	}
 	_, keys := call(t, srv, "POST", "/api/me/keys", bob, map[string]any{"auth_key": authKey("bob new")})
-	if k := keys["keys"].([]any)[0].(map[string]any); k["locked"] != b64(136) {
+	if k := keys["key"].(map[string]any); k["kid"] != bk || k["locked"] != b64(150) {
 		t.Fatalf("keys: %v", keys)
 	}
 }

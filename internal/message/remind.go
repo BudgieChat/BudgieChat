@@ -192,7 +192,7 @@ func (h *Handler) fire(ctx context.Context, r model.DueReminder, now time.Time) 
 		return nil
 	}
 	s := auth.Session{UserID: bot.ID, WorkspaceID: r.WS, Role: "member"}
-	_, rev, _, err := h.sendRef(ctx, s, dm, 0, reminderClientID(r.ID), body, nil, nil, false, false, ref, guard)
+	_, rev, _, err := h.sendRef(ctx, s, dm, 0, reminderClientID(r.ID), body, nil, nil, false, ref, guard)
 	if errors.Is(err, errStale) {
 		return nil
 	}

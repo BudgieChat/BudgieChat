@@ -1,9 +1,9 @@
 package user
 
 import (
-	"io/fs"
-	"errors"
 	"encoding/json"
+	"errors"
+	"io/fs"
 	"os"
 	"strings"
 	"testing"

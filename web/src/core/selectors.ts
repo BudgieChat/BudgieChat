@@ -3,7 +3,8 @@ import type { AppState } from './state'
 import type { Channel, Message, User } from './types'
 import { type MentionRow, mentionRows } from './text'
 
-type S = Pick<AppState, 'me' | 'users' | 'channels' | 'pages' | 'threads' | 'members' | 'view'>
+type S = Pick<AppState, 'me' | 'users' | 'channels' | 'pages' | 'threads' | 'members' | 'view'> &
+  Partial<Pick<AppState, 'e2e'>>
 
 export function nameOf(s: Pick<S, 'users'>, id: string): string {
   return s.users[id]?.display_name ?? 'Unknown'
@@ -16,14 +17,21 @@ export function activeUsers(s: Pick<S, 'users'>): User[] {
     .sort((a, b) => a.display_name.localeCompare(b.display_name))
 }
 
+// memberIds of a dm this device keeps members for is that set, never the server's list
+export function memberIds(s: Pick<S, 'e2e'>, ch: Channel): string[] {
+  return s.e2e?.dms[ch.id] ?? ch.member_ids ?? []
+}
+
+const keptDm = (s: Pick<S, 'e2e'>, ch: Channel) => !!s.e2e && Object.hasOwn(s.e2e.dms, ch.id)
+
 // the other people of a dm
-export function others(s: Pick<S, 'me'>, ch: Channel): string[] {
-  return (ch.member_ids ?? []).filter((id) => id !== s.me?.id)
+export function others(s: Pick<S, 'me' | 'e2e'>, ch: Channel): string[] {
+  return memberIds(s, ch).filter((id) => id !== s.me?.id)
 }
 
 // channelTitle is "#name" for channels and the other people's names, by name, for dms.
-export function channelTitle(s: Pick<S, 'me' | 'users'>, ch: Channel): string {
-  if (ch.kind !== 'dm') return '#' + ch.name
+export function channelTitle(s: Pick<S, 'me' | 'users' | 'e2e'>, ch: Channel): string {
+  if (ch.kind !== 'dm' && !keptDm(s, ch)) return '#' + ch.name
 
   const rest = others(s, ch)
 
@@ -36,8 +44,8 @@ export function channelTitle(s: Pick<S, 'me' | 'users'>, ch: Channel): string {
 }
 
 // group dms show first names, so more of them fit
-export function channelLabel(s: Pick<S, 'me' | 'users'>, ch: Channel): string {
-  if (ch.kind !== 'dm') return ch.name!
+export function channelLabel(s: Pick<S, 'me' | 'users' | 'e2e'>, ch: Channel): string {
+  if (ch.kind !== 'dm' && !keptDm(s, ch)) return ch.name!
 
   const people = others(s, ch)
 
@@ -54,7 +62,7 @@ export function unread(ch: Channel): number {
 }
 
 // everything stays in its place, by name; new things are only bold
-export function sortedChannels(s: Pick<S, 'me' | 'users' | 'channels'>) {
+export function sortedChannels(s: Pick<S, 'me' | 'users' | 'channels' | 'e2e'>) {
   return Object.values(s.channels)
     .map((ch) => ({ ch, title: channelTitle(s, ch) }))
     .sort((a, b) => a.title.localeCompare(b.title))
@@ -96,17 +104,18 @@ export function homeChannel(s: Pick<S, 'channels'>): Channel | undefined {
 }
 
 // budgie's dm is read only
-export function isBudgieDm(s: Pick<S, 'users'>, ch: Channel | undefined): boolean {
-  return ch?.kind === 'dm' && !!ch.member_ids?.some((u) => s.users[u]?.bot)
+// A dm this device keeps members for is never budgie's, whatever the server says.
+export function isBudgieDm(s: Pick<S, 'users' | 'e2e'>, ch: Channel | undefined): boolean {
+  return ch?.kind === 'dm' && !keptDm(s, ch) && !!ch.member_ids?.some((u) => s.users[u]?.bot)
 }
 
-export function canWrite(s: Pick<S, 'users'>, ch: Channel | undefined): boolean {
+export function canWrite(s: Pick<S, 'users' | 'e2e'>, ch: Channel | undefined): boolean {
   return !!ch && !ch.archived && !isBudgieDm(s, ch)
 }
 
 // not in notes to yourself: nobody to talk to
 export function canCall(
-  s: Pick<S, 'me' | 'users'> & { call: { enabled: boolean } },
+  s: Pick<S, 'me' | 'users' | 'e2e'> & { call: { enabled: boolean } },
   ch: Channel | undefined,
 ): boolean {
   return s.call.enabled && canWrite(s, ch) && (ch?.kind !== 'dm' || others(s, ch).length > 0)
@@ -155,9 +164,14 @@ export function mentionOptions(s: Pick<S, 'users'>, query: string): MentionRow[]
   return mentionRows(activeUsers(s), query)
 }
 
-// tooLong: the server counts characters, not utf-16 units
+// maxChars is the longest message, 20000 as on the server when the limits leave it out
+export function maxChars(s: Pick<S, 'me'>): number {
+  return s.me?.limits?.['message.max_chars'] ?? 20_000
+}
+
+// tooLong: the server counts characters (code points), not utf-16 units
 export function tooLong(s: Pick<S, 'me'>, body: string): boolean {
-  return [...body].length > s.me!.limits['message.max_chars']
+  return [...body].length > maxChars(s)
 }
 
 // --- what can be done to a message ---

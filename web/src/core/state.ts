@@ -4,19 +4,31 @@ import { ApiError, errorText, type Api } from './api'
 import type { UploadFile } from './adapters'
 import { lineIsNews } from './call-line'
 import { dndNow, type DndNow } from './dnd'
-import { emptyE2e, type E2e, type E2eState, type Plain, type SealedFile } from './e2e'
+import { EDIT_CLOSED, emptyE2e, type E2e, type E2eState, type Plain, type SealedFile } from './e2e'
 import { formatTime } from './format'
 import { canWrite } from './selectors'
-import { trimPage, upsertReply, upsertTop, type Page, type Thread } from './list'
+import {
+  belongs,
+  cmpId,
+  sameRoot,
+  trimPage,
+  underRoot,
+  upsertReply,
+  upsertTop,
+  type Page,
+  type Thread,
+} from './list'
 import { hoursFromNow, tomorrowAt9 } from './remind'
 import type { Store } from './store'
 import type { CallInfo, StreamLike } from './call'
-import type { Channel, FileInfo, Me, Message, Status, User } from './types'
+import type { Channel, Envelope, FileInfo, Me, Message, Status, User } from './types'
 
 export interface Pending {
   client_id: string
   channel_id: string
   parent_id: string | null
+  parent_user_id?: string // the root's, signed with an encrypted reply
+  parent_client_id?: string
   body: string
   file_ids: string[]
   file_names: string[]
@@ -131,6 +143,9 @@ export const FOCUS_TIMES: DndTime[] = [hours(1), hours(2), hours(4), UNTIL_OFF]
 export const whenText = (d: Date) => formatTime(d.toISOString())
 
 export const URGENT_GAP = 5 * 60_000
+
+// a second keys_changed in a row: the server's keys and people do not agree, no loop
+const KEYS_MOVING = 'Could not send: the keys in this conversation keep changing. Try again.'
 
 export interface StateOptions {
   api: Api
@@ -295,18 +310,13 @@ export class State {
     return ch
   }
 
-  // openDm opens a dm with these people; nobody is notes to yourself. This is the first
-  // sight of its members, which never change after this.
+  // openDm opens a dm with these people; nobody is notes to yourself. The members
+  // are the ones picked, which never change after this.
   async openDm(userIds: string[]) {
     const me = this.s.me!.id
     const ch = await this.api.openDm(userIds.length ? userIds : [me])
-    const want = [...new Set([me, ...userIds])]
-    const got = ch.member_ids ?? []
 
-    if (got.length !== want.length || !want.every((id) => got.includes(id))) {
-      throw new Error('The server opened a conversation with other people than you chose.')
-    }
-
+    this.e2e.picked(ch, userIds)
     this.putChannel(ch)
 
     return ch
@@ -365,7 +375,11 @@ export class State {
     if (member && this.s.pages[id]?.live) return
 
     const [res, came] = await this.loading(viewKey(id), () => this.api.messages(id, { limit: 50 }))
-    let page: Page = { list: res.messages, hasMore: res.has_more, live: member }
+    let page: Page = {
+      list: res.messages.filter((m) => belongs(m, id, null)),
+      hasMore: res.has_more,
+      live: member,
+    }
 
     for (const m of came) if (m.parent_id === null) page = upsertTop(page, m)
 
@@ -405,7 +419,11 @@ export class State {
     this.store.set({
       pages: {
         ...this.s.pages,
-        [id]: { ...now, list: [...res.messages, ...now.list], hasMore: res.has_more },
+        [id]: {
+          ...now,
+          list: [...res.messages.filter((m) => belongs(m, id, null)), ...now.list],
+          hasMore: res.has_more,
+        },
       },
     })
   }
@@ -415,22 +433,49 @@ export class State {
   async openThread(rootId: string, channelId: string) {
     const member = !!this.s.channels[channelId]
 
-    if (member && this.s.threads[rootId]?.live) return
+    if (
+      member &&
+      this.s.threads[rootId]?.live &&
+      this.s.threads[rootId].root.channel_id === channelId
+    )
+      return
 
     const [res, came] = await this.loading(viewKey('', rootId), async () => {
       let res = await this.api.replies(rootId, { limit: 100 })
+      const first = res.root
       const replies = res.replies
 
-      while (res.has_more) {
-        res = await this.api.replies(rootId, { limit: 100, after: replies.at(-1)!.id })
+      // each page goes on from the last one and names the same root; else it ends here
+      while (res.has_more && replies.length) {
+        const after = replies.at(-1)!.id
+
+        res = await this.api.replies(rootId, { limit: 100, after })
+
+        if (
+          !sameRoot(first, res.root) ||
+          !res.replies.length ||
+          res.replies.some((m) => cmpId(m.id, after) <= 0)
+        )
+          break
+
         replies.push(...res.replies)
       }
 
-      return { root: res.root, replies }
+      return { root: first, replies }
     })
-    let t: Thread = { ...res, live: member }
+    const root = (m: Message) => m.id === rootId && belongs(m, channelId, null)
 
-    for (const m of came) t = m.id === rootId ? { ...t, root: m } : upsertReply(t, m)
+    if (!root(res.root)) throw new Error('The server sent a message of another conversation.')
+
+    let t: Thread = {
+      root: res.root,
+      replies: res.replies.filter((m) => belongs(m, channelId, rootId) && underRoot(res.root, m)),
+      live: member,
+    }
+
+    for (const m of came)
+      if (root(m)) t = sameRoot(t.root, m) ? { ...t, root: m } : t
+      else if (belongs(m, channelId, rootId) && underRoot(t.root, m)) t = upsertReply(t, m)
 
     this.store.set({ threads: { ...this.s.threads, [rootId]: t } })
   }
@@ -480,7 +525,8 @@ export class State {
 
       const t = threads[m.id]
 
-      if (t) patch.threads = { ...threads, [m.id]: { ...t, root: m } }
+      if (t && t.root.channel_id === m.channel_id && sameRoot(t.root, m))
+        patch.threads = { ...threads, [m.id]: { ...t, root: m } }
 
       if (ch) {
         const caughtUp = ch.last_read_seq >= ch.last_seq
@@ -495,11 +541,10 @@ export class State {
     } else {
       const t = threads[m.parent_id]
 
-      if (t) patch.threads = { ...threads, [m.parent_id]: upsertReply(t, m) }
+      // a thread is in one channel
+      if (t?.root.channel_id === m.channel_id && underRoot(t.root, m))
+        patch.threads = { ...threads, [m.parent_id]: upsertReply(t, m) }
     }
-
-    // the first encrypted message turns the dm encrypted; no channel event says so
-    if (ch && m.e2e) ch = { ...ch, encrypted: true }
 
     if (ch && ch !== channels[m.channel_id]) patch.channels = { ...channels, [ch.id]: ch }
 
@@ -552,10 +597,13 @@ export class State {
     files: { id: string; name: string; sealed?: SealedFile }[] = [],
     urgent = false,
   ) {
+    const root = parentId ? this.s.threads[parentId]?.root : undefined
     const p: Pending = {
       client_id: this.uuid(),
       channel_id: channelId,
       parent_id: parentId,
+      parent_user_id: root?.user_id,
+      parent_client_id: root?.client_id,
       body,
       file_ids: files.map((f) => f.id),
       file_names: files.map((f) => f.sealed?.name ?? f.name),
@@ -572,8 +620,12 @@ export class State {
   }
 
   retry(p: Pending) {
-    // its error said a retry goes unencrypted when encryption went off
-    const again = { ...p, encrypt: this.e2e.encrypts(this.s.channels[p.channel_id]), error: null }
+    // written for a dm, it never goes out in plain text
+    const again = {
+      ...p,
+      encrypt: p.encrypt || this.e2e.encrypts(this.s.channels[p.channel_id]),
+      error: null,
+    }
 
     this.setPending(again)
     void this.post(again)
@@ -593,37 +645,33 @@ export class State {
       : 0
   }
 
-  // sealed is the request's text: the body, or in a dm that encrypts, the e2e
-  // envelope. A member's new key (keys_changed) reads the people again, once.
-  // It checks again what blocks writing, for that retry too. must: the text was
-  // written encrypted, so it does not go plain by itself when encryption turns off.
+  // sealed is the request's text: the body, or in a dm the e2e envelope; a dm
+  // never gets plain text. must: it was written for a dm. edit: the envelope it changes.
   private async sealed(
     ch: Channel | undefined,
-    m: Pick<Message, 'channel_id' | 'parent_id' | 'client_id' | 'user_id'>,
+    m: Pick<
+      Message,
+      'channel_id' | 'parent_id' | 'parent_user_id' | 'parent_client_id' | 'client_id' | 'user_id'
+    >,
     plain: Plain,
     must: boolean,
+    edit?: Envelope,
   ) {
-    const why = this.e2e.blocked(ch)
+    if (!must && !this.e2e.isDm(m.channel_id, ch)) return { body: plain.body }
 
-    if (why) throw new Error(why)
-
-    if (!this.e2e.encrypts(ch)) {
-      if (must)
-        throw new Error(
-          'Encryption is off now, so this was not sent. A retry sends it unencrypted.',
-        )
-
-      return { body: plain.body }
-    }
+    // a reply signs its root: without it the members could not check this one
+    if (m.parent_id && !m.parent_user_id) throw new Error('Open the thread again, then send.')
 
     const w = {
       channel_id: m.channel_id,
       parent_id: m.parent_id,
+      parent_sender: m.parent_user_id,
+      parent_client: m.parent_client_id,
       client_id: m.client_id,
       sender_id: m.user_id,
     }
 
-    return { body: '', e2e: await this.e2e.seal(ch!, w, plain) }
+    return { body: '', e2e: await this.e2e.seal(m.channel_id, w, plain, edit) }
   }
 
   private async post(p: Pending, again = false): Promise<void> {
@@ -659,10 +707,11 @@ export class State {
         }),
       )
     } catch (e) {
+      const moved = e instanceof ApiError && e.code === 'keys_changed'
+
       // people that do not load leave the error below, with its retry
       if (
-        e instanceof ApiError &&
-        e.code === 'keys_changed' &&
+        moved &&
         !again &&
         (await this.loadUsers().then(
           () => true,
@@ -686,33 +735,36 @@ export class State {
         return
       }
 
-      this.setPending({ ...p, error: errorText(e) })
+      this.setPending({ ...p, error: moved && again ? KEYS_MOVING : errorText(e) })
     }
   }
 
-  // editMessage sends the new text; files stay, in an encrypted message their
-  // keys go along again.
-  async editMessage(
-    m: Message,
-    body: string,
-    files: SealedFile[] = [],
-    again = false,
-  ): Promise<void> {
+  // editMessage sends the new text. In a dm the files go along as they were
+  // opened, and only to the people and keys the message went to.
+  async editMessage(m: Message, body: string, again = false): Promise<void> {
     const ch = this.s.channels[m.channel_id]
+    const dm = this.e2e.isDm(m.channel_id, ch)
 
     try {
-      const text = await this.sealed(ch, m, { body, files }, !!m.e2e)
+      const was = dm ? this.e2e.plainOf(m) : { body }
+
+      if (dm && (typeof was !== 'object' || !m.e2e)) throw new Error(EDIT_CLOSED)
+
+      const files = typeof was === 'object' ? (was.files ?? []) : []
+      const text = await this.sealed(ch, m, { body, files }, dm, m.e2e ?? undefined)
 
       await this.written(() => this.api.edit(m.id, text))
     } catch (e) {
-      if (e instanceof ApiError && e.code === 'keys_changed' && !again) {
+      const moved = e instanceof ApiError && e.code === 'keys_changed'
+
+      if (moved && !again) {
         await this.loadUsers()
 
-        return this.editMessage(m, body, files, true)
+        return this.editMessage(m, body, true)
       }
 
       this.stale(e)
-      throw e
+      throw moved && again ? new Error(KEYS_MOVING) : e
     }
   }
 
@@ -765,6 +817,10 @@ export class State {
   ): Promise<{ file: FileInfo; sealed?: SealedFile }> {
     const limits = this.s.me!.limits
     const ch = this.s.channels[channelId]
+
+    // gone from the list while the file got ready: whether it is encrypted is not known
+    if (!ch) throw new Error('This conversation is not in your list any more.')
+
     // nothing goes up where nothing can be sent
     const why = this.e2e.blocked(ch)
 
@@ -936,45 +992,38 @@ export class State {
 
   // --- what can be done to a message ---
 
-  private opens(m: Message) {
-    return m.e2e ? this.e2e.plainOf(m) : { body: m.body }
-  }
-
-  // an encrypted dm this device cannot write to takes no edits; nor does a message it cannot
-  // read. An edit of a plain message with files would encrypt it and leave the files out.
+  // a dm this device cannot write to takes no edits; nor does a message it cannot
+  // read, or one that would now go to other people or keys (see E2e.editable).
   canEdit(m: Message): boolean {
-    const ch = this.s.channels[m.channel_id]
-
-    const plain = this.opens(m)
-
     return (
       m.user_id === this.s.me?.id &&
       !m.call &&
-      canWrite(this.s, ch) &&
-      typeof plain === 'object' &&
-      // saving would sign a text only the server vouches for with my real key; plain
-      // text in an encrypted dm is that too
-      !('unchecked' in plain && plain.unchecked) &&
-      !this.isUnsigned(m) &&
-      !this.e2e.blocked(ch) &&
-      !(this.e2e.encrypts(ch) && !m.e2e && m.files.length)
+      canWrite(this.s, this.s.channels[m.channel_id]) &&
+      this.e2e.editable(m)
     )
   }
 
+  // a row that did not open takes nothing: no reaction, no reply
+  private opened(m: Message): boolean {
+    return typeof this.e2e.plainOf(m) === 'object'
+  }
+
   canReact(m: Message): boolean {
-    return !m.call && canWrite(this.s, this.s.channels[m.channel_id])
+    return !m.call && canWrite(this.s, this.s.channels[m.channel_id]) && this.opened(m)
   }
 
   canReply(root: Message): boolean {
     const ch = this.s.channels[root.channel_id]
 
-    return canWrite(this.s, ch) && !root.call && !root.deleted
+    return canWrite(this.s, ch) && !root.call && !root.deleted && this.opened(root)
   }
 
-  // plain text in an encrypted dm has no signature. A message list draws a line above it;
-  // a thread has no such lines, so there it says so itself.
-  isUnsigned(m: Message): boolean {
-    return !m.e2e && !m.deleted && this.e2e.wasEncrypted(this.s.channels[m.channel_id])
+  // search covers only channels I am in and no dm: plain text the server gives
+  // for one would show as someone's words.
+  searchable(m: Message): boolean {
+    const ch = this.s.channels[m.channel_id]
+
+    return !!ch && !m.e2e && !this.e2e.isDm(ch.id, ch)
   }
 
   // --- drafts: they stay when you switch channels, and on this device ---
@@ -998,7 +1047,7 @@ export class State {
     delete this.secretDrafts[key]
 
     if (text) {
-      if (this.e2e.encrypts(ch) || this.e2e.wasEncrypted(ch)) this.secretDrafts[key] = text
+      if (this.e2e.isDm(channelId, ch)) this.secretDrafts[key] = text
       else this.drafts[key] = text
     }
 

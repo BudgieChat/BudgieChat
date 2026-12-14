@@ -1,31 +1,51 @@
-// Encrypted direct messages on this device: my keys, the keys I pinned for
-// other people, and the text of messages once decrypted. crypto.ts does the
-// cryptography and loads lazily; this file only decides when.
+// Encrypted dms on this device. crypto.ts does the
+// cryptography and trust.ts has the rules; this file keeps the device's lists
+// and decides when to use them.
 //
-// Keys the server lists are checked against what this device knows: mine
-// against my secret keys, other people's against my pins. The server can hold
-// messages back; swapping a key in shows as a changed code, or fails.
-import { ApiError, type Api } from './api'
+// Nothing the server says is trusted. The device keeps three lists of its own,
+// my keys, a pin per person and a member set per dm, and checks everything the
+// server shows against them. The lists never leave the device.
+import type { Api } from './api'
 import type { KeyValueStore, Sodium } from './adapters'
-import { cmpId } from './list'
 import { makeCrypto, type Crypto, type MyKey, type Recipient, type Where } from './crypto'
+import { maxChars } from './selectors'
 import type { Store } from './store'
 import type { AppState } from './state'
-import type { Channel, Envelope, Kdf, Message, PublicKey } from './types'
+import {
+  approve,
+  current,
+  editAllowed,
+  firstSight,
+  gate,
+  isVerified,
+  loginKey,
+  pickedMembers,
+  seeKey,
+  signer,
+  verify,
+  type Block,
+  type Pin,
+  type PubKey,
+} from './trust'
+import type { Channel, Envelope, Kdf, Message } from './types'
+
+export type { Pin, PubKey }
 
 // A decrypted message. files are the real ones; the server keeps them encrypted.
-// at is when the sender sealed it, by their clock.
 export interface Plain {
   body: string
   files?: SealedFile[]
-  at?: number
 }
 
-// A message as read: late when it was sealed long before or after the time the
-// server shows, like an old message the server shows again.
-// unchecked when signed with a key of theirs newer than the one whose code I checked, or
-// with a key of mine this device does not hold.
-export type Opened = Plain & { late?: boolean; unchecked?: boolean }
+// old: signed with a key of the sender that is not their current one
+export type Opened = Plain & { old?: boolean }
+
+// Why a message shows no text. pending: not known yet. nokey: no key on this
+// device. http: dms need https. old_format: not a v6 envelope. unverified: signed
+// with a key I do not trust for the sender. failed: no copy of mine opens.
+// hidden: not shown at all. system: a reminder or call row, drawn from its fields.
+export type Shut =
+  'pending' | 'nokey' | 'http' | 'old_format' | 'unverified' | 'failed' | 'hidden' | 'system'
 
 export interface SealedFile {
   id: string
@@ -39,139 +59,122 @@ export interface SealedFile {
 // A key of mine, opened, with its public half to compare with the server's.
 export type Held = MyKey & { pub: { box: string; sign: string } }
 
-// A key I trust for someone: the first one I saw, or one I checked by its code.
-// signs has the sign key of every key of theirs I took, for their old messages.
-// fresh when taken on a device that had no pins: see loadPins.
-export interface Pin extends PublicKey {
-  verified: boolean
-  signs?: Record<string, string>
-  fresh?: boolean
+// What this device keeps of encrypted dms. It is never sent anywhere.
+export interface Trust {
+  pins: Record<string, Pin> // user id -> the keys I trust for them
+  pending: Record<string, PubKey> // a new key of a verified person, until the user approves it
+  dms: Record<string, string[] | null> // dm id -> its members; null: they come at first sight
+  confirm: string[] // dms whose members the user confirms once before writing
+  closed: string[] // dms nothing is written to
+  changes: Record<string, number[]> // user id -> when their security code changed
+  alarm: boolean // the login check of my key failed
+  noRecovery: boolean // my key has no recovery code
+  // the user id and workspace the server gave this account first. They stay with
+  // the lists, also after a logout: other ids for the same login mean an alarm.
+  ids?: { user: string; workspace: string }
 }
 
-// A request of someone who lost their keys, in one of my dms.
-export interface KeyRequest {
-  channel_id: string
-  user_id: string
-  kid: string
-}
-
-// What screens read. My secret keys are not in it, so they stay out of app logs.
-export interface E2eState {
+export interface E2eState extends Trust {
+  loaded: boolean // the lists are read from the device
   keyCount: number
-  forged: boolean // the server listed a key as mine that my password did not seal
-  pins: Record<string, Pin> // user id -> pin
-  pinsReady: 'no' | 'yes' | 'failed' // the server's pins joined with this device's
-  pinsFresh: boolean // no pins came, from the server or this device
-  requests: KeyRequest[] // others asking me for their old keys
-  asked: string[] // dms where my own request is open
-  missing: string[] // dms with messages sealed to none of my keys
-  opened: number // grows when a message finishes decrypting, so screens read plainOf again
+  opened: number // grows when what plainOf gives may have changed
 }
 
-export const emptyE2e = (): E2eState => ({
-  keyCount: 0,
-  forged: false,
+export const emptyTrust = (): Trust => ({
   pins: {},
-  pinsReady: 'no',
-  pinsFresh: false,
-  requests: [],
-  asked: [],
-  missing: [],
-  opened: 0,
+  pending: {},
+  dms: {},
+  confirm: [],
+  closed: [],
+  changes: {},
+  alarm: false,
+  noRecovery: false,
 })
 
-// storage names, each by user id; the web has kept keys under these
-const STORE = 'budgie.keys.'
-const PINS = 'budgie.pins.' // this device's copy: the server could drop or roll back its own
-const LOST = 'budgie.lost.'
-const SEALED = 'budgie.sealed.' // dms seen, see Seen
-const NEWEST = 'budgie.newest.' // see newest
-const PREFIXES = [STORE, PINS, LOST, SEALED, NEWEST]
+export const emptyE2e = (): E2eState => ({ ...emptyTrust(), loaded: false, keyCount: 0, opened: 0 })
 
-// isKid: a positive decimal string of at most 19 digits, no leading zero.
-const isKid = (k: unknown): k is string => typeof k === 'string' && /^[1-9]\d{0,18}$/.test(k)
+// storage names, by account: the server's address and the email the user typed,
+// lower case. The server can rename neither, so it cannot hand me fresh lists.
+// A logout drops only the private keys; pins and member sets stay.
+const KEYS = 'budgie.keys.'
+const TRUST = 'budgie.trust.'
+const ACCOUNT = 'budgie.account.' // + server: the email typed there last
+// what earlier versions kept by the server's user id, moved over once and removed
+const OLD = { keys: 'budgie.e2e.keys.', trust: 'budgie.e2e.trust.' }
+const V1 = { keys: 'budgie.xw.keys.', pins: 'budgie.xw.pins.', seen: 'budgie.xw.sealed.' }
+const V1_ALSO = ['budgie.xw.lost.', 'budgie.xw.newest.', 'budgie.xw.confirmed.']
+const LEGACY = [...Object.values(OLD), ...Object.values(V1), ...V1_ALSO]
 
-// kidCmp orders two kids, NaN when either is not a kid. Every comparison with
-// NaN is false, so write checks as "kidCmp(x, y) > 0" holds.
-const kidCmp = (a: unknown, b: unknown) => (isKid(a) && isKid(b) ? cmpId(a, b) : NaN)
+type StoredKey = { kid: string; box: string; sign: string }
 
-// Seen is what my devices saw of dms: their members as first seen, which never
-// change on the server, and the ones seen encrypted. It goes with the pins, so
-// a new device knows it too. conflict
-// has the dms two of my devices first saw with other members: one of them was
-// shown a list the server made, so nothing is written there again.
-interface Seen {
-  members: Record<string, string[]>
-  sealed: string[]
-  conflict?: string[]
-}
+// fromV1 builds this device's lists from what v1 kept on it. A pin keeps only
+// its current key; a verified one or one with two keys under a kid (split) is
+// verified on that key. Member sets come only from v1's own record: dms of 3+
+// people wait for the user to confirm them, a conflict never takes writes.
+export function fromV1(
+  c: Crypto,
+  keys: StoredKey[],
+  pins: Record<string, { box: string; sign: string; verified?: boolean; split?: string }>,
+  seen: { members?: Record<string, string[]>; sealed?: string[]; conflict?: string[] } | string[],
+): { keys: MyKey[]; trust: Trust } {
+  const t = emptyTrust()
+  const s = Array.isArray(seen) ? { sealed: seen } : seen
 
-// what the server keeps for me, sealed: my pins and the dms I saw
-interface Synced {
-  v: 2
-  pins: Record<string, Pin>
-  seen: Seen
-  fresh?: true // saved before anyone was pinned, on a device that had no pins
-}
+  for (const [id, p] of Object.entries(pins)) {
+    const kid = c.keyId(p.box, p.sign)
 
-const sameSet = (a: string[], b: string[]) =>
-  a.length === b.length && a.every((id) => b.includes(id))
-
-const same = (h: Held, k: { box: string; sign: string }) =>
-  h.pub.box === k.box && h.pub.sign === k.sign
-
-// mergePins keeps, for each person, the pin of the newer key; for the same key
-// what both sides know. Two keys under one kid mean one copy was given a forged
-// key: the checked one wins, and with none checked neither counts as checked.
-// A kid with two sign keys is dropped.
-export function mergePins(a: Record<string, Pin>, b: Record<string, Pin>): Record<string, Pin> {
-  const out = { ...a }
-
-  for (const [id, p] of Object.entries(b)) {
-    const q = out[id]
-
-    if (!q || kidCmp(p.kid, q.kid) > 0) out[id] = p
-    else if (p.kid !== q.kid) continue
-    else if (p.box !== q.box || p.sign !== q.sign)
-      out[id] = p.verified === q.verified ? { ...q, verified: false } : p.verified ? p : q
-    else {
-      const signs = { ...q.signs, ...p.signs }
-
-      for (const kid in signs) if (q.signs?.[kid] && q.signs[kid] !== signs[kid]) delete signs[kid]
-
-      const fresh = (p.fresh && q.fresh) || undefined
-
-      out[id] = { ...p, verified: p.verified || q.verified, signs, fresh }
+    t.pins[id] = {
+      keys: [{ kid, box: p.box, sign: p.sign }],
+      verified_kid: p.verified || p.split ? kid : null,
     }
   }
 
-  return out
-}
+  for (const id of s.sealed ?? []) t.dms[id] = null
 
-// mergeSeen joins what two sides saw of dms. Two first sights with other
-// members are a conflict for good, and only who is in both counts as a member.
-function mergeSeen(a: Seen, b: Seen): Seen {
-  const members = { ...a.members }
-  const conflict = new Set([...(a.conflict ?? []), ...(b.conflict ?? [])])
+  for (const [id, m] of Object.entries(s.members ?? {})) {
+    if (!m.length && !s.conflict?.includes(id)) continue
 
-  for (const [id, m] of Object.entries(b.members)) {
-    const was = members[id]
+    t.dms[id] = [...m]
 
-    if (!m.length) continue
-
-    if (was?.length && !sameSet(was, m)) {
-      conflict.add(id)
-      members[id] = was.filter((u) => m.includes(u))
-    } else members[id] = m
+    if (m.length >= 3) t.confirm.push(id)
   }
 
-  return { members, sealed: [...new Set([...a.sealed, ...b.sealed])], conflict: [...conflict] }
+  for (const id of s.conflict ?? []) {
+    t.dms[id] ??= []
+    t.closed.push(id)
+  }
+
+  return { keys: keys.map((k) => c.opened(c.fromStored(k))), trust: t }
 }
 
-const b64re = /^[A-Za-z0-9+/]+={0,2}$/
+const TEXT: Record<Block | 'closed' | 'confirm' | 'loading', string> = {
+  http: 'DMs are end-to-end encrypted and do not work over http.',
+  no_key: 'Enter your password above to write encrypted messages on this device.',
+  key_alarm:
+    "The server shows a key for you that this device doesn't know. Encrypted messages are off.",
+  members_changed:
+    'The server changed who is in this conversation. Budgie never does this, so nothing is sent here.',
+  no_key_yet: '%s has not set up encryption yet.',
+  approve: "Approve %s's new security code above to write.",
+  alone: 'Everyone else here is deactivated, so nobody would read a new message.',
+  closed:
+    'Your devices saw different people in this conversation, so nothing is sent here from this device.',
+  confirm: 'Confirm who is in this conversation before you write from this device.',
+  loading: 'Loading the people in this conversation…',
+}
+const ALARMS = [TEXT.key_alarm, TEXT.members_changed, TEXT.closed]
 
-// SKEW is how far a sender's clock may be from the server's
-const SKEW = 60 * 60 * 1000
+export const EDIT_CLOSED = "Can't edit: people or keys changed since you sent it."
+
+// padded base64 with zero bits after the last byte only: libsodium opens a file with nothing else
+const b64re =
+  /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$/
+// how many bytes a base64 text holds, -1 when it is not padded base64
+const b64bytes = (s: unknown) =>
+  typeof s === 'string' && b64re.test(s) ? (s.length / 4) * 3 - (s.match(/=/g)?.length ?? 0) : -1
+
+const samePub = (a: { box: string; sign: string } | null | undefined, b: typeof a) =>
+  !!a && !!b && a.box === b.box && a.sign === b.sign
 
 export interface E2eOptions {
   api: Api
@@ -179,119 +182,145 @@ export interface E2eOptions {
   sodium: () => Promise<Sodium>
   storage: (scope: string) => KeyValueStore
   secureStorage: (scope: string) => KeyValueStore
-  secure: () => boolean // https: encrypted messages need it
+  secure: () => boolean // https: encrypted dms need it
 }
 
 export class E2e {
-  private api: Api
-  private appStore: Store<AppState>
   private o: E2eOptions
-
-  private plain: KeyValueStore | undefined
-  private safe: KeyValueStore | undefined
-  private keys: Held[] = [] // mine, opened; storage keeps them between visits
-  private seen: Seen = { members: {}, sealed: [] }
+  private plain: KeyValueStore
+  private safe: KeyValueStore
+  private old: KeyValueStore[] = [] // the workspace's stores, where older versions kept theirs
+  private account = '' // server|email, see TRUST
+  private mismatch = false // lists saved for other ids than /me gives now
+  private typed = '' // the email the user typed here, lower case
+  private keys: Held[] = [] // mine, oldest first; the last is current
+  private c: Crypto | undefined
   private cryptoP: Promise<Crypto> | undefined
-  private alarms = new Set<string>()
-
-  private history = new Map<string, Promise<PublicKey[]>>() // someone's keys, per newest kid
-  private openedMap = new Map<string, Opened | 'failed'>() // decrypted once, by all shown with it
-  private opening = new Set<string>()
-  private newest = new Map<string, number>() // see versionOf
-  private saving: ReturnType<typeof setTimeout> | undefined
-  private firstOf = new Map<string, { id: string; key: string }>()
-  private twice = new Set<string>()
-
-  private pinsLoaded: Promise<void> | undefined
-  private pinsSynced = false // the server's pins are in: a save cannot drop them
-  private pinning = new Map<string, Promise<Pin | undefined>>()
+  private kids = new Map<string, string>() // box|sign -> kid
+  private cache = new Map<string, Opened | Shut>()
+  private gen = 0 // grows at each stop: a login that began before it keeps nothing
 
   constructor(o: E2eOptions) {
     this.o = o
-    this.api = o.api
-    this.appStore = o.store
+    this.plain = o.storage('e2e')
+    this.safe = o.secureStorage('e2e')
   }
 
   private get app() {
-    return this.appStore.get()
+    return this.o.store.get()
   }
   private get state() {
-    return this.appStore.get().e2e
+    return this.o.store.get().e2e
   }
   private patch(p: Partial<E2eState>) {
-    this.appStore.set({ e2e: { ...this.state, ...p } })
+    this.o.store.set({ e2e: { ...this.state, ...p } })
   }
 
-  // setScope says whose storage this is, once the workspace is known.
+  // setScope names the workspace's stores, where older versions kept their lists.
   setScope(scope: string) {
-    this.plain = this.o.storage(scope)
-    this.safe = this.o.secureStorage(scope)
+    this.old = [this.o.storage(scope), this.o.secureStorage(scope)]
+  }
+
+  // the web's server is the page's own origin
+  private server() {
+    return this.o.api.server || (globalThis as { location?: Location }).location?.origin || ''
+  }
+
+  // setAccount takes the email the user typed to log in, before the server says anything
+  async setAccount(email: string) {
+    const e = email.trim().toLowerCase()
+
+    this.typed = e
+    this.account = this.server() + '|' + e
+
+    try {
+      await this.plain.set(ACCOUNT + this.server(), JSON.stringify(e))
+    } catch {
+      // only this visit then
+    }
+  }
+
+  // savedEmail is the email typed here last, for the login form
+  async savedEmail(): Promise<string> {
+    return this.read(this.plain, ACCOUNT + this.server(), '')
+  }
+
+  // email is the one the user typed: for asking the password again and for the
+  // lists. /me's only when nothing was ever typed here.
+  email(): string {
+    return this.typed || this.app.me?.email || ''
   }
 
   crypto(): Promise<Crypto> {
-    this.cryptoP ??= this.o.sodium().then(makeCrypto)
+    this.cryptoP ??= this.o
+      .sodium()
+      .then(makeCrypto)
+      .then((c) => (this.c = c))
 
     return this.cryptoP
   }
 
   // --- storage: it may throw, and then only this visit knows ---
 
-  private async write(key: string, value: unknown) {
+  private async read<T>(where: KeyValueStore | undefined, key: string, empty: T): Promise<T> {
     try {
-      if (value) await this.plain?.set(key, JSON.stringify(value))
-      else await this.plain?.remove(key)
-    } catch {
-      // only this visit then
-    }
-  }
-
-  private async read<T>(key: string, empty: T): Promise<T> {
-    try {
-      return JSON.parse((await this.plain?.get(key)) ?? 'null') ?? empty
+      return JSON.parse((await where?.get(key)) ?? 'null') ?? empty
     } catch {
       return empty
     }
   }
 
-  // stop drops the keys and what was read with them from memory. The save that waits goes
-  // now, or rollback checks forget the newest texts; a logout drops it (keep false), else it
-  // would write back what forget removes.
-  stop(keep = true) {
-    const me = this.app.me
+  // setTrust changes the lists and keeps them. Every message is checked again.
+  // ponytail: two tabs write over each other, the last one wins
+  private setTrust(p: Partial<Trust>) {
+    this.cache.clear()
+    this.patch({ ...p, opened: this.state.opened + 1 })
 
-    if (keep && this.saving && me) void this.write(NEWEST + me.id, [...this.newest])
+    // not over lists an older version left under another id: they move only at a matching login
+    if (!this.account || !this.state.loaded || this.mismatch) return
 
-    clearTimeout(this.saving)
-    this.saving = undefined
-    this.keys = []
-    this.seen = { members: {}, sealed: [] }
-    this.history.clear()
-    this.openedMap.clear()
-    this.opening.clear()
-    this.newest.clear()
-    this.firstOf.clear()
-    this.twice.clear()
-    this.pinning.clear()
-    this.pinsLoaded = undefined
-    this.pinsSynced = false
+    const { loaded: _l, keyCount: _k, opened: _o, ...t } = this.state
+    const at = TRUST + this.account
+
+    void (async () => this.plain.set(at, JSON.stringify(t)))().catch(() => {})
   }
 
-  // forget drops what this device keeps of encrypted messages: at logout, and
-  // for another user who logged in here before.
-  async forget(keep = '') {
-    const me = this.app.me?.id
+  private async saveKeys() {
+    this.patch({ keyCount: this.keys.length })
 
-    for (const where of [this.plain, this.safe]) {
-      if (!where) continue
+    // over plain http any injected script could read them: memory only
+    if (!this.account || !this.o.secure() || !this.c) return
 
+    try {
+      await this.safe.set(KEYS + this.account, JSON.stringify(this.keys.map(this.c.toStored)))
+    } catch {
+      // kept in memory only
+    }
+  }
+
+  // stop drops the keys and what was read with them from memory
+  stop() {
+    this.gen++
+    this.keys = []
+    this.cache.clear()
+    this.patch(emptyE2e())
+  }
+
+  // forget drops the private keys at logout, and what older versions kept. The
+  // lists stay: the next login of this account checks against them again.
+  async forget() {
+    const me = this.app.me?.id ?? ''
+
+    for (const where of new Set([this.plain, this.safe, ...this.old])) {
       try {
         if (where.keys) {
-          for (const k of await where.keys()) {
-            if (PREFIXES.some((p) => k.startsWith(p) && k !== p + keep)) await where.remove(k)
-          }
-        } else if (!keep && me) {
-          // it cannot list them, but a scoped store holds only this workspace
-          for (const p of PREFIXES) await where.remove(p + me)
+          for (const k of await where.keys())
+            if ([KEYS, ...LEGACY].some((p) => k.startsWith(p))) await where.remove(k)
+        } else {
+          // it cannot list them, but a scoped store holds only this account
+          await where.remove(KEYS + this.account)
+
+          for (const p of LEGACY) await where.remove(p + me)
         }
       } catch {
         // no storage
@@ -299,53 +328,38 @@ export class E2e {
     }
   }
 
-  // --- dms seen ---
+  // others drops the private keys of other accounts, left by a session that ended
+  // without a logout, and what older versions kept for other users
+  private async others(keep: string) {
+    for (const where of new Set([this.plain, this.safe, ...this.old])) {
+      try {
+        for (const k of (await where.keys?.()) ?? []) {
+          const key = k.startsWith(KEYS) && k !== KEYS + this.account
+          const legacy = LEGACY.some((p) => k.startsWith(p) && k !== p + keep)
 
-  // see notes a dm, and that it is encrypted when sealed
-  private see(channelId: string, sealed = false) {
-    const { me, channels } = this.app
-
-    if (!me) return
-
-    const ch = channels[channelId]
-    const seen = this.seen
-    // a dm in conflict keeps what is left of its members, even nobody
-    const members =
-      ch?.kind === 'dm' && !seen.conflict?.includes(channelId) ? (ch.member_ids ?? []) : []
-    // only after my other devices' list is in: a first sight before it could
-    // take the place of theirs
-    const add = this.state.pinsReady === 'yes' && !seen.members[channelId]?.length && members.length
-
-    if (!add && (!sealed || seen.sealed.includes(channelId))) return
-
-    if (add) seen.members[channelId] = [...members]
-
-    if (sealed && !seen.sealed.includes(channelId)) seen.sealed.push(channelId)
-
-    // not while a screen is reading this
-    queueMicrotask(() => {
-      void this.write(SEALED + me.id, seen)
-      void this.savePins().catch(() => {})
-    })
+          if (key || legacy) await where.remove(k)
+        }
+      } catch {
+        // no storage
+      }
+    }
   }
 
-  // wasEncrypted: this dm was encrypted, by the server's word or by what my
-  // devices saw before, whatever kind the server calls the channel now.
-  wasEncrypted(ch: Channel | undefined): boolean {
-    if (!ch) return false
+  // legacyOwner is the user id older versions saved their lists under here: mine
+  // when any are mine, else the first one found. undefined when there are none.
+  private async legacyOwner(userId: string): Promise<string | undefined> {
+    const ids = new Set<string>()
 
-    if (ch.kind === 'dm' && ch.encrypted) this.see(ch.id, true)
+    for (const where of this.old) {
+      try {
+        for (const k of (await where.keys?.()) ?? [])
+          for (const p of LEGACY) if (k.startsWith(p)) ids.add(k.slice(p.length))
+      } catch {
+        // no storage
+      }
+    }
 
-    return this.seen.sealed.includes(ch.id)
-  }
-
-  // othersListed: the server lists other members for a dm than my devices saw
-  private othersListed(ch: Channel): boolean {
-    const was = this.seen.members[ch.id]
-
-    if (this.seen.conflict?.includes(ch.id)) return true
-
-    return !!was?.length && (ch.kind !== 'dm' || !sameSet(was, ch.member_ids ?? []))
+    return ids.has(userId) ? userId : ids.values().next().value
   }
 
   // --- my keys ---
@@ -356,232 +370,401 @@ export class E2e {
     return { ...k, pub: { box, sign } }
   }
 
-  // loadKeys reads my keys from this device, and drops anyone else's: whoever
-  // used this browser before me logged out, or was logged out.
+  // loadKeys reads my keys and the lists from this device, before anything of the
+  // server's is used, and drops anyone else's. v1's lists move over once.
   async loadKeys(userId: string) {
-    await this.forget(userId)
-    const s = await this.read<Seen | string[]>(SEALED + userId, { members: {}, sealed: [] })
+    const gen = this.gen
 
-    this.seen = Array.isArray(s) ? { members: {}, sealed: s } : s
-    this.newest = new Map(await this.read<[string, number][]>(NEWEST + userId, []))
+    // the email typed last here; a session from before any typing uses /me's
+    this.typed = await this.savedEmail()
+    this.account = this.server() + '|' + this.email().toLowerCase()
+    let trust = await this.read<Trust | null>(this.plain, TRUST + this.account, null)
+    let keys = await this.read<StoredKey[]>(this.safe, KEYS + this.account, [])
+    const [oldPlain, oldSafe] = this.old
+    const ids = { user: userId, workspace: this.app.me?.workspace?.uid ?? '' }
+    // whose lists these are: the ids saved with them, or the names an older
+    // version saved under; never only what /me says now
+    const owner = trust ? userId : ((await this.legacyOwner(userId)) ?? userId)
+    const saved = trust?.ids
 
-    try {
-      const list = JSON.parse((await this.safe?.get(STORE + userId)) ?? '[]')
+    // other ids than the saved ones: nothing moves over or is written, and writing
+    // stays closed until a login whose ids match
+    this.mismatch =
+      owner !== userId ||
+      (!!saved && (saved.user !== ids.user || saved.workspace !== ids.workspace))
+    await this.others(owner)
 
-      if (list.length) {
-        const c = await this.crypto()
-
-        this.keys = list.map((k: Parameters<Crypto['fromStored']>[0]) =>
-          this.held(c, c.fromStored(k)),
-        )
-        this.patch({ keyCount: this.keys.length })
+    if (!trust && !this.mismatch) {
+      const before = {
+        trust: await this.read<Trust | null>(oldPlain, OLD.trust + userId, null),
+        keys: await this.read<StoredKey[]>(oldSafe, OLD.keys + userId, []),
       }
-    } catch {
-      // no storage (private window): the password opens the keys each visit
+      const v1 = {
+        keys: await this.read<StoredKey[]>(oldSafe, V1.keys + userId, []),
+        // v1 itself read only its v3 pins
+        pins: await this.read(oldPlain, V1.pins + userId, { v: 0, pins: {} }).then((p) =>
+          p.v === 3 ? (p.pins ?? {}) : {},
+        ),
+        seen: await this.read(oldPlain, V1.seen + userId, {}),
+      }
+
+      trust = emptyTrust()
+
+      if (before.trust || before.keys.length) {
+        trust = before.trust ?? trust
+        keys = before.keys
+      } else if (v1.keys.length || Object.keys(v1.pins).length || Object.keys(v1.seen).length) {
+        const got = fromV1(await this.crypto(), v1.keys, v1.pins, v1.seen)
+
+        trust = got.trust
+        keys = got.keys.map(this.c!.toStored)
+      }
     }
+
+    if (keys.length) await this.crypto()
+
+    if (gen !== this.gen) return
+
+    this.keys = keys.map((k) => this.held(this.c!, this.c!.fromStored(k)))
+    this.patch({ ...emptyTrust(), ...trust, ...(!this.mismatch && { ids }), loaded: true })
+    this.setTrust({})
+    await this.saveKeys()
+
+    // the old names go once the new ones are written; over http keys are not written
+    for (const p of this.o.secure() ? LEGACY : []) {
+      for (const where of this.old) {
+        try {
+          await where.remove(p + userId)
+        } catch {
+          // gone with the next logout
+        }
+      }
+    }
+
+    this.sync()
   }
 
-  private async saveKeys(userId: string, keys: Held[], c: Crypto) {
-    const byKid = new Map(this.keys.map((k) => [k.kid, k]))
-
-    for (const k of keys) byKid.set(k.kid, k)
-
-    this.keys = [...byKid.values()].sort((a, b) => cmpId(a.kid, b.kid))
-    this.patch({ keyCount: this.keys.length })
-
-    // over plain http any injected script could read them: memory only
-    if (!this.o.secure()) return
-
-    try {
-      await this.safe?.set(STORE + userId, JSON.stringify(this.keys.map(c.toStored)))
-    } catch {
-      // kept in memory only
-    }
-  }
-
-  // rememberKeys opens my keys with the keys a password gave, right after a login
-  // or a new password, and keeps them on this device. A key is taken only when it
-  // opens to the public keys the server lists with it: a row the server made
-  // from a copy of my sealed keys would put its own public key in my name.
-  //
-  // After a reset the old keys open with no password. A key this device still
-  // holds is sealed again with the new one, for every device; one nobody holds
-  // is lost, and the other members of each encrypted dm are asked to give its
-  // messages back (see requestLost).
+  // rememberKeys checks my key right after a login or a new password. The
+  // server's current key must open with dm_key to the public key /me shows;
+  // loginKey says whether it is the one I have, a new one (a reset elsewhere)
+  // or an alarm. It runs every login, also when the device has the key.
   async rememberKeys(userId: string, authKey: string, dmKey: Uint8Array) {
+    const gen = this.gen
     const c = await this.crypto()
 
     await this.loadKeys(userId)
-    const { keys } = await this.api.myKeys(authKey)
-    const opened: Held[] = []
-    let lost = false
-    let forged = false
+    const { key, has_recovery } = await this.o.api.myKeys(authKey)
 
-    for (const k of keys) {
-      const mine = this.keys.find((h) => h.kid === k.kid)
+    if (gen !== this.gen || !key) return
 
-      if (k.locked) {
-        const s = c.unlock(k.locked, dmKey)
-        const h = s && this.held(c, { kid: k.kid, ...s })
+    const s = key.locked ? c.unlock(key.locked, dmKey) : null
+    const k = s ? this.held(c, c.opened(s)) : undefined
+    const opened = !!k && samePub(k.pub, key) && samePub(k.pub, this.app.me?.key)
+    const kid = k?.kid ?? c.keyId(key.box, key.sign)
+    const got = loginKey(
+      this.keys.map((h) => h.kid),
+      kid,
+      opened,
+    )
 
-        if (h && same(h, k)) opened.push(h)
-        else forged = true
-      } else if (mine && same(mine, k)) {
-        // another device may have sealed it first
-        await this.api.lockKey(k.kid, authKey, c.lock(mine, dmKey)).catch(() => {})
-      } else if (mine) {
-        forged = true
-      } else {
-        lost = true
-      }
+    if (got === 'add') {
+      this.keys = [...this.keys, k!]
+      await this.saveKeys()
     }
 
-    // the newest key always has the password on it
-    if (keys.length && !keys.at(-1)!.locked) forged = true
-
-    this.patch({ forged })
-    await this.saveKeys(userId, opened, c)
-
-    if (lost) await this.write(LOST + userId, true)
+    this.setTrust({ alarm: got === 'alarm', noRecovery: !has_recovery })
+    this.sync()
   }
 
-  // unlock is for a device that has no keys yet: the password opens them.
+  // unlock is for a device that has no key yet: the password opens it.
   async unlock(password: string) {
     const me = this.app.me!
     const c = await this.crypto()
-    const pre = await this.api.prelogin(me.email)
+    const pre = await this.o.api.prelogin(this.email())
     const { authKey, dmKey } = await c.derive(password, pre.salt, pre.kdf as Kdf)
 
     await this.rememberKeys(me.id, authKey, dmKey)
-    await this.loadPins()
-    this.retryFailed()
   }
 
-  // myKey is my newest key: the one the server shows, if this device holds it
-  // with the same public keys.
+  // myKey is my current key, when the server shows that one as mine.
   myKey(): Held | undefined {
-    const k = this.app.me?.key
-    const h = k && this.keys.find((h) => h.kid === k.kid)
+    const k = this.keys.at(-1)
 
-    return h && same(h, k) ? h : undefined
+    return k && samePub(k.pub, this.app.me?.key) ? k : undefined
   }
 
-  // hasMyKey is myKey for screens, without handing out the secret key.
   hasMyKey(): boolean {
     return !!this.myKey()
   }
 
-  // tampered: the server shows a key as mine that is not the one I hold.
-  tampered(): boolean {
-    const k = this.app.me?.key
+  // keyAlarm: the login check failed, or the server shows an older key of mine
+  keyAlarm(): boolean {
+    const shown = this.app.me?.key
 
-    return this.state.forged || (!!k && this.keys.some((h) => h.kid === k.kid) && !this.myKey())
+    return (
+      this.mismatch || this.state.alarm || this.keys.slice(0, -1).some((k) => samePub(k.pub, shown))
+    )
   }
 
-  // --- when to encrypt ---
+  hadRecovery(): boolean {
+    return !this.state.noRecovery
+  }
 
-  // active: this connection is https (WebCrypto and the whole point need it; a
-  // LAN address over http is not).
+  // newRecovery seals my current key with a new recovery code, for PUT /me/recovery
+  async newRecovery() {
+    const c = await this.crypto()
+    const mine = this.myKey()
+
+    if (!mine) throw new Error(TEXT.no_key)
+
+    const raw = (await this.o.sodium()).randombytes_buf(16)
+    const out = {
+      kid: mine.kid,
+      recovery_locked: c.lock(mine, c.recoveryKey(raw)),
+      code: c.recoveryCode(raw),
+    }
+
+    raw.fill(0)
+
+    return out
+  }
+
+  recoverySaved() {
+    this.setTrust({ noRecovery: false })
+  }
+
+  // --- what is a dm ---
+
   active(): boolean {
     return this.o.secure()
   }
 
-  // encrypts says a message to this channel goes encrypted.
+  known(id: string): boolean {
+    return Object.hasOwn(this.state.dms, id)
+  }
+
+  // a user this device saw in a dm is a person, whatever the server says now
+  private isBot(id: string): boolean {
+    return !!this.app.users[id]?.bot && !Object.values(this.state.dms).some((m) => m?.includes(id))
+  }
+
+  private botDm(ch: Channel) {
+    return ch.kind === 'dm' && !!ch.member_ids?.some((u) => this.isBot(u))
+  }
+
+  // isDm: messages here are encrypted. A dm this device keeps members for stays
+  // one whatever the server shows; budgie's reminders dm is not one.
+  isDm(id: string, ch: Channel | null | undefined = this.app.channels[id]): boolean {
+    return this.known(id) || (ch?.id === id && ch.kind === 'dm' && !this.botDm(ch))
+  }
+
   encrypts(ch: Channel | undefined): boolean {
-    return !!ch && ch.kind === 'dm' && this.active() && !!this.myKey()
+    return !!ch && this.isDm(ch.id, ch)
+  }
+
+  // sync takes what the server shows now into the lists: the members of a dm
+  // seen for the first time, and people's keys (first sight, or a changed code).
+  // It writes state, so not while a screen draws.
+  sync() {
+    const t = this.state
+    const { channels, users, me } = this.app
+
+    if (!t.loaded || !me) return
+
+    const dms = { ...t.dms }
+    const pins = { ...t.pins }
+    const pending = { ...t.pending }
+    const changes = { ...t.changes }
+    let confirm = t.confirm
+    let dirty = false
+
+    for (const ch of Object.values(channels)) {
+      const ids = ch.member_ids ?? []
+      // only once its people are known (one may be budgie), and each listed once
+      const ok = ids.every((u) => users[u]) && new Set(ids).size === ids.length
+
+      if (ch.kind !== 'dm' || dms[ch.id] || !ok || this.botDm(ch)) continue
+
+      // a dm v1 knew without its members: the user confirms the list it gets now
+      if (dms[ch.id] === null) confirm = [...confirm, ch.id]
+
+      dms[ch.id] = [...ids]
+      dirty = true
+    }
+
+    for (const u of this.c ? Object.values(users) : []) {
+      if (!u.key || u.id === me.id) continue
+
+      const shown = { kid: this.kidOf(u.key), box: u.key.box, sign: u.key.sign }
+      const pin = pins[u.id]
+
+      if (!pin) {
+        pins[u.id] = firstSight(shown)
+        dirty = true
+        continue
+      }
+
+      if (shown.kid === current(pin).kid) {
+        if (pending[u.id]) {
+          delete pending[u.id]
+          dirty = true
+        }
+
+        continue
+      }
+
+      if (pending[u.id]?.kid === shown.kid) continue
+
+      const r = seeKey(pin, shown)
+
+      // every change keeps its own line, per person
+      changes[u.id] = [...(changes[u.id] ?? []), Date.now()]
+
+      if (r.pending) pending[u.id] = shown
+      else {
+        pins[u.id] = r.pin
+        delete pending[u.id]
+      }
+
+      dirty = true
+    }
+
+    if (dirty) this.setTrust({ dms, pins, pending, changes, confirm })
+  }
+
+  // the kid of a key the server shows, worked out here
+  private kidOf(k: { box: string; sign: string }) {
+    const at = k.box + '|' + k.sign
+    let kid = this.kids.get(at)
+
+    if (!kid) {
+      kid = this.c!.keyId(k.box, k.sign)
+      this.kids.set(at, kid)
+    }
+
+    return kid
+  }
+
+  // picked is a dm I started by picking people: its members are me and them,
+  // and the server's channel and what this device keeps must agree.
+  picked(ch: Channel, userIds: string[]) {
+    const me = this.app.me!.id
+    const stored = this.state.dms[ch.id] ?? null
+    const server = ch.kind === 'dm' ? (ch.member_ids ?? []) : []
+    const got = pickedMembers(me, userIds, server, stored)
+
+    if (got) {
+      if (!stored) this.setTrust({ dms: { ...this.state.dms, [ch.id]: got } })
+
+      return
+    }
+
+    // the server, or what this device keeps, says other people: writing closes here
+    this.setTrust({
+      dms: { ...this.state.dms, [ch.id]: stored ?? [...new Set([me, ...userIds])] },
+      closed: [...new Set([...this.state.closed, ch.id])],
+    })
+    throw new Error('The server opened a conversation with other people than you chose.')
+  }
+
+  // --- writing ---
+
+  // blocked is why nothing can be written to this channel now, or ''.
+  blocked(ch: Channel | undefined): string {
+    if (!ch || !this.isDm(ch.id, ch)) return ''
+
+    if (!this.o.secure()) return TEXT.http
+
+    if (!this.state.loaded) return TEXT.loading
+
+    const stored = this.state.dms[ch.id]
+
+    if (!stored) return ch.kind === 'dm' ? TEXT.loading : TEXT.members_changed
+
+    const { users, me } = this.app
+    const { pins, pending } = this.state
+    const members = stored.map((id) => ({
+      id,
+      deactivated: !!users[id]?.deactivated,
+      pin: pins[id] ?? null,
+      pending: !!pending[id],
+    }))
+    const b = gate({
+      https: true,
+      // an old key of mine shown says alarm, not "enter your password"
+      haveKey: !!this.myKey() || this.keyAlarm(),
+      keyAlarm: this.keyAlarm(),
+      stored,
+      server: ch.kind === 'dm' ? (ch.member_ids ?? []) : [],
+      me: me!.id,
+      members,
+    })
+
+    if (b) {
+      const who = members.find(
+        (m) => m.id !== me!.id && !m.deactivated && (b === 'approve' ? m.pending : !m.pin),
+      )
+
+      return TEXT[b].replace('%s', users[who?.id ?? '']?.display_name ?? 'A member')
+    }
+
+    if (this.state.closed.includes(ch.id)) return TEXT.closed
+
+    return this.state.confirm.includes(ch.id) ? TEXT.confirm : ''
   }
 
   // the reasons that say someone may be in between, not a step to take
-  private alarm(why: string): string {
-    this.alarms.add(why)
-
-    return why
-  }
   alarming(why: string): boolean {
-    return this.alarms.has(why)
+    return ALARMS.includes(why)
   }
 
-  // blocked is why nothing can be sent to this channel now, or ''.
-  blocked(ch: Channel | undefined): string {
-    const { me, users } = this.app
-    const seen = this.seen
+  // the members a message goes to: me from my own key, the others from the pin
+  private recipients(dmId: string): Recipient[] {
+    const { users, me } = this.app
+    const mine = this.myKey()!
 
-    if (ch && this.othersListed(ch)) {
-      return this.alarm(
-        seen.conflict?.includes(ch.id)
-          ? 'Your devices first saw different people in this conversation, which Budgie never does. Someone may have changed the server, so nothing is sent here.'
-          : 'The server now lists other people in this conversation than before, which Budgie never does. Someone may have changed the server, so nothing is sent here.',
-      )
-    }
+    return (this.state.dms[dmId] ?? [])
+      .filter((id) => !users[id]?.deactivated)
+      .map((id) => {
+        const k =
+          id === me!.id ? { kid: mine.kid, box: mine.pub.box } : current(this.state.pins[id])
 
-    // a dm with nobody active left: a new message would reach no one
-    const rest = (ch?.member_ids ?? []).filter((id) => id !== me?.id)
-
-    if (ch?.kind === 'dm' && rest.length && rest.every((id) => users[id]?.deactivated)) {
-      return 'Everyone else here is deactivated, so nobody would read a new message.'
-    }
-
-    if ((ch?.kind === 'dm' || ch?.encrypted) && this.active() && this.tampered()) {
-      return this.alarm(
-        'The server lists a key as yours that this device did not make, so encrypted messages are off. Someone may have changed the server.',
-      )
-    }
-
-    // over https a dm is never written in plain text: not even its first message
-    if (ch?.kind === 'dm' && this.active() && !this.myKey()) {
-      return 'Enter your password above to write encrypted messages on this device.'
-    }
-
-    if (this.wasEncrypted(ch) && ch?.kind !== 'dm') {
-      return this.alarm(
-        'The server now shows an encrypted conversation as a channel, which Budgie never does. Someone may have changed the server, so nothing is sent here.',
-      )
-    }
-
-    // the server takes no plain text here
-    if (this.wasEncrypted(ch) && !this.o.secure()) {
-      return 'This conversation is encrypted. It opens only over https.'
-    }
-
-    if (!this.encrypts(ch)) return ''
-
-    // what my devices know of this dm and its people comes with the pins: before
-    // them a swapped key looks new
-    if (this.state.pinsReady !== 'yes') {
-      return this.state.pinsReady === 'failed'
-        ? 'The keys you checked before did not load. Reload the page to write here.'
-        : 'Loading the keys you checked…'
-    }
-
-    return this.keyProblem(ch!)
+        return { user_id: id, kid: k.kid, box: k.box }
+      })
   }
 
-  // --- sealing and opening ---
-
-  private recipients(ch: Channel): Recipient[] {
-    const me = this.myKey()!
-    const { me: user, users } = this.app
-
-    return (ch.member_ids ?? []).flatMap((id) => {
-      // my own key from this device, not from the server
-      if (id === user?.id) return [{ user_id: id, kid: me.kid, box: me.pub.box }]
-
-      // nor to a deactivated account, which could read it once back
-      const u = users[id]
-
-      return u?.key && !u.deactivated ? [{ user_id: id, kid: u.key.kid, box: u.key.box }] : []
-    })
-  }
-
-  async seal(ch: Channel, w: Where, plain: Plain): Promise<Envelope> {
+  // seal encrypts a message for a dm as it is now. The gate runs after the last
+  // await, right before sealing. edit: the envelope of the message it changes.
+  async seal(dmId: string, w: Where, plain: Plain, edit?: Envelope): Promise<Envelope> {
     const c = await this.crypto()
 
-    this.see(ch.id, true)
+    this.sync()
+    const ch = this.app.channels[dmId]
+    const why = ch ? this.blocked(ch) : 'This conversation is not in your list any more.'
 
-    // an edit is sealed after the text it replaces, even from a device whose clock is behind
-    const at = Math.max(Date.now(), (this.newest.get(w.sender_id + ':' + w.client_id) ?? 0) + 1)
+    if (why) throw new Error(why)
 
-    return c.seal({ ...plain, at }, w, this.myKey()!, this.recipients(ch))
+    if (!this.isDm(dmId, ch)) throw new Error('This conversation is not encrypted.')
+
+    const to = this.recipients(dmId)
+
+    if (edit && !editAllowed(edit.keys, to)) throw new Error(EDIT_CLOSED)
+
+    return c.seal(plain, w, this.myKey()!, to)
+  }
+
+  // editable: my own message that opened, going to the same people under the same keys
+  editable(m: Message): boolean {
+    if (!this.isDm(m.channel_id)) return true
+
+    const p = this.plainOf(m)
+
+    return (
+      typeof p === 'object' &&
+      !!m.e2e &&
+      !this.blocked(this.app.channels[m.channel_id]) &&
+      editAllowed(m.e2e.keys, this.recipients(m.channel_id))
+    )
   }
 
   async sealFile(data: Uint8Array) {
@@ -592,191 +775,88 @@ export class E2e {
     return (await this.crypto()).openFile(data, f.key, f.header)
   }
 
-  private historyOf(userId: string): Promise<PublicKey[]> {
-    const at = userId + ':' + (this.app.users[userId]?.key?.kid ?? '')
+  // --- opening ---
 
-    if (!this.history.has(at)) {
-      const got = this.api.userKeys(userId).then((r) => r.keys)
+  // plainOf is what a message shows: its text, or why there is none. In a dm it
+  // goes through every step of "Açma", in order.
+  // also: what a response says of the channel, like a reminder's; a dm by either is a dm.
+  plainOf(m: Message, also?: Channel | null): Opened | Shut {
+    const id = m.channel_id
+    const ch = this.app.channels[id] ?? (also?.id === id ? also : undefined)
 
-      this.history.set(at, got)
-      got.catch(() => this.history.delete(at))
+    // budgie's dm: only its own reminder rows, drawn from their fields
+    if (!this.known(id) && ch && this.botDm(ch))
+      return m.ref_id && !m.e2e && this.isBot(m.user_id) ? 'system' : 'hidden'
+
+    if (!this.isDm(id, ch) && !this.isDm(id, also)) return m.e2e ? 'unverified' : { body: m.body }
+
+    if (!this.o.secure()) return 'http'
+
+    // members not known yet (a dm the server shows but this device has not taken
+    // in, or one v1 knew without them): only step 1 can say anything
+    const members = this.state.dms[id]
+
+    if (!members) return m.e2e?.v === 6 ? 'pending' : 'old_format'
+
+    if (!members.includes(m.user_id)) return 'hidden'
+
+    if (m.call || m.ref_id) return 'system'
+
+    if (m.deleted) return { body: '' }
+
+    const e = m.e2e
+
+    if (!e || e.v !== 6) return 'old_format'
+
+    if (!this.keys.length || !this.c) return 'nokey'
+
+    const w: Where = {
+      channel_id: m.channel_id,
+      parent_id: m.parent_id,
+      parent_sender: m.parent_user_id,
+      parent_client: m.parent_client_id,
+      client_id: m.client_id,
+      sender_id: m.user_id,
+    }
+    // all of it: another envelope under the same id is opened again
+    const at = JSON.stringify([m.id, w, e])
+    let got = this.cache.get(at)
+
+    if (!got) {
+      got = this.open(this.c, m, e, w)
+
+      // ponytail: the last 2000 messages read; one scrolled back to opens again
+      if (this.cache.size >= 2000) this.cache.delete(this.cache.keys().next().value!)
+
+      this.cache.set(at, got)
     }
 
-    return this.history.get(at)!
+    return got
   }
 
-  // signKey is the key that checks someone's messages of a kid. Mine are on this
-  // device; others' are in my pin. A kid between my pin and the key the server
-  // shows now comes from the server, as the "code changed" banner shows; an
-  // older kid the pin does not have is one the server made up.
-  private async signKey(userId: string, kid: string): Promise<string | undefined> {
-    if (!isKid(kid)) return undefined
-
-    if (userId === this.app.me?.id) {
-      const h = this.keys.find((k) => k.kid === kid)
-
-      if (h) return h.pub.sign
-
-      // a key of mine this device does not hold, lost with a reset. Only the server vouches
-      // for it, so it never becomes a pin and openMessage marks the message unchecked.
-      // A reset makes a newer key, which a login opens: a lost one is older than what I hold.
-      if (!(this.keys.every((k) => isKid(k.kid)) && this.keys.some((k) => kidCmp(kid, k.kid) < 0)))
-        return undefined
-
-      return (await this.historyOf(userId)).find((k) => k.kid === kid)?.sign
-    }
-
-    const pin = await this.pinOf(userId)
-
-    if (!pin) return undefined
-
-    const known = pin.signs?.[kid] ?? (pin.kid === kid ? pin.sign : undefined)
-
-    if (known) return known
-
-    const now = this.app.users[userId]?.key
-
-    if (!(kidCmp(kid, pin.kid) > 0 && kidCmp(kid, now?.kid) <= 0)) return undefined
-
-    if (now!.kid === kid) return now!.sign
-
-    return (await this.historyOf(userId)).find((k) => k.kid === kid)?.sign
-  }
-
-  // plainOf is a message's text: an Opened, 'pending' while it decrypts, 'failed'
-  // when it does not open (a bad signature, or sealed to no key of mine),
-  // or 'nokey' while this device has no keys.
-  // A result that comes later grows e2e.opened in the store.
-  plainOf(m: Message): Opened | 'pending' | 'failed' | 'nokey' {
-    if (!m.e2e) return { body: m.body }
-
-    this.see(m.channel_id, true)
-
-    if (!this.keys.length) return 'nokey'
-
-    // all the message says: the same id with another sender or place is opened again
-    const id = JSON.stringify([
-      m.id,
-      m.edited_at,
-      m.channel_id,
-      m.parent_id,
-      m.client_id,
+  private open(c: Crypto, m: Message, e: Envelope, w: Where): Opened | Shut {
+    const me = this.app.me!.id
+    const s = signer(
+      e.kid,
       m.user_id,
-      m.e2e.sig,
-    ])
-    const got = this.openedMap.get(id)
+      me,
+      this.keys.map((k) => ({ kid: k.kid, ...k.pub })),
+      this.state.pins[m.user_id],
+    )
 
-    // an older text than one seen since, opened before
-    if (typeof got === 'object' && got.at && got.at < (this.newest.get(this.versionOf(m)) ?? 0))
-      return { ...got, late: true }
+    if (!s) return 'unverified'
 
-    if (got) {
-      this.remember(id, got)
-
-      return got
-    }
-
-    if (!this.opening.has(id)) {
-      this.opening.add(id)
-      // later: this runs while a screen is reading, and opening writes state
-      queueMicrotask(() => {
-        void this.openMessage(m, id).then((p) => {
-          this.opening.delete(id)
-          this.remember(id, p)
-          this.patch({ opened: this.state.opened + 1 })
-        })
-      })
-    }
-
-    return 'pending'
-  }
-
-  // ponytail: the last 2000 texts read; one scrolled back to opens again
-  private remember(id: string, p: Opened | 'failed') {
-    this.openedMap.delete(id)
-    this.openedMap.set(id, p)
-
-    if (this.openedMap.size > 2000) this.openedMap.delete(this.openedMap.keys().next().value!)
-  }
-
-  private async openMessage(m: Message, id: string): Promise<Opened | 'failed'> {
     try {
-      const e = m.e2e as Envelope
-      const me = this.app.me!.id
+      if (!c.verify(e, w, s.key.sign)) return 'hidden'
 
-      if (!e.keys.some((k) => k.user_id === me && this.keys.some((h) => h.kid === k.kid))) {
-        // sealed to a key a reset lost: someone in the dm can give it back
-        if (!this.state.missing.includes(m.channel_id))
-          this.patch({ missing: [...this.state.missing, m.channel_id] })
+      const p = c.open(e, this.keys, me)
 
-        return 'failed'
-      }
+      if (!this.wellFormed(p)) return 'failed'
 
-      // only from someone my devices saw in this dm
-      const members = this.seen.members[m.channel_id]
-      const conflict = this.seen.conflict?.includes(m.channel_id)
-
-      if ((members?.length || conflict) && !members?.includes(m.user_id)) return 'failed'
-
-      const c = await this.crypto()
-      const sign = await this.signKey(m.user_id, e.kid)
-
-      if (!sign) return 'failed'
-
-      const w = {
-        channel_id: m.channel_id,
-        parent_id: m.parent_id,
-        client_id: m.client_id,
-        sender_id: m.user_id,
-      }
-      const p = c.open(e, w, sign, this.keys, me)
-
-      if (!this.wellFormed(p) || this.copied(m, id)) return 'failed'
-
-      const shown = Date.parse(m.edited_at ?? m.created_at)
-      // an older text of the same message than one seen already is a rollback
-      const was = this.newest.get(this.versionOf(m)) ?? 0
-
-      if (p.at && p.at > was) this.keepNewest(this.versionOf(m), p.at)
-
-      const late = !!p.at && (Math.abs(p.at - shown) > SKEW || p.at < was)
-      // a key in the window between a checked pin and now, see signKey
-      const pin = this.state.pins[m.user_id]
-      const unchecked =
-        m.user_id === me
-          ? !this.keys.some((h) => h.kid === e.kid)
-          : !!pin?.verified && !(pin.signs?.[e.kid] ?? pin.kid === e.kid)
-
-      return { ...p, ...(late && { late }), ...(unchecked && { unchecked }) }
+      return s.old ? { ...p, old: true } : p
     } catch {
       return 'failed'
     }
-  }
-
-  // newest is the latest sealed time seen for each message, by its signed
-  // sender and client_id, not the id the server gives. Kept on this device, so
-  // an old text shown after a reload is still caught.
-  private versionOf(m: Message) {
-    return m.user_id + ':' + m.client_id
-  }
-
-  // ponytail: the last 5000 messages, keep more if older edits matter
-  private keepNewest(id: string, at: number) {
-    this.newest.delete(id)
-    this.newest.set(id, at)
-
-    for (const old of this.newest.keys()) {
-      if (this.newest.size <= 5000) break
-
-      this.newest.delete(old)
-    }
-
-    clearTimeout(this.saving)
-    this.saving = setTimeout(() => {
-      const me = this.app.me
-
-      if (me) void this.write(NEWEST + me.id, [...this.newest])
-    }, 1000)
   }
 
   // wellFormed: only a plain text this app can draw. A member could seal
@@ -784,13 +864,10 @@ export class E2e {
   private wellFormed(p: unknown): p is Plain {
     if (!p || typeof p !== 'object') return false
 
-    const { body, files, at } = p as Plain
-    // no longer than a message may be: the server cannot count inside it
-    const max = this.app.me?.limits?.['message.max_chars'] ?? 20_000
+    const { body, files } = p as Plain
 
-    if (typeof body !== 'string' || body.length > max) return false
-
-    if (at !== undefined && !(Number.isFinite(at) && Math.abs(at) < 1e13)) return false
+    // code points, as the composer counts them: the server cannot count inside it
+    if (typeof body !== 'string' || [...body].length > maxChars(this.app)) return false
 
     if (files === undefined) return true
 
@@ -807,8 +884,8 @@ export class E2e {
         typeof f.mime !== 'string' ||
         // the sender picks it: a negative or huge one breaks the size a card shows
         !(typeof f.size === 'number' && f.size >= 0 && f.size <= 1e12) ||
-        !b64re.test(f.key) ||
-        !b64re.test(f.header)
+        b64bytes(f.key) !== 32 ||
+        b64bytes(f.header) !== 24
       )
         return false
 
@@ -818,421 +895,74 @@ export class E2e {
     return true
   }
 
-  // the first message opened for each sender and client_id. The server keeps one
-  // message for a pair, so a second id is a signed message shown again: which one
-  // is the copy only the server knows, so neither opens.
-  private copied(m: Message, key: string): boolean {
-    const pair = m.user_id + ':' + m.client_id
-    const first = this.firstOf.get(pair)
+  // --- people's keys ---
 
-    if (!first || (first.id === m.id && !this.twice.has(pair))) {
-      this.firstOf.set(pair, { id: m.id, key })
-
-      return false
-    }
-
-    this.twice.add(pair)
-    this.remember(first.key, 'failed')
-
-    return true
-  }
-
-  // keys opened later (the password typed) may open what failed before
-  retryFailed() {
-    for (const [id, p] of this.openedMap) if (p === 'failed') this.openedMap.delete(id)
-
-    this.opening.clear()
-    this.patch({ missing: [], opened: this.state.opened + 1 })
-  }
-
-  // unverified: the same checks a message view warns about: an old text shown again, a
-  // key not compared yet, or plain text in an encrypted dm
-  unverified(m: Message, ch: Channel | undefined): boolean {
-    const p = this.plainOf(m)
-
-    if (typeof p !== 'object') return false
-
-    return !!p.late || !!p.unchecked || (!m.e2e && this.wasEncrypted(ch))
-  }
-
-  // --- old messages back after a lost password ---
-
-  // requestLost asks, in every encrypted dm with someone else, for the messages
-  // of the keys a reset lost. After every login that finds keys lost: the server
-  // does not open a request again for a kid it was asked for before.
-  async requestLost() {
-    const me = this.app.me!
-    const mine = this.myKey()
-
-    if (!(await this.read(LOST + me.id, false)) || !mine) return
-
-    let again = false
-
-    for (const ch of Object.values(this.app.channels)) {
-      if (ch.kind !== 'dm' || !ch.encrypted || (ch.member_ids ?? []).length < 2) continue
-
-      await this.api.askKeys(ch.id, mine.kid).catch((e) => {
-        // a 4xx is an answer; the network or a 5xx is asked again at the next login
-        if (!(e instanceof ApiError) || e.status >= 500) again = true
-      })
-    }
-
-    if (!again) await this.write(LOST + me.id, false)
-  }
-
-  // askAgain opens my request in a dm again, when messages stayed locked after it closed.
-  async askAgain(channelId: string) {
-    await this.api.askKeys(channelId, this.myKey()!.kid, true)
-    await this.loadRequests()
-  }
-
-  // myCode is what I read to whoever gives my messages back. It comes from the
-  // key on this device: a key the server swapped in shows another code to them.
-  async myCode(): Promise<string[] | null> {
-    const k = this.myKey()
-
-    return k ? (await this.crypto()).restoreCode(k.pub) : null
-  }
-
-  // loadRequests: mine and others' open requests, but not ones I turned down or gave to
-  async loadRequests() {
-    const { requests } = await this.api.keyRequests()
+  // changes lists when the security code of someone in this dm changed, for its lines
+  changesIn(dmId: string): { user_id: string; at: number }[] {
     const me = this.app.me?.id
 
-    this.patch({
-      asked: requests.filter((r) => r.user_id === me).map((r) => r.channel_id),
-      requests: requests.filter((r) => r.user_id !== me),
-    })
+    return (this.state.dms[dmId] ?? [])
+      .filter((id) => id !== me)
+      .flatMap((id) => (this.state.changes[id] ?? []).map((at) => ({ user_id: id, at })))
   }
 
-  // requestClosed: given back or turned down. Mine opens what failed before.
-  requestClosed(channelId: string, userId: string): boolean {
-    this.patch({
-      requests: this.state.requests.filter(
-        (r) => !(r.channel_id === channelId && r.user_id === userId),
-      ),
-    })
+  isVerified(userId: string): boolean {
+    const p = this.state.pins[userId]
 
-    if (userId !== this.app.me?.id) return false
-
-    this.patch({ asked: this.state.asked.filter((id) => id !== channelId) })
-    this.retryFailed()
-
-    return true
+    return !!p && isVerified(p)
   }
 
-  // decline hides someone's request from me, turned down or given back. It ends
-  // for everyone only once every other member did.
-  async decline(r: KeyRequest) {
-    await this.api.endKeyRequest(r.channel_id, r.user_id)
-    this.requestClosed(r.channel_id, r.user_id)
-  }
-
-  // closeMine ends my request in a dm for everyone: my messages are back.
-  async closeMine(channelId: string) {
-    await this.api.endKeyRequest(channelId, this.app.me!.id)
-  }
-
-  // giveBack checks the code the requester read out, then seals every message
-  // key of the dm I hold again to their new key. false when the code is wrong.
-  async giveBack(r: KeyRequest, code: string, progress: (n: number) => void): Promise<boolean> {
+  // securityCode is the code of my current key and the pin's: never a key the
+  // server shows. mine and theirs are the kids it was made from, for verifyCode.
+  async securityCode(
+    userId: string,
+  ): Promise<{ code: string[]; mine: string; theirs: string } | null> {
     const c = await this.crypto()
-    const me = this.app.me!.id
-    // a request is always for the newest key, which the user list has; and only
-    // from a member of this dm
-    const k = this.app.users[r.user_id]?.key
-    const ch = this.app.channels[r.channel_id]
 
-    if (!ch?.member_ids?.includes(r.user_id) || this.othersListed(ch)) return false
-
-    if (!k || k.kid !== r.kid || c.restoreCode(k).join('') !== code.replace(/\D/g, '')) return false
-
-    await this.trust(r.user_id, true, k)
-    let after = '0'
-    let done = 0
-
-    for (;;) {
-      const page = await this.api.missingKeys(r.channel_id, {
-        user_id: r.user_id,
-        kid: r.kid,
-        after,
-      })
-      const keys: { message_id: string; enc: string }[] = []
-
-      for (const m of page.messages) {
-        // only what the sender sealed to them once comes back; not what they were never sent
-        if (!m.e2e || !m.e2e.keys.some((x) => x.user_id === r.user_id)) continue
-
-        // checked for this dm, whatever channel the server says it is in
-        const w = {
-          channel_id: r.channel_id,
-          parent_id: m.parent_id,
-          client_id: m.client_id,
-          sender_id: m.user_id,
-        }
-        // nothing goes out on the word of the server alone: a key of mine I do not hold
-        const vouched = m.user_id !== me || this.keys.some((h) => h.kid === m.e2e!.kid)
-        const sign = vouched ? await this.signKey(m.user_id, m.e2e.kid) : undefined
-        const enc = sign && c.reseal(m.e2e, w, sign, this.keys, me, k.box)
-
-        if (enc) keys.push({ message_id: m.id, enc })
-      }
-
-      if (keys.length) {
-        await this.api.giveKeys(r.channel_id, { user_id: r.user_id, kid: r.kid, keys })
-      }
-
-      done += keys.length
-      progress(done)
-
-      if (!page.has_more || !page.messages.length) break
-
-      after = page.messages.at(-1)!.id
-    }
-
-    await this.decline(r)
-
-    return true
-  }
-
-  // --- pins: trust on first use, and codes checked by hand ---
-
-  // loadPins joins the pins the server keeps, which open with any key of mine,
-  // with this device's copy, and puts back on the server what it lacks.
-  // Until it ends nobody new is pinned: a swapped key would pass as a first sight.
-  //
-  // The blob names the kid it is sealed to. One this device holds must open, or
-  // the server changed it. No blob at all, or one of a kid a reset lost, looks
-  // the same as a server that dropped them: keys taken then are fresh and wait
-  // for the user to accept them or compare codes.
-  loadPins(): Promise<void> {
-    this.pinsSynced = false
-    this.patch({ pinsReady: 'no' })
-
-    const run = async () => {
-      const me = this.app.me!.id
-
-      this.patch({ pins: mergePins(await this.read(PINS + me, {}), this.state.pins) })
-      const c = await this.crypto()
-      const { pins } = await this.api.pins()
-      let server: Synced = { v: 2, pins: {}, seen: { members: {}, sealed: [] } }
-      // "<kid>.<sealed>"; before that only the sealed part
-      const [kid, blob] = pins?.includes('.') ? pins.split('.', 2) : ['', pins]
-      const keys = kid ? this.keys.filter((k) => k.kid === kid) : [...this.keys].reverse()
-      let got = false
-
-      for (const k of blob ? keys : []) {
-        const p = c.openPins(blob!, k) as Synced | Record<string, Pin> | null
-
-        if (p) {
-          // before v2 the blob was the pins alone
-          server = p.v === 2 ? (p as Synced) : { ...server, pins: p as Record<string, Pin> }
-          got = true
-          break
-        }
-      }
-
-      if (kid && keys.length && !got) throw new Error('my pins do not open with my key')
-
-      // an empty blob this device saved while fresh is still fresh after a reload
-      const none = !Object.keys(this.state.pins).length && !Object.keys(server.pins).length
-
-      this.seen = mergeSeen(server.seen, this.seen)
-      this.pinsSynced = true
-      this.patch({
-        pinsFresh: none && (!got || !!server.fresh),
-        pins: mergePins(server.pins, this.state.pins),
-        pinsReady: 'yes',
-      })
-      void this.write(SEALED + me, this.seen)
-
-      if (
-        JSON.stringify([this.state.pins, this.seen]) !== JSON.stringify([server.pins, server.seen])
-      )
-        await this.savePins()
-      else await this.write(PINS + me, this.state.pins)
-    }
-    const now = run()
-
-    this.pinsLoaded = now
-    now.catch(() => {
-      if (this.pinsLoaded === now) this.patch({ pinsReady: 'failed' })
-    })
-
-    return now
-  }
-
-  private async savePins() {
-    await this.write(PINS + this.app.me!.id, this.state.pins)
-    const me = this.myKey()
-
-    if (!me || !this.pinsSynced) return
-
-    const fresh = this.state.pinsFresh || undefined
-    const sealed = (await this.crypto()).sealPins(
-      { v: 2, pins: this.state.pins, seen: this.seen, fresh } satisfies Synced,
-      me,
-    )
-
-    await this.api.putPins(me.kid + '.' + sealed)
-  }
-
-  // pinOf is my pin for someone. The first time, it takes their key and every
-  // older one the server lists now: trust on first use, for the history too.
-  private async pinOf(userId: string): Promise<Pin | undefined> {
-    await (this.pinsLoaded ?? this.loadPins()).catch(() => {})
-
-    if (this.state.pins[userId]) return this.state.pins[userId]
-
-    if (this.state.pinsReady !== 'yes') return undefined
-
-    if (!this.pinning.has(userId)) {
-      const p = (async () => {
-        const k = this.app.users[userId]?.key
-
-        if (!k || !isKid(k.kid)) return undefined
-
-        const signs: Record<string, string> = {}
-
-        // without the history only older messages stay shut
-        for (const h of await this.historyOf(userId).catch(() => []))
-          if (kidCmp(h.kid, k.kid) < 0) signs[h.kid] = h.sign
-
-        signs[k.kid] = k.sign
-        const fresh = this.state.pinsFresh || undefined
-        const pin: Pin = { kid: k.kid, box: k.box, sign: k.sign, verified: false, signs, fresh }
-
-        this.patch({ pins: { ...this.state.pins, [userId]: pin } })
-        await this.savePins().catch(() => {})
-
-        return pin
-      })()
-
-      this.pinning.set(userId, p)
-      p.finally(() => this.pinning.delete(userId)).catch(() => {})
-    }
-
-    return this.pinning.get(userId)
-  }
-
-  private others(ch: Channel): string[] {
-    const { me, users } = this.app
-
-    return (ch.member_ids ?? []).filter((id) => id !== me?.id && users[id]?.key)
-  }
-
-  // changed lists the members whose key is not the one I pinned.
-  changed(ch: Channel | undefined): string[] {
-    if (!ch || ch.kind !== 'dm' || !this.myKey()) return []
-
-    const { users } = this.app
-
-    return this.others(ch).filter((id) => {
-      const k = users[id].key!
-      const pin = this.state.pins[id]
-
-      return pin && (pin.kid !== k.kid || pin.box !== k.box || pin.sign !== k.sign)
-    })
-  }
-
-  // pinNew pins the keys of members seen for the first time. Call it when a dm
-  // opens and when keys come; it writes state, so not while rendering.
-  pinNew(ch: Channel | undefined) {
-    if (ch?.kind === 'dm') this.see(ch.id)
-
-    if (!ch || ch.kind !== 'dm' || !this.myKey() || this.state.pinsReady !== 'yes') return
-
-    for (const id of this.others(ch)) if (!this.state.pins[id]) void this.pinOf(id).catch(() => {})
-  }
-
-  // unconfirmed lists the members pinned fresh, on a device that had no pins;
-  // not the deactivated, who get no messages
-  unconfirmed(ch: Channel | undefined): string[] {
-    if (!ch || !this.encrypts(ch)) return []
-
-    const moved = this.changed(ch)
-    const { users } = this.app
-
-    return this.others(ch).filter(
-      (id) => this.state.pins[id]?.fresh && !moved.includes(id) && !users[id]?.deactivated,
-    )
-  }
-
-  // keyProblem is why an encrypted message cannot go to this dm now. It goes only
-  // to keys pinned, and not to a fresh pin nor a checked one that changed until
-  // the user says so.
-  private keyProblem(ch: Channel): string {
-    for (const id of this.others(ch)) {
-      const u = this.app.users[id]
-
-      if (u.deactivated) continue
-
-      const pin = this.state.pins[id]
-
-      if (!pin) return `Checking the key of ${u.display_name}…`
-
-      if (pin.fresh)
-        return `Accept the key of ${u.display_name} or compare codes above before you write.`
-
-      const k = u.key!
-
-      if (pin.verified && (pin.kid !== k.kid || pin.box !== k.box || pin.sign !== k.sign))
-        return this.alarm(
-          `The security code of ${u.display_name} changed. Check the new one in the conversation's settings before you write.`,
-        )
-    }
-
-    return ''
-  }
-
-  // trust pins the member's key as it is now; verified when the code was checked.
-  // The pin keeps the keys before it. Accepted without a check it also takes
-  // those the server lists between the old pin and this one, for their messages;
-  // a code checks only the newest key, so a checked pin does not take them.
-  //
-  // shown is the key whose code the user checked: a key that changed since then
-  // is not the one they saw, so nothing is pinned.
-  async trust(userId: string, verified: boolean, shown?: PublicKey) {
-    const k = this.app.users[userId]?.key
-
-    if (!k || !isKid(k.kid)) return
-
-    if (shown && (shown.kid !== k.kid || shown.box !== k.box || shown.sign !== k.sign)) {
-      throw new Error('Their key changed while you checked the code. Compare the new code.')
-    }
-
-    const old = await this.pinOf(userId)
-    const signs = { ...old?.signs }
-
-    if (old) signs[old.kid] = old.sign
-
-    for (const h of verified ? [] : await this.historyOf(userId)) {
-      if ((!isKid(old?.kid) || kidCmp(h.kid, old?.kid) > 0) && kidCmp(h.kid, k.kid) < 0)
-        signs[h.kid] = h.sign
-    }
-
-    signs[k.kid] = k.sign
-    this.patch({
-      pins: {
-        ...this.state.pins,
-        [userId]: { kid: k.kid, box: k.box, sign: k.sign, verified, signs },
-      },
-    })
-    await this.savePins()
-  }
-
-  // isVerified: I compared their code, and their key is still that one.
-  isVerified(ch: Channel | undefined, userId: string): boolean {
-    return !!this.state.pins[userId]?.verified && !this.changed(ch).includes(userId)
-  }
-
-  // securityCode is the code of my key and theirs, with their key it was made of.
-  async securityCode(userId: string): Promise<{ code: string[]; key: PublicKey } | null> {
+    this.sync()
     const mine = this.myKey()
-    const theirs = this.app.users[userId]?.key
+    const pin = this.state.pins[userId]
 
-    if (!mine || !theirs) return null
+    if (!mine || !pin) return null
 
-    return { code: (await this.crypto()).securityCode(mine.pub, theirs), key: { ...theirs } }
+    const theirs = current(pin)
+
+    return { code: c.securityCode(mine.pub, theirs), mine: mine.kid, theirs: theirs.kid }
+  }
+
+  // verifyCode records a code the user compared, if both keys are still the ones it was made of
+  verifyCode(userId: string, shown: { mine: string; theirs: string }) {
+    const pin = this.state.pins[userId]
+    const mine = this.myKey()
+    const p = pin && mine && verify(pin, mine.kid, shown.mine, shown.theirs)
+
+    if (!p) throw new Error('A key changed while you compared. Compare the new code.')
+
+    this.setTrust({ pins: { ...this.state.pins, [userId]: p } })
+  }
+
+  // approveKey takes the new key of a verified person; they are not verified any more
+  approveKey(userId: string) {
+    const pin = this.state.pins[userId]
+    const k = this.state.pending[userId]
+
+    if (!pin || !k) return
+
+    const { [userId]: _, ...pending } = this.state.pending
+
+    this.setTrust({ pins: { ...this.state.pins, [userId]: approve(pin, k) }, pending })
+  }
+
+  // confirm: the user saw who is in a dm, once, before writing there
+  // A set kept from before stays; an empty one takes the server's list.
+  confirm(dmId: string) {
+    const ch = this.app.channels[dmId]
+    const kept = this.state.dms[dmId]
+    const server = ch?.kind === 'dm' ? (ch.member_ids ?? []) : []
+
+    this.setTrust({
+      dms: kept?.length ? this.state.dms : { ...this.state.dms, [dmId]: [...server] },
+      confirm: this.state.confirm.filter((id) => id !== dmId),
+    })
   }
 }

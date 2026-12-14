@@ -41,7 +41,6 @@ func TestPlainHTTPWarning(t *testing.T) {
 	}
 }
 
-
 func git(t *testing.T, dir string, args ...string) {
 	t.Helper()
 	cmd := exec.Command("git", append([]string{"-c", "user.email=q@q", "-c", "user.name=q", "-c", "commit.gpgsign=false"}, args...)...)

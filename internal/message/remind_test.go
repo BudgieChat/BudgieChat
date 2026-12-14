@@ -73,7 +73,7 @@ func TestFireTextChanged(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			m, _, _, err := h.send(ctx, s, ch, 0, uuid(), "lunch", nil, nil, false, false)
+			m, _, _, err := h.send(ctx, s, ch, 0, uuid(), "lunch", nil, nil, false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -134,7 +134,7 @@ func TestFireChecksAgain(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	h, db, s, chs := fixture(t, 1)
-	m, _, _, err := h.send(ctx, s, chs[0], 0, uuid(), "lunch", nil, nil, false, false)
+	m, _, _, err := h.send(ctx, s, chs[0], 0, uuid(), "lunch", nil, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}

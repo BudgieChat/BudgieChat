@@ -100,7 +100,7 @@ func Bytes(n int) string {
 
 func creds() map[string]any {
 	return map[string]any{"auth_key": Bytes(32), "salt": Bytes(16),
-		"key": map[string]string{"box": Bytes(32), "sign": Bytes(32), "locked": Bytes(136)}}
+		"key": map[string]string{"box": Bytes(1216), "sign": Bytes(32), "locked": Bytes(136), "recovery_locked": Bytes(136)}}
 }
 
 var device = map[string]string{"platform": "macos", "name": "test"}

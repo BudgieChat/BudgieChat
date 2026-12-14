@@ -1,9 +1,9 @@
 package user
 
 import (
-	"crypto/ecdh"
 	"crypto/ed25519"
 	"crypto/hmac"
+	"crypto/hpke"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -25,6 +25,9 @@ import (
 var kdf = map[string]any{"alg": "argon2id13", "ops": 3, "mem": 64 << 20}
 
 const saltLen, keyLen = 16, 32
+
+// boxLen is an X-Wing public key (ML-KEM-768 + X25519); its secret is a 32 byte seed
+const boxLen = 1216
 
 // sealed secret keys: a nonce, both keys and a tag fit well under this
 const maxLocked = 512
@@ -50,10 +53,10 @@ func derive(password string, salt []byte) (authKey, dmKey []byte) {
 }
 
 // Credentials makes what a client sends for a new password: auth_key, a salt
-// and a new key pair whose secret keys dm_key seals, like the web client's
-// credentials(). install.sh's terminal setup has no browser, so the binary
-// does it: chat credentials.
-func Credentials(password string) creds {
+// and a new key pair whose secret keys dm_key and a new recovery code seal,
+// like the web client's credentials(). It returns the code to show too.
+// install.sh's terminal setup has no browser, so the binary does it: chat credentials.
+func Credentials(password string) (creds, string) {
 	random := func(n int) []byte {
 		b := make([]byte, n)
 		rand.Read(b)
@@ -61,14 +64,56 @@ func Credentials(password string) creds {
 	}
 	salt := random(saltLen)
 	authKey, dmKey := derive(password, salt)
-	box, _ := ecdh.X25519().GenerateKey(rand.Reader)
+	// the seed is the secret key, as in libsodium's crypto_kem_xwing_seed_keypair
+	seed := random(32)
+	box, err := hpke.MLKEM768X25519().NewPrivateKey(seed)
+	if err != nil {
+		panic(err)
+	}
 	signPub, signKey, _ := ed25519.GenerateKey(rand.Reader)
 	aead, _ := chacha20poly1305.NewX(dmKey)
 	nonce := random(aead.NonceSize())
-	locked := aead.Seal(nonce, nonce, append(box.Bytes(), signKey...), []byte("budgie key v1"))
+	secret := append(seed, signKey...)
+	locked := aead.Seal(nonce, nonce, secret, []byte("budgie key v1"))
+	raw := random(16)
+	raec, _ := chacha20poly1305.NewX(RecoveryKey(raw))
+	rnonce := random(raec.NonceSize())
 	enc := base64.StdEncoding.EncodeToString
 	return creds{AuthKey: enc(authKey), Salt: enc(salt),
-		Key: newKey{Box: enc(box.PublicKey().Bytes()), Sign: enc(signPub), Locked: enc(locked)}}
+		Key: newKey{Box: enc(box.PublicKey().Bytes()), Sign: enc(signPub), Locked: enc(locked),
+			RecoveryLocked: enc(raec.Seal(rnonce, rnonce, secret, []byte("budgie key v1")))}}, RecoveryCode(raw)
+}
+
+// crockford is Crockford's base32 alphabet.
+const crockford = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+// RecoveryCode writes 16 random bytes as 26 characters of Crockford base32
+// (the last 2 bits zero) in groups of 4.
+func RecoveryCode(raw []byte) string {
+	var out []byte
+	var acc, bits uint
+	for _, b := range raw {
+		acc, bits = acc<<8|uint(b), bits+8
+		for bits >= 5 {
+			bits -= 5
+			out = append(out, crockford[acc>>bits&31])
+		}
+	}
+	out = append(out, crockford[acc<<(5-bits)&31])
+	var groups []string
+	for i := 0; i < len(out); i += 4 {
+		groups = append(groups, string(out[i:min(i+4, len(out))]))
+	}
+	return strings.Join(groups, "-")
+}
+
+// RecoveryKey is the key a recovery code seals the secret keys with: BLAKE2b
+// of "budgie recovery v1" keyed with the code's 16 bytes. The code is random,
+// so it needs no argon2.
+func RecoveryKey(raw []byte) []byte {
+	h, _ := blake2b.New256(raw)
+	h.Write([]byte("budgie recovery v1"))
+	return h.Sum(nil)
 }
 
 func newCred(salt, authKey []byte) string {
@@ -109,9 +154,10 @@ func b64(s string, n int) ([]byte, bool) {
 
 // newKey is a key pair a client made: public keys and the sealed secret keys.
 type newKey struct {
-	Box    string `json:"box"`
-	Sign   string `json:"sign"`
-	Locked string `json:"locked"`
+	Box            string `json:"box"`
+	Sign           string `json:"sign"`
+	Locked         string `json:"locked"`
+	RecoveryLocked string `json:"recovery_locked"` // the same secret keys, sealed by the recovery code
 }
 
 // creds is what a client sends when it sets a password.
@@ -124,16 +170,17 @@ type creds struct {
 func (c creds) check() string {
 	_, a := b64(c.AuthKey, keyLen)
 	_, s := b64(c.Salt, saltLen)
-	_, box := b64(c.Key.Box, keyLen)
+	_, box := b64(c.Key.Box, boxLen)
 	_, sign := b64(c.Key.Sign, keyLen)
 	_, locked := b64(c.Key.Locked, -1)
+	_, recovery := b64(c.Key.RecoveryLocked, -1)
 	switch {
 	case !a:
 		return "auth_key must be 32 bytes, base64"
 	case !s:
 		return "salt must be 16 bytes, base64"
-	case !box || !sign || !locked:
-		return "key must have box and sign of 32 bytes and locked, base64"
+	case !box || !sign || !locked || !recovery:
+		return "key must have a 1216 byte box, a 32 byte sign, locked and recovery_locked, base64"
 	}
 	return ""
 }

@@ -237,7 +237,6 @@ func TestMigrateRebuild(t *testing.T) {
 			reset_hash BLOB,
 			reset_until TIMESTAMP,
 			reset_by INTEGER REFERENCES users,
-			pins TEXT,
 			bot BOOLEAN NOT NULL DEFAULT 0,
 			dnd_since TIMESTAMP,
 			nick TEXT,

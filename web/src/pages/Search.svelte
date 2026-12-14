@@ -8,6 +8,7 @@
   import { api, errorText, type Message } from '../lib/api'
   import { channelPath } from '../lib/route'
   import { navigate, router } from '../lib/router.svelte'
+  import { searchable } from '../lib/e2e.svelte'
   import { app, channelTitle, nameOf } from '../lib/state.svelte'
 
   // Searches the channels I am in, newest first, 50 a page.
@@ -15,6 +16,8 @@
   let searched = $state('')
   let results = $state<Message[]>([])
   let hasMore = $state(false)
+  // checked on every draw: a channel can turn out to be an encrypted dm later
+  const shown = $derived(results.filter(searchable))
   let busy = $state(false)
   let error = $state('')
 
@@ -77,11 +80,11 @@
     </form>
     {#if error}<Problem text={error} />{/if}
 
-    {#if searched && !busy && !results.length && !error}
+    {#if searched && !busy && !shown.length && !hasMore && !error}
       <p class="py-4 text-center text-ink-2">No messages found.</p>
     {/if}
     <ul class="flex flex-col gap-2.5">
-      {#each results as m (m.id)}
+      {#each shown as m (m.id)}
         <li>
           <a
             href={channelPath(m.channel_id, m.parent_id)}

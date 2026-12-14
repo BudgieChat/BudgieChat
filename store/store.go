@@ -87,8 +87,9 @@ type UserStore interface {
 	// SetReset gives the user a reset token that works until then; a new one replaces
 	// the old. by is the admin who made it, 0 for the server's shell.
 	SetReset(ctx context.Context, ws, id int64, tokenHash []byte, until time.Time, by int64) error
-	// ResetValid says whether UseReset would take the token now, without writing.
-	ResetValid(ctx context.Context, tokenHash []byte, now time.Time) (bool, error)
+	// ResetUser is the user UseReset would take the token of now, without
+	// writing; ErrNotFound for none.
+	ResetUser(ctx context.Context, tokenHash []byte, now time.Time) (int64, error)
 	// UseReset takes the reset token of an active user, once. ErrNotFound when it is
 	// used, expired or unknown, or the admin who made it is no longer an active admin.
 	UseReset(ctx context.Context, tokenHash []byte, now time.Time) (id, ws int64, err error)
@@ -106,53 +107,25 @@ type UserStore interface {
 	// Bot is the workspace's budgie user, made the first time. It cannot log in
 	// and CountActive does not count it, so no one can add it to a channel or dm.
 	Bot(ctx context.Context, ws int64) (model.User, error)
-	// Pins is the user's sealed pins, "" for none.
-	Pins(ctx context.Context, id int64) (string, error)
-	SetPins(ctx context.Context, id int64, pins string) error
 }
 
-// KeyStore keeps users' key pairs. Rows are never deleted: old messages need old keys.
+// KeyStore keeps users' key pairs. Rows are never deleted: devices keep old
+// keys to read old messages.
 type KeyStore interface {
-	// Add stores a new key pair of the user; the id it returns is the kid.
-	Add(ctx context.Context, userID int64, box, sign, locked string) (int64, error)
-	// List is the user's keys, oldest first.
-	List(ctx context.Context, userID int64) ([]model.Key, error)
-	// Relock sets locked for the given kids of the user and clears it for the rest:
-	// a new password opens only what was sealed again with it.
-	Relock(ctx context.Context, userID int64, locked map[int64]string) error
-	// Current is the newest kid of each active user that has a key: messages are
-	// not sealed to a deactivated account, which could read them once back.
-	Current(ctx context.Context, userIDs []int64) (map[int64]int64, error)
-	// Lock sets locked of a kid of the user that has none: a device that still
-	// holds a key after a reset seals it with the new password. ErrNotFound otherwise.
-	Lock(ctx context.Context, userID, kid int64, locked string) error
-
-	// RequestKeys opens the user's request in a dm for kid, or moves it to kid.
-	// One closed for the same kid opens again only with again, so a login does
-	// not ask twice. It says whether a request opened.
-	RequestKeys(ctx context.Context, channelID, userID, kid int64, again bool) (bool, error)
-	// KeyRequest is the kid of the user's open request in the dm; ErrNotFound for none.
-	KeyRequest(ctx context.Context, channelID, userID int64) (int64, error)
-	// KeyRequests are the open requests in the user's dms, the user's own too,
-	// but not ones the user dismissed.
-	KeyRequests(ctx context.Context, userID int64) ([]model.KeyRequest, error)
-	// CloseKeyRequest ends the user's request in the dm; none is fine.
-	CloseKeyRequest(ctx context.Context, channelID, userID int64) error
-	// DismissKeyRequest hides the user's open request in the dm from member.
-	// Once every other active member did, it closes, and closed says so. None is fine.
-	DismissKeyRequest(ctx context.Context, channelID, userID, member int64) (closed bool, err error)
-	// Held is the dm's encrypted messages, with their keys, that holder has a
-	// key of and user has none at kid from the sender or from holder, after
-	// message id after, oldest first. Only messages the sender sealed to user:
-	// one sent while user was off does not come back this way. Whole messages: the holder's client checks
-	// each signature before it gives a key away.
-	Held(ctx context.Context, channelID, holder, user, kid, after int64, limit int) ([]model.Message, error)
-	// AddMessageKeys adds user's keys at kid that givenBy gave back, by message
-	// id, for the dm's encrypted messages the sender sealed to user; others and
-	// ones givenBy already gave are skipped. It returns how many were added.
-	AddMessageKeys(ctx context.Context, channelID, userID, kid, givenBy int64, keys map[int64]string) (int, error)
-	// Gave says whether giver gave back any key of user at kid in the dm.
-	Gave(ctx context.Context, channelID, giver, user, kid int64) (bool, error)
+	// Add stores a new key pair of the user with both of its locks. The older
+	// keys lose theirs: nothing should open them from the server any more.
+	Add(ctx context.Context, userID int64, box, sign, locked, recoveryLocked string) error
+	// Last is the user's current key pair, the newest, with its locks; ErrNotFound for none.
+	Last(ctx context.Context, userID int64) (model.Key, error)
+	// Relock seals the current key with a new password and clears locked of the
+	// older ones, which the new password does not open. ErrConflict when kid is not current.
+	Relock(ctx context.Context, userID int64, kid, locked string) error
+	// SetRecovery puts a new recovery lock on the current key. ErrConflict when kid is not current.
+	SetRecovery(ctx context.Context, userID int64, kid, recoveryLocked string) error
+	// Current is the current key of each active user of userIDs, nil for one
+	// with no key: messages are not sealed to a deactivated account, which could
+	// read them once back.
+	Current(ctx context.Context, userIDs []int64) (map[int64]*model.Key, error)
 }
 
 type SessionStore interface {
@@ -272,9 +245,8 @@ type MessageStore interface {
 	RecordChange(ctx context.Context, ws, channelID int64, ids ...int64) (int64, error)
 	// Edit is ErrNotFound for a deleted message.
 	Edit(ctx context.Context, id int64, body string) (model.Message, error)
-	// SetE2E makes a message encrypted: its envelope and every member's copy of
-	// its key, which replace the ones it had. Its dm stays encrypted from now on.
-	SetE2E(ctx context.Context, id int64, env string, keys []model.MessageKey) error
+	// SetE2E makes a message encrypted. Its dm stays encrypted from now on.
+	SetE2E(ctx context.Context, id int64, env string) error
 	// Delete empties the message and drops its mentions, reactions and pin. Its push
 	// jobs move to the message before it when they counted more, else they go.
 	// It returns false when it was already deleted.

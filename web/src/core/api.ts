@@ -8,7 +8,6 @@ import type {
   Invite,
   InviteCreated,
   KeyRecord,
-  KeyRequestInfo,
   Kdf,
   License,
   LoginResult,
@@ -17,7 +16,6 @@ import type {
   MessageInfo,
   MessagePage,
   PublicChannel,
-  PublicKey,
   PasswordFields,
   PushStatus,
   Reminder,
@@ -210,6 +208,9 @@ export class Api {
       ...b,
       device: this.device,
     })
+  // the key of a reset link, for the recovery code; it does not use the link
+  resetKey = (token: string) =>
+    this.request<{ key: KeyRecord | null }>('GET', `/reset/${enc(token)}`)
   reset = (token: string, b: PasswordFields) =>
     this.request<LoginResult>('POST', `/reset/${enc(token)}`, { ...b, device: this.device })
   logout = () => this.request('POST', '/logout')
@@ -235,22 +236,22 @@ export class Api {
     this.upload<Me>('PUT', '/me/avatar', file)
   deleteAvatar = () => this.request<Me>('DELETE', '/me/avatar')
   myKeys = (auth_key: string) =>
-    this.request<{ keys: KeyRecord[] }>('POST', '/me/keys', { auth_key })
-  lockKey = (kid: string, auth_key: string, locked: string) =>
-    this.request('PUT', `/me/keys/${enc(kid)}`, { auth_key, locked })
+    this.request<{ key: KeyRecord | null; has_recovery: boolean }>('POST', '/me/keys', {
+      auth_key,
+    })
+  setRecovery = (b: { auth_key: string; kid: string; recovery_locked: string }) =>
+    this.request('PUT', '/me/recovery', b)
   changePassword = (b: {
     old_auth_key: string
     auth_key: string
     salt: string
-    locked: Record<string, string>
+    kid: string
+    locked: string
   }) => this.request('POST', '/me/password', b)
-  pins = () => this.request<{ pins: string | null }>('GET', '/me/pins')
-  putPins = (pins: string) => this.request('PUT', '/me/pins', { pins })
 
   // --- users ---
 
   users = () => this.request<{ users: User[] }>('GET', '/users')
-  userKeys = (id: string) => this.request<{ keys: PublicKey[] }>('GET', `/users/${enc(id)}/keys`)
   resetLink = (id: string) => this.request<ResetLink>('POST', `/users/${enc(id)}/reset-link`)
   deactivate = (id: string) => this.request('POST', `/users/${enc(id)}/deactivate`)
 
@@ -332,20 +333,4 @@ export class Api {
   testStorage = () => this.request('POST', '/admin/storage/test')
   putLicense = (license: string) =>
     this.request<{ license: License | null }>('PUT', '/admin/license', { license })
-
-  // --- getting old messages back after a lost password ---
-
-  askKeys = (dmId: string, kid: string, again = false) =>
-    this.request('POST', `/dms/${enc(dmId)}/key-requests`, { kid, again })
-  keyRequests = () => this.request<{ requests: KeyRequestInfo[] }>('GET', '/key-requests')
-  missingKeys = (
-    dmId: string,
-    o: { user_id: string; kid: string; after?: string; limit?: number },
-  ) => this.request<MessagePage>('GET', `/dms/${enc(dmId)}/missing-keys${query(o)}`)
-  giveKeys = (
-    dmId: string,
-    b: { user_id: string; kid: string; keys: { message_id: string; enc: string }[] },
-  ) => this.request<{ added: number }>('POST', `/dms/${enc(dmId)}/message-keys`, b)
-  endKeyRequest = (dmId: string, userId: string) =>
-    this.request('DELETE', `/dms/${enc(dmId)}/key-requests/${enc(userId)}`)
 }

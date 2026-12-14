@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
+	"unicode/utf8"
 )
 
 // hookFormat turns one webhook request into a message body. "" means the
@@ -14,7 +16,8 @@ import (
 type hookFormat func(h http.Header, body []byte) (string, error)
 
 // hookFormats is keyed by the last part of /hooks/{token}/{kind}.
-var hookFormats = map[string]hookFormat{"": slackHook, "slack": slackHook, "github": githubHook, "gitlab": gitlabHook, "sentry": sentryHook}
+var hookFormats = map[string]hookFormat{"": slackHook, "slack": slackHook, "github": githubHook, "gitlab": gitlabHook,
+	"sentry": sentryHook, "standard": standardHook}
 
 // mentionForm matches the stored mentions with any < > around them, so the
 // replacement cannot leave a new <@1> behind, as <<@1>> would.
@@ -543,4 +546,65 @@ func sentryHook(h http.Header, body []byte) (string, error) {
 		return need("Error: "+link(d.Error.Title, d.Error.WebURL), d.Error.Title), nil
 	}
 	return "", nil
+}
+
+// Standard Webhooks
+
+// standardHook is a {type, timestamp, data} payload: the type in bold, then the
+// plain fields of data, or of the top level when data is not there.
+// ponytail: fields go in key order and nested ones are left out; a per-type
+// formatter when a sender is worth it
+func standardHook(_ http.Header, body []byte) (string, error) {
+	var p map[string]json.RawMessage
+	if err := json.Unmarshal(body, &p); err != nil {
+		return "", errors.New("body is not a json object")
+	}
+	var typ string
+	if json.Unmarshal(p["type"], &typ) != nil || strings.TrimSpace(typ) == "" {
+		return "", errors.New("no type")
+	}
+	fields := p
+	if raw, ok := p["data"]; ok {
+		fields = nil
+		json.Unmarshal(raw, &fields) // data that is no object has no fields to show
+	} else {
+		delete(fields, "type")
+		delete(fields, "timestamp")
+	}
+	lines := []string{"**" + esc(typ) + "**"}
+	keys := make([]string, 0, len(fields))
+	for k := range fields {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		var v any
+		if json.Unmarshal(fields[k], &v) != nil {
+			continue
+		}
+		var s string
+		switch v := v.(type) {
+		case string:
+			s = v
+		case float64, bool:
+			s = string(fields[k])
+		default:
+			continue // objects, arrays and null
+		}
+		if s = strings.TrimSpace(s); s == "" {
+			continue
+		}
+		if utf8.RuneCountInString(s) > 100 {
+			s = string([]rune(s)[:100]) + "…"
+		}
+		val := esc(s)
+		if isHTTP(s) {
+			val = link("", s)
+		}
+		lines = append(lines, "- "+esc(k)+": "+val)
+		if len(lines) == 11 {
+			break
+		}
+	}
+	return strings.Join(lines, "\n"), nil
 }

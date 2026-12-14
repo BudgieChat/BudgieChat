@@ -4,9 +4,12 @@ package model
 
 import (
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"time"
+
+	"golang.org/x/crypto/blake2b"
 )
 
 // User is what clients see.
@@ -81,13 +84,32 @@ func RelayUID(secret string) string {
 	return hex.EncodeToString(sum[:16])
 }
 
-// Key is one of a user's key pairs, base64. ID is the kid.
+// Key is one of a user's key pairs, base64. Kid is its fingerprint (KeyID);
+// ID is only the row.
 type Key struct {
-	ID        int64     `json:"kid,string"`
-	Box       string    `json:"box"`    // X25519 public key
-	Sign      string    `json:"sign"`   // Ed25519 public key
-	Locked    *string   `json:"locked"` // both secret keys, sealed with the key the password gives
-	CreatedAt time.Time `json:"created_at"`
+	ID             int64     `json:"-"`
+	Kid            string    `json:"kid"`
+	Box            string    `json:"box"`             // X-Wing public key
+	Sign           string    `json:"sign"`            // Ed25519 public key
+	Locked         *string   `json:"locked"`          // both secret keys, sealed with the key the password gives
+	RecoveryLocked *string   `json:"recovery_locked"` // the same, sealed with the recovery code; null for none
+	CreatedAt      time.Time `json:"created_at"`
+}
+
+// KeyID is the kid of a key pair: 16 bytes of BLAKE2b over "budgie kid v6",
+// box and sign, in lower case hex. The same kid is always the same key; ""
+// for base64 that does not decode.
+func KeyID(box, sign string) string {
+	b, err1 := base64.StdEncoding.DecodeString(box)
+	s, err2 := base64.StdEncoding.DecodeString(sign)
+	if err1 != nil || err2 != nil {
+		return ""
+	}
+	h, _ := blake2b.New(16, nil)
+	h.Write([]byte("budgie kid v6"))
+	h.Write(b)
+	h.Write(s)
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // Invite is a link that is not used yet.
@@ -159,16 +181,20 @@ type Webhook struct {
 
 // Message is what clients get.
 type Message struct {
-	ID        int64      `json:"id,string"`
-	ChannelID int64      `json:"channel_id,string"`
-	UserID    int64      `json:"user_id,string"`
-	ParentID  *int64     `json:"parent_id,string"` // thread root, null for top level messages
-	Seq       *int64     `json:"seq"`              // null for thread replies
-	ClientID  string     `json:"client_id"`
-	Body      string     `json:"body"` // raw markdown, empty when deleted
-	EditedAt  *time.Time `json:"edited_at"`
-	Deleted   bool       `json:"deleted"`
-	CreatedAt time.Time  `json:"created_at"`
+	ID        int64  `json:"id,string"`
+	ChannelID int64  `json:"channel_id,string"`
+	UserID    int64  `json:"user_id,string"`
+	ParentID  *int64 `json:"parent_id,string"` // thread root, null for top level messages
+	// who wrote the root and its client_id, for a reply: an encrypted reply signs them, so a
+	// client sees when the server shows it under another root
+	ParentUserID   *int64     `json:"parent_user_id,omitempty,string"`
+	ParentClientID string     `json:"parent_client_id,omitempty"`
+	Seq            *int64     `json:"seq"` // null for thread replies
+	ClientID       string     `json:"client_id"`
+	Body           string     `json:"body"` // raw markdown, empty when deleted
+	EditedAt       *time.Time `json:"edited_at"`
+	Deleted        bool       `json:"deleted"`
+	CreatedAt      time.Time  `json:"created_at"`
 
 	// thread meta lives in the threads table; a reply does not touch its root row
 	ReplyCount  int        `json:"reply_count"`
@@ -200,23 +226,6 @@ type CallLine struct {
 	Seconds *int   `json:"seconds,omitempty"` // ended only
 	People  *int   `json:"people,omitempty"`  // ended only: how many different people joined
 	Missed  bool   `json:"missed,omitempty"`  // ended only: a dm of two that only the caller joined
-}
-
-// MessageKey is one member's copy of a message's key, sealed to their box key kid.
-type MessageKey struct {
-	MessageID int64  `json:"message_id,string"`
-	UserID    int64  `json:"-"`
-	Kid       int64  `json:"kid,string"`
-	Enc       string `json:"enc"` // base64
-}
-
-// KeyRequest asks the members of a dm to seal its old message keys to the
-// requester's new kid, after a reset lost the old ones.
-type KeyRequest struct {
-	ChannelID int64     `json:"channel_id,string"`
-	UserID    int64     `json:"user_id,string"`
-	Kid       int64     `json:"kid,string"`
-	CreatedAt time.Time `json:"created_at"`
 }
 
 // Change is one message of a sync page with its last rev.

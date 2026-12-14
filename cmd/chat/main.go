@@ -88,7 +88,10 @@ func command(ctx context.Context, in io.Reader, out io.Writer, args []string) er
 		if msg := passwordProblem(password); msg != "" {
 			return errors.New(msg)
 		}
-		return json.NewEncoder(out).Encode(user.Credentials(password))
+		c, code := user.Credentials(password)
+		// the code goes to stderr, so the json on stdout stays the request body
+		fmt.Fprintln(os.Stderr, code)
+		return json.NewEncoder(out).Encode(c)
 	}
 	return errors.New("usage: chat reset-link <email>, chat credentials < password, chat move-files s3|disk, chat upgrade or chat version")
 }

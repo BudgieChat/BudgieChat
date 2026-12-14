@@ -127,7 +127,7 @@ func (h *Handler) Send(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	m, rev, _, err := h.send(r.Context(), s, channelID, rootID, clientID, req.Body, fileIDs, env, httpx.HTTPS(r), req.Urgent)
+	m, rev, _, err := h.send(r.Context(), s, channelID, rootID, clientID, req.Body, fileIDs, env, req.Urgent)
 	if !booked.IsZero() && (err != nil || rev == 0) {
 		h.urgent.undo(s.UserID, channelID, booked)
 	}

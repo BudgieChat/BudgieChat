@@ -2,16 +2,19 @@ package server
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"hash/fnv"
 	"io"
 	"log/slog"
 	"mime"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strconv"
@@ -30,11 +33,12 @@ import (
 
 // webhooks are the admin api of incoming webhooks and /hooks/{token}, where they post.
 type webhooks struct {
-	db    store.Store
-	hub   *realtime.Hub
-	msgs  *message.Handler
-	limit *writeLimit
-	seen  *deliveries
+	db     store.Store
+	hub    *realtime.Hub
+	msgs   *message.Handler
+	limit  *writeLimit
+	badSig *writeLimit
+	seen   *deliveries
 }
 
 // deliveries remembers the delivery ids of the last day, so a retry or a
@@ -257,6 +261,12 @@ func hookInvalid(channel int64, name, secret string) string {
 		return "name has characters that cannot be seen"
 	case utf8.RuneCountInString(secret) > 256:
 		return "secret must be at most 256 characters"
+	case secret != "" && !strings.HasPrefix(secret, "whsec_") && !hasPublicKey(secret) && utf8.RuneCountInString(secret) < 16:
+		// a short one could be guessed
+		return "secret must be at least 16 characters"
+	}
+	if _, keys := publicKeys(secret); hasPublicKey(secret) && keys == nil {
+		return "public keys go in the secret as the endpoint id, then each whpk_ key, with spaces between"
 	}
 	return ""
 }
@@ -343,15 +353,22 @@ func hookSigned(kind string, secret *string, h http.Header, body []byte) bool {
 	if secret == nil {
 		return true
 	}
+	// a public key is no secret: anyone could use it as an hmac key or a token
+	if hasPublicKey(*secret) && kind != "standard" {
+		return false
+	}
 	mac := hmac.New(sha256.New, []byte(*secret))
 	mac.Write(body)
 	sum := hex.EncodeToString(mac.Sum(nil))
 	switch kind {
 	case "github":
 		return hmac.Equal([]byte(h.Get("X-Hub-Signature-256")), []byte("sha256="+sum))
+	case "standard":
+		return standardSigned(*secret, h, body, time.Now())
 	case "gitlab":
-		// a signing token signs; a secret token comes back as it is
-		if h.Get("Webhook-Signature") != "" {
+		// a signing token (whsec_) signs; a secret token comes back as it is. GitLab may
+		// send both on one hook, so the saved secret picks which one counts
+		if strings.HasPrefix(*secret, "whsec_") {
 			return standardSigned(*secret, h, body, time.Now())
 		}
 		return subtle.ConstantTimeCompare([]byte(h.Get("X-Gitlab-Token")), []byte(*secret)) == 1
@@ -361,15 +378,42 @@ func hookSigned(kind string, secret *string, h http.Header, body []byte) bool {
 	return false
 }
 
-// standardSigned checks a Standard Webhooks signature: the hmac of id.timestamp.body,
-// keyed with the base64 after whsec_, against any of the space separated v1,<base64>.
-// A timestamp over 5 minutes off is turned away (the spec's advice); inside that,
+func hasPublicKey(secret string) bool { return strings.Contains(secret, "whpk_") }
+
+// publicKeys reads a v2a secret, "<endpoint id> whpk_<base64>...": several keys
+// while the sender rotates them. No keys when any part is wrong.
+func publicKeys(secret string) (endpoint string, keys []ed25519.PublicKey) {
+	parts := strings.Fields(secret)
+	if len(parts) < 2 || hasPublicKey(parts[0]) || strings.Contains(parts[0], ".") {
+		return "", nil
+	}
+	for _, p := range parts[1:] {
+		b64, ok := strings.CutPrefix(p, "whpk_")
+		key, err := base64.StdEncoding.DecodeString(b64)
+		if !ok || err != nil || len(key) != ed25519.PublicKeySize {
+			return "", nil
+		}
+		keys = append(keys, key)
+	}
+	return parts[0], keys
+}
+
+// standardSigned checks a Standard Webhooks signature, any of the space separated
+// ones in the header. v1 is the hmac of id.timestamp.body, keyed with the base64
+// after whsec_; a secret with public keys takes v2a only.
+// A timestamp over 5 minutes off is turned away (the libraries' limit); inside that,
 // deliveries drop repeats of the id, which is signed too.
 func standardSigned(secret string, h http.Header, body []byte, now time.Time) bool {
-	key, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(secret, "whsec_"))
 	id, at := h.Get("Webhook-Id"), h.Get("Webhook-Timestamp")
-	ts, terr := strconv.ParseInt(at, 10, 64)
-	if err != nil || len(key) == 0 || id == "" || terr != nil || now.Sub(time.Unix(ts, 0)).Abs() > 5*time.Minute {
+	ts, err := strconv.ParseInt(at, 10, 64)
+	if err != nil || id == "" || now.Sub(time.Unix(ts, 0)).Abs() > 5*time.Minute {
+		return false
+	}
+	if hasPublicKey(secret) {
+		return publicKeySigned(secret, id, at, h, body)
+	}
+	key, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(secret, "whsec_"))
+	if err != nil || len(key) == 0 {
 		return false
 	}
 	mac := hmac.New(sha256.New, key)
@@ -384,6 +428,28 @@ func standardSigned(secret string, h http.Header, body []byte, now time.Time) bo
 	return false
 }
 
+// publicKeySigned checks v2a: ed25519 over the sha-256 of endpoint.id.timestamp.body.
+// The endpoint id comes from the secret, never from the request, so a delivery
+// signed for someone else's endpoint does not pass.
+func publicKeySigned(secret, id, at string, h http.Header, body []byte) bool {
+	endpoint, keys := publicKeys(secret)
+	sum := sha256.New()
+	sum.Write([]byte(endpoint + "." + id + "." + at + "."))
+	sum.Write(body)
+	digest := sum.Sum(nil)
+	for _, s := range strings.Fields(h.Get("Webhook-Signature")) {
+		b64, ok := strings.CutPrefix(s, "v2a,")
+		sig, err := base64.StdEncoding.DecodeString(b64)
+		if !ok || err != nil {
+			continue
+		}
+		if slices.ContainsFunc(keys, func(k ed25519.PublicKey) bool { return ed25519.Verify(k, digest, sig) }) {
+			return true
+		}
+	}
+	return false
+}
+
 func plainText(w http.ResponseWriter, s string) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Write([]byte(s))
@@ -391,7 +457,22 @@ func plainText(w http.ResponseWriter, s string) {
 
 // receive is POST /hooks/{token} and /hooks/{token}/{kind}. No session: the
 // token is the key. A full bucket turns the request away before the body is
-// read; only a signed request uses a token, so bad ones cannot drain it.
+// read; only a signed request uses a token, so bad ones cannot drain it. Bad
+// signatures use a small bucket per webhook and address, so the secret cannot be
+// guessed at speed and one sender's bad posts do not stop the others.
+// badSigKey is the bad signature bucket of one webhook and one client address.
+// An ipv6 client counts by its /64: one host often holds the whole block.
+// ponytail: buckets stay until restart; evict idle ones if many addresses come
+func badSigKey(hook int64, r *http.Request) int64 {
+	ip, _ := httpx.ClientIP(r)
+	if a, err := netip.ParseAddr(ip); err == nil && a.Is6() {
+		ip = netip.PrefixFrom(a, 64).Masked().String()
+	}
+	h := fnv.New64a()
+	h.Write([]byte(strconv.FormatInt(hook, 10) + " " + ip))
+	return int64(h.Sum64())
+}
+
 func (wh *webhooks) receive(w http.ResponseWriter, r *http.Request) {
 	ctx, kind := r.Context(), r.PathValue("kind")
 	if _, ok := hookFormats[kind]; !ok {
@@ -407,7 +488,14 @@ func (wh *webhooks) receive(w http.ResponseWriter, r *http.Request) {
 		httpx.Internal(w, r, err) // logs the route, never the path with the token
 		return
 	}
-	if wait := wh.limit.wait(hook.WorkspaceID, hook.ID); wait > 0 {
+	bad := badSigKey(hook.ID, r)
+	wait := wh.limit.wait(hook.WorkspaceID, hook.ID)
+	// the bad signature token is spent up front, so posts sent at once cannot all
+	// pass the gate; a good signature gives it back
+	if wait == 0 {
+		wait = wh.badSig.take(hook.WorkspaceID, bad)
+	}
+	if wait > 0 {
 		tooMany(w, wait)
 		return
 	}
@@ -427,18 +515,28 @@ func (wh *webhooks) receive(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusUnauthorized, "bad_signature", "the signature does not match the webhook's secret")
 		return
 	}
-	if wait := wh.limit.take(hook.WorkspaceID, hook.ID); wait > 0 {
-		tooMany(w, wait)
-		return
-	}
+	wh.badSig.give(hook.WorkspaceID, bad)
 	// 200, not an error: the sender did nothing wrong and must not retry
-	delivery := ""
-	if id := deliveryID(kind, r.Header); id != "" {
-		delivery = id
-		if !wh.seen.first(hook.ID, id) {
+	delivery := deliveryID(kind, r.Header)
+	// github and sentry sign the body alone: a replay with a fresh id or timestamp
+	// header is still the same body
+	if hook.Secret != nil && (kind == "github" || kind == "sentry") {
+		sum := sha256.Sum256(body)
+		delivery = "body " + hex.EncodeToString(sum[:])
+	}
+	if delivery != "" {
+		if !wh.seen.first(hook.ID, delivery) {
 			plainText(w, "duplicate")
 			return
 		}
+	}
+	// a duplicate costs no token; a turned away delivery is forgotten so its retry posts
+	if wait := wh.limit.take(hook.WorkspaceID, hook.ID); wait > 0 {
+		if delivery != "" {
+			wh.seen.forget(hook.ID, delivery)
+		}
+		tooMany(w, wait)
+		return
 	}
 	if mt, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); mt == "application/x-www-form-urlencoded" {
 		// curl -d sends raw json as a form, so without a payload the body is the json

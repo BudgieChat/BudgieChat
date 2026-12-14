@@ -5,26 +5,31 @@
   import PageHeader from '../components/PageHeader.svelte'
   import Problem from '../components/Problem.svelte'
   import { errorText, type NotifyLevel } from '../lib/api'
-  import { client } from '../lib/client.svelte'
-  import { changed, e2e, myKey, securityCode, trust } from '../lib/e2e.svelte'
+  import { client, s } from '../lib/client.svelte'
+  import { memberIds } from '@budgiechat/core'
+  import { isVerified, myKey, securityCode, verifyCode } from '../lib/e2e.svelte'
   import { navigate } from '../lib/router.svelte'
   import { activeUsers, app, channelTitle, loadMembers, members, nameOf } from '../lib/state.svelte'
 
   let { id }: { id: string } = $props()
 
   const ch = $derived(app.channels[id])
+  const kept = $derived(Object.hasOwn(s().e2e.dms, id))
   const list = $derived(
-    (ch?.kind === 'dm' ? ch.member_ids : members.get(id))
+    // a dm's people as this device keeps them, not as the server lists them
+    (ch?.kind === 'dm' || kept ? memberIds(s(), ch) : members.get(id))
       ?.slice()
       .sort((a, b) => nameOf(a).localeCompare(nameOf(b))),
   )
   // the other people of a dm whose codes can be compared
   const coded = $derived(
     ch?.kind === 'dm' && myKey()
-      ? (ch.member_ids ?? []).filter((u) => u !== app.me?.id && app.users[u]?.key)
+      ? memberIds(s(), ch).filter((u) => u !== app.me?.id && app.users[u]?.key)
       : [],
   )
-  const verified = (uid: string) => !!e2e.pins[uid]?.verified && !changed(ch).includes(uid)
+  // the codes are worked out again only when a key or a check changes
+  const keysNow = $derived(JSON.stringify([s().e2e.pins, s().e2e.pending, myKey()?.kid]))
+  const codeOf = (uid: string) => (void keysNow, securityCode(uid))
   const addable = $derived(activeUsers().filter((u) => !list?.includes(u.id)))
   let adding = $state('')
   // what failed shows in the section it belongs to
@@ -159,25 +164,25 @@
             <p class="text-sm text-ink-2">
               Messages here are encrypted. Compare the code with the other person, side by side or
               on a call: when it is the same on both screens, nobody in between can read along. A
-              new password keeps it; it changes when someone loses theirs and gets a reset link.
+              new password keeps it; it changes when someone resets without their recovery code.
             </p>
           </div>
           {#each coded as uid (uid)}
             <div class="flex flex-col gap-2">
               <span class="flex items-center gap-2 font-semibold">
                 {nameOf(uid)}
-                {#if verified(uid)}<span class="chip bg-new-bg text-new-ink">Verified</span>{/if}
+                {#if isVerified(uid)}<span class="chip bg-new-bg text-new-ink">Verified</span>{/if}
               </span>
-              {#await securityCode(uid) then shown}
+              {#await codeOf(uid) then shown}
                 {#if shown}
                   <code class="grid w-fit grid-cols-4 gap-x-4 gap-y-1 font-mono text-[15px]">
                     {#each shown.code as group, i (i)}<span>{group}</span>{/each}
                   </code>
-                  {#if !verified(uid)}
-                    <!-- pins the key of the code on screen, not whatever the server says now -->
+                  {#if !isVerified(uid)}
+                    <!-- the keys of the code on screen: if either changed since, it says so -->
                     <button
                       class="btn self-start"
-                      onclick={() => run('codes', () => trust(uid, true, shown.key))}
+                      onclick={() => run('codes', async () => verifyCode(uid, shown))}
                     >
                       It is the same: mark as verified
                     </button>

@@ -18,11 +18,49 @@ func clientID() string {
 
 func send(t *testing.T, srv *httptest.Server, token, channel, body string) map[string]any {
 	t.Helper()
-	code, out := call(t, srv, "POST", "/api/channels/"+channel+"/messages", token, map[string]any{"client_id": clientID(), "body": body})
+	msg := map[string]any{"client_id": clientID(), "body": body}
+	if isDM(t, srv, token, channel) {
+		// a dm takes only envelopes: the body never reaches the server
+		msg = map[string]any{"client_id": clientID(), "e2e": sealedFor(t, srv, token, channel)}
+	}
+	code, out := call(t, srv, "POST", "/api/channels/"+channel+"/messages", token, msg)
 	if code != 201 {
 		t.Fatalf("send: %d %v", code, out)
 	}
 	return out
+}
+
+// isDM says whether the caller's channel is a dm.
+func isDM(t *testing.T, srv *httptest.Server, token, channel string) bool {
+	t.Helper()
+	_, out := call(t, srv, "GET", "/api/channels", token, nil)
+	for _, c := range out["channels"].([]any) {
+		if c := c.(map[string]any); c["id"] == channel {
+			return c["kind"] == "dm"
+		}
+	}
+	return false
+}
+
+// sealedFor is an envelope from the caller to every active member of the dm.
+func sealedFor(t *testing.T, srv *httptest.Server, token, dm string) map[string]any {
+	t.Helper()
+	_, members := call(t, srv, "GET", "/api/channels/"+dm+"/members", token, nil)
+	_, users := call(t, srv, "GET", "/api/users", token, nil)
+	kids := map[string]string{}
+	for _, u := range users["users"].([]any) {
+		if u := u.(map[string]any); u["key"] != nil && u["deactivated"] != true {
+			kids[u["id"].(string)] = u["key"].(map[string]any)["kid"].(string)
+		}
+	}
+	copies := map[string]string{}
+	for _, m := range members["user_ids"].([]any) {
+		id := m.(string)
+		if kid, ok := kids[id]; ok {
+			copies[id] = kid
+		}
+	}
+	return env(kids[myID(t, srv, token)], copies)
 }
 
 // An app that got a push with only ids gets the message and the names here.

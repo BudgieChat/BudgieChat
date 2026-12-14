@@ -5,7 +5,7 @@
   import Problem from '../components/Problem.svelte'
   import Rendered from '../components/Rendered.svelte'
   import { api, errorText, type MessageInfo, type Reminder } from '../lib/api'
-  import { plainOf, wasEncrypted } from '../lib/e2e.svelte'
+  import { isDm, plainOf } from '../lib/e2e.svelte'
   import { formatTime, parse } from '@budgiechat/core'
   import { channelPath } from '../lib/route'
   import { app, channelTitle, nameOf } from '../lib/state.svelte'
@@ -38,7 +38,10 @@
 
   async function fetchInfo(id: string) {
     try {
-      infos[id] = await api<MessageInfo>('GET', `/messages/${id}`)
+      const i = await api<MessageInfo>('GET', `/messages/${id}`)
+      // the message asked for, and the channel it is in
+      const ok = i.message.id === id && (!i.channel || i.channel.id === i.message.channel_id)
+      infos[id] = ok ? i : null
     } catch {
       infos[id] = null
     }
@@ -64,26 +67,18 @@
     return i.message.parent_id ? `in a thread in ${name}` : `in ${name}`
   }
 
+  // a dm by this device's lists or by the server's answer: text only once it opened
   function textOf(i: MessageInfo): string | null {
-    const p = plainOf(i.message)
+    const p = plainOf(i.message, i.channel)
     return typeof p === 'object' ? p.body : null
   }
 
   // a message with only files has no text; its file names stand in
   function filesOf(i: MessageInfo): string {
-    const p = plainOf(i.message)
-    const files = i.message.e2e ? (typeof p === 'object' ? (p.files ?? []) : []) : i.message.files
+    const p = plainOf(i.message, i.channel)
+    const dm = i.message.e2e || isDm(i.message.channel_id) || i.channel?.kind === 'dm'
+    const files = dm ? (typeof p === 'object' ? (p.files ?? []) : []) : i.message.files
     return files.map((f) => f.name).join(', ')
-  }
-
-  // the same checks the message view warns about: an old text shown again, a key
-  // not compared yet, or plain text in an encrypted dm
-  function unverified(i: MessageInfo): boolean {
-    const p = plainOf(i.message)
-    if (typeof p !== 'object') return false
-    const plainInEncrypted =
-      !i.message.e2e && wasEncrypted(i.channel ?? app.channels[i.message.channel_id])
-    return !!p.late || !!p.unchecked || plainInEncrypted
   }
 </script>
 
@@ -159,11 +154,6 @@
                   <span class="text-sm text-meta">Encrypted message</span>
                 {/if}
               </a>
-              {#if !info.message.deleted && unverified(info)}
-                <p class="flex items-center gap-1.5 text-xs text-meta">
-                  <Icon name="shield" size={12} />Not verified. Open the message to see why.
-                </p>
-              {/if}
             {/if}
           </div>
           <div class="flex shrink-0 items-start gap-1.5">

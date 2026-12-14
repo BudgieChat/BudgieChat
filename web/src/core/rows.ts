@@ -1,14 +1,13 @@
 import type { Message } from './types'
 import { sameDay } from './format'
 
-// A message list as it is drawn: day labels, the New line, the lines where a dm
-// turned encrypted or plain, the lines of calls, and messages that join the card above
-// them (top) or below them (bottom).
+// A message list as it is drawn: day labels, the New line, the lines of calls and of
+// security codes that changed, and messages that join the card above them (top) or
+// below them (bottom).
 export type Row<P> =
   | { kind: 'day'; key: string; at: string }
   | { kind: 'new'; key: string }
-  | { kind: 'encrypted'; key: string }
-  | { kind: 'plain'; key: string }
+  | { kind: 'code'; key: string; user_id: string }
   | { kind: 'call'; key: string; m: Message; last: boolean }
   | { kind: 'msg'; key: string; m: Message; top: boolean; bottom: boolean }
   | { kind: 'pending'; key: string; p: P; top: boolean; bottom: boolean }
@@ -22,14 +21,27 @@ export function rows<P extends { client_id: string }>(
   me: string,
   firstNewId = '',
   now = Date.now(),
+  codes: { user_id: string; at: number }[] = [], // security codes that changed, see E2e.changesIn
 ): Row<P>[] {
   const out: Row<P>[] = []
   let last: { user: string; at: number; row: { bottom: boolean } } | null = null
-  let wasSealed: boolean | null = null // of the last message not deleted
   const lastLine = list.filter((m) => m.call).at(-1)
+  // a change before the first message loaded shows once older ones load
+  const first = list.length ? Date.parse(list[0].created_at) : 0
+  const lines = codes.filter((c) => c.at >= first).sort((a, b) => a.at - b.at)
+  const linesUpTo = (at: number) => {
+    while (lines.length && lines[0].at <= at) {
+      const c = lines.shift()!
+
+      out.push({ kind: 'code', key: `code-${c.user_id}-${c.at}`, user_id: c.user_id })
+      last = null
+    }
+  }
 
   for (const [i, m] of list.entries()) {
     const prev = list[i - 1]
+
+    linesUpTo(Date.parse(m.created_at) - 1)
 
     if (!prev || !sameDay(prev.created_at, m.created_at)) {
       out.push({ kind: 'day', key: 'day-' + m.id, at: m.created_at })
@@ -48,17 +60,6 @@ export function rows<P extends { client_id: string }>(
       continue
     }
 
-    const sealed = !!m.e2e
-
-    if (!m.deleted) {
-      if (wasSealed !== null && sealed !== wasSealed) {
-        out.push({ kind: sealed ? 'encrypted' : 'plain', key: 'enc-' + m.id })
-        last = null
-      }
-
-      wasSealed = sealed
-    }
-
     const at = Date.parse(m.created_at)
     const row = { kind: 'msg' as const, key: m.id, m, top: false, bottom: false }
 
@@ -70,6 +71,8 @@ export function rows<P extends { client_id: string }>(
     out.push(row)
     last = { user: m.user_id, at, row }
   }
+
+  linesUpTo(Infinity)
 
   // my unsent messages join my last card, and each other
   for (const p of unsent) {

@@ -29,18 +29,13 @@
     others as coreOthers,
     readUpTo as coreReadUpTo,
   } from '@budgiechat/core'
-  import KeyRequest from '../components/KeyRequest.svelte'
   import {
-    active,
-    askAgain,
-    changed,
-    closeMine,
+    approveKey,
+    changesIn,
+    confirmMembers,
     e2e,
     encrypts,
-    myCode,
-    myKey,
-    unconfirmed,
-    trust,
+    toConfirm,
   } from '../lib/e2e.svelte'
   import { navigate } from '../lib/router.svelte'
   import {
@@ -75,8 +70,9 @@
   // on a phone this one leaves room for only one more button
   const callButton = $derived(canCall && call.channel !== id)
   const watching = $derived(call.channel === id && !!watchedSharer() && !call.screenHidden)
-  const keyChanged = $derived(changed(ch))
-  const keyFresh = $derived(unconfirmed(ch))
+  // a verified person's new key waits for approval before anything goes to them
+  const toApprove = $derived(ch?.kind === 'dm' ? others.filter((u) => e2e.pending[u]) : [])
+  const toCheck = $derived(toConfirm(id))
 
   // a dm of two in do not disturb says so in place of online
   const quietLine = $derived.by(() => {
@@ -116,7 +112,9 @@
   const readUpTo = untrack(() => coreReadUpTo(app.channels[id]))
   const firstNewId = $derived(firstNewIdOf(page?.list ?? [], readUpTo, app.me?.id))
 
-  const list = $derived(rows(page?.list ?? [], unsent, app.me!.id, firstNewId))
+  const list = $derived(
+    rows(page?.list ?? [], unsent, app.me!.id, firstNewId, Date.now(), changesIn(id)),
+  )
   // unread when the channel opened; the page may hold only the last part of it
   const newCount = untrack(() => (readUpTo === null ? 0 : app.channels[id].last_seq - readUpTo))
 
@@ -385,25 +383,15 @@
                   >
                     {dayLabel(r.at)}
                   </div>
-                {:else if r.kind === 'encrypted'}
+                {:else if r.kind === 'code'}
                   <div
                     class="flex items-center gap-2.5 py-1 text-xs font-semibold text-ink-2"
                     role="separator"
                   >
                     <span class="h-px flex-1 bg-line"></span>
-                    <Icon name="lock" size={14} />This conversation is encrypted from here on
-                    <span class="h-px flex-1 bg-line"></span>
-                  </div>
-                {:else if r.kind === 'plain'}
-                  <div
-                    class="flex items-center gap-2.5 py-1 text-xs font-semibold text-ink-2"
-                    role="separator"
-                  >
-                    <span class="h-px flex-1 bg-line"></span>
-                    <Icon name="unlock" size={14} class="shrink-0" /><span
-                      class="max-w-[440px] text-center"
-                      >Not encrypted from here on. Server admins and anyone with database access can
-                      read or change these messages.</span
+                    <Icon name="shield" size={14} class="shrink-0" /><span class="text-center"
+                      >{nameOf(r.user_id)}'s security code changed.
+                      <a class="link" href="/c/{id}/settings">Compare codes</a></span
                     >
                     <span class="h-px flex-1 bg-line"></span>
                   </div>
@@ -464,64 +452,35 @@
         <div
           class="mx-auto flex w-full max-w-[820px] flex-col gap-2 px-6 max-md:px-3 @max-[480px]:px-3"
         >
-          {#if e2e.asked.includes(id)}
-            <p class="check-card">
-              <Icon name="lock" size={18} class="text-accent" />
-              <span class="flex-[1_1_260px]">
-                Your older messages here were locked with your old password. When {others
-                  .map(nameOf)
-                  .join(' or ')} opens Budgie, read them this code on a call or face to face:
-                {#await myCode() then code}<code class="font-mono font-bold">{code?.join(' ')}</code
-                  >{/await}
-              </span>
-              <button
-                class="btn h-8"
-                onclick={() => closeMine(id).catch((e) => (error = errorText(e)))}
-                >My messages are back</button
-              >
-            </p>
-          {/if}
-          {#if e2e.missing.includes(id) && !e2e.asked.includes(id) && others.length && active() && myKey()}
-            <p class="check-card">
-              <Icon name="lock" size={18} class="text-accent" />
-              <span class="flex-[1_1_260px]">
-                Some older messages here were locked with a password you no longer have. {others
-                  .map(nameOf)
-                  .join(' or ')} can give them back.
-              </span>
-              <button
-                class="btn h-8"
-                onclick={() => askAgain(id).catch((e) => (error = errorText(e)))}>Ask them</button
-              >
-            </p>
-          {/if}
-          {#each e2e.requests.filter((r) => r.channel_id === id) as r (r.user_id)}
-            <KeyRequest {r} />
-          {/each}
-          {#each keyChanged as uid (uid)}
+          {#each toApprove as uid (uid)}
             <p class="alarm-card" role="alert">
               <Icon name="shield" size={18} class="text-error-text" />
               <span class="flex-[1_1_260px]">
-                <strong>The security code of {app.users[uid]?.display_name} changed.</strong> They set
-                a new password, or someone is in between. Compare the code in the conversation's settings.
+                <strong>{nameOf(uid)}'s security code changed.</strong> You verified {nameOf(uid)},
+                so nothing is sent until you approve.
               </span>
-              <a class="btn btn-primary h-8" href="/c/{id}/settings">Compare codes</a>
-              <button class="btn h-8" onclick={() => trust(uid, false)}
-                >Accept without checking</button
-              >
+              <button class="btn h-8" onclick={() => approveKey(uid)}>Approve</button>
             </p>
           {/each}
-          {#each keyFresh as uid (uid)}
+          {#if toCheck && ch}
             <p class="check-card">
               <Icon name="shield-check" size={18} class="text-accent" />
               <span class="flex-[1_1_260px]">
-                This device has not seen the key of {app.users[uid]?.display_name} yet. Compare codes
-                to be sure it is really them, or accept their key.
+                Before you write from this device: this conversation is with {(
+                  s().e2e.dms[id] ?? []
+                )
+                  .filter((u) => u !== app.me?.id)
+                  .map(
+                    (u) =>
+                      nameOf(u) +
+                      // the nick too: a renamed account is easier to spot
+                      (app.users[u]?.nick ? ` @${app.users[u].nick}` : ''),
+                  )
+                  .join(', ')}. Is that right?
               </span>
-              <a class="btn h-8" href="/c/{id}/settings">Compare codes</a>
-              <button class="btn h-8" onclick={() => trust(uid, false)}>Accept</button>
+              <button class="btn h-8" onclick={() => confirmMembers(id)}>Confirm</button>
             </p>
-          {/each}
+          {/if}
         </div>
         <CallPhone class="px-3 pt-2" />
         {#if canWrite}

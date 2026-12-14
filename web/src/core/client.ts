@@ -89,17 +89,15 @@ export class Client {
     await this.state.loadMe()
     const me = this.get().me!
 
+    // the device's lists come before anything of the server's is used
     await this.e2e.loadKeys(me.id)
-
-    if (this.e2e.hasMyKey()) this.e2e.loadPins().catch(() => {})
-
     await this.loadDrafts()
     this.stopEffects ??= this.effects()
     this.socket.start()
   }
 
-  // stop ends this client; keep false is for a logout, which wipes what the device keeps
-  stop(keep = true) {
+  // stop ends this client; a logout wipes what the device keeps afterwards
+  stop() {
     try {
       // leave the call while the socket is still open; leave also stops the mic and the pc
       if (this.calls.client.channel) this.calls.client.leave()
@@ -116,7 +114,7 @@ export class Client {
     } finally {
       this.socket.stop()
       this.state.stop()
-      this.e2e.stop(keep)
+      this.e2e.stop()
       this.stopEffects?.()
       this.stopEffects = undefined
     }
@@ -127,7 +125,7 @@ export class Client {
   async logout() {
     // the server closes the socket when the token goes: that is this logout, not another ending
     this.ended = true
-    this.stop(false)
+    this.stop()
     await this.api.logout().catch(() => {})
     this.state.clearDrafts()
     await this.dropDrafts()
@@ -203,9 +201,8 @@ export class Client {
   }
 
   // What follows from the state by itself, on every client: the cursors of what is on
-  // screen, whose presence to ask for, keys to pin, and old keys to ask for.
+  // screen, whose presence to ask for, and the keys and dms the server shows.
   private effects() {
-    let keysWanted = false
     let was: AppState | undefined
     let rung: string[] = []
 
@@ -216,32 +213,17 @@ export class Client {
 
       if (!s.me) return
 
-      // once the channels are in: ask for the messages of keys a reset lost, and
-      // see who asks me for theirs
-      const want = s.ready && this.e2e.active() && this.e2e.hasMyKey()
-
-      if (want && !keysWanted) {
-        this.e2e
-          .requestLost()
-          .catch(() => {})
-          .then(() => this.e2e.loadRequests())
-          .catch(() => {})
-      }
-
-      keysWanted = want
-
       const { channel_id, root_id } = s.view
       const ch = channel_id ? s.channels[channel_id] : undefined
 
-      // keys seen here for the first time are pinned; a pinned one that changed is shown
+      // dms and keys seen for the first time, and keys that changed
       if (
-        s.view !== before?.view ||
-        ch !== (channel_id ? before?.channels[channel_id] : undefined) ||
         s.users !== before?.users ||
+        s.channels !== before?.channels ||
         s.e2e.keyCount !== before?.e2e.keyCount ||
-        s.e2e.pinsReady !== before?.e2e.pinsReady
+        s.e2e.loaded !== before?.e2e.loaded
       ) {
-        this.e2e.pinNew(ch)
+        this.e2e.sync()
       }
 
       // read what is on screen; a thread view hides the channel

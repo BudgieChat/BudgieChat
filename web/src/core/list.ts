@@ -10,6 +10,21 @@ export interface Page {
   live: boolean
 }
 
+// belongs: m is in the channel and thread asked for. A signature checks the
+// message's own place, so one the server puts in another dm or thread would open.
+export const belongs = (m: Message, channelId: string, parentId: string | null) =>
+  m.channel_id === channelId && m.parent_id === parentId
+
+// underRoot: an encrypted reply signed the root on screen, not only its server id.
+// A server showing another message as the root gets none of its replies.
+export const underRoot = (root: Message, m: Message) =>
+  !m.e2e || (m.parent_user_id === root.user_id && m.parent_client_id === root.client_id)
+
+// sameRoot: a new text of the root on screen, not another message under its id. Its replies
+// were checked against the first one.
+export const sameRoot = (a: Message, b: Message) =>
+  a.user_id === b.user_id && a.client_id === b.client_id
+
 // Thread is a root and all its replies, oldest first.
 export interface Thread {
   root: Message

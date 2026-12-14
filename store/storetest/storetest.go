@@ -6,11 +6,12 @@
 package storetest
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -44,7 +45,6 @@ func Run(t *testing.T, open func(t *testing.T) store.Store) {
 		"Keys":      testKeys,
 		"Resets":    testResets,
 		"E2E":       testE2E,
-		"Recovery":  testRecovery,
 		"Reminders": testReminders,
 		"IDs":       testIDs,
 		"Revs":      testRevs,
@@ -222,32 +222,46 @@ func testUsers(t *testing.T, st store.Store) {
 	}
 }
 
+// b64 is a base64 string of n bytes of x, a stand in for a public key.
+func b64(x byte, n int) string { return base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{x}, n)) }
+
 func testKeys(t *testing.T, st store.Store) {
 	ws, admin, _ := seed(t, st)
 	bob := user(t, st, ws, "bob@x.co")
-	k1, err := st.Keys().Add(ctx, admin, "box1", "sign1", "locked1")
-	must(t, err)
-	k2, err := st.Keys().Add(ctx, admin, "box2", "sign2", "locked2")
-	must(t, err)
-	kb, err := st.Keys().Add(ctx, bob, "boxb", "signb", "lockedb")
-	must(t, err)
-	list, err := st.Keys().List(ctx, admin)
-	if err != nil || len(list) != 2 || list[0].ID != k1 || list[1].ID != k2 || list[1].Box != "box2" ||
-		list[1].Sign != "sign2" || *list[1].Locked != "locked2" || list[0].CreatedAt.IsZero() {
-		t.Fatalf("list: %+v %v", list, err)
+	if _, err := st.Keys().Last(ctx, admin); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("no key: %v", err)
 	}
-	// relock sets the given kids and clears the others; another user's kid is left alone
-	must(t, st.Keys().Relock(ctx, admin, map[int64]string{k2: "new2", kb: "stolen"}))
-	list, _ = st.Keys().List(ctx, admin)
-	if list[0].Locked != nil || *list[1].Locked != "new2" {
-		t.Fatalf("relock: %+v", list)
+	must(t, st.Keys().Add(ctx, admin, b64(1, 8), b64(2, 4), "locked1", "rec1"))
+	must(t, st.Keys().Add(ctx, admin, b64(3, 8), b64(4, 4), "locked2", "rec2"))
+	must(t, st.Keys().Add(ctx, bob, b64(5, 8), b64(6, 4), "lockedb", "recb"))
+	k, err := st.Keys().Last(ctx, admin)
+	if err != nil || k.Kid != model.KeyID(b64(3, 8), b64(4, 4)) || k.Box != b64(3, 8) || *k.Locked != "locked2" ||
+		*k.RecoveryLocked != "rec2" || k.CreatedAt.IsZero() {
+		t.Fatalf("last: %+v %v", k, err)
 	}
-	if b, _ := st.Keys().List(ctx, bob); len(b) != 1 || *b[0].Locked != "lockedb" {
+	// relock and a new recovery lock need the current kid
+	old := model.KeyID(b64(1, 8), b64(2, 4))
+	if err := st.Keys().Relock(ctx, admin, old, "x"); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("relock an old kid: %v", err)
+	}
+	if err := st.Keys().SetRecovery(ctx, admin, old, "x"); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("recovery for an old kid: %v", err)
+	}
+	if err := st.Keys().Relock(ctx, admin, "", "x"); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("relock no kid: %v", err)
+	}
+	must(t, st.Keys().Relock(ctx, admin, k.Kid, "new2"))
+	must(t, st.Keys().SetRecovery(ctx, admin, k.Kid, "newrec"))
+	if k, _ = st.Keys().Last(ctx, admin); *k.Locked != "new2" || *k.RecoveryLocked != "newrec" {
+		t.Fatalf("relocked: %+v", k)
+	}
+	if b, _ := st.Keys().Last(ctx, bob); *b.Locked != "lockedb" {
 		t.Fatalf("bob's key: %+v", b)
 	}
-	must(t, st.Keys().Relock(ctx, admin, nil))
-	if list, _ = st.Keys().List(ctx, admin); list[1].Locked != nil {
-		t.Fatalf("relock nil: %+v", list)
+	// a new key is the current one; the old one takes no new lock
+	must(t, st.Keys().Add(ctx, admin, b64(7, 8), b64(8, 4), "locked3", "rec3"))
+	if err := st.Keys().Relock(ctx, admin, k.Kid, "back"); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("relock the old key: %v", err)
 	}
 }
 
@@ -257,21 +271,23 @@ func testE2E(t *testing.T, st store.Store) {
 	if u, _ := st.Users().Get(ctx, bob); u.Key != nil {
 		t.Fatalf("key before any: %s", u.Key)
 	}
-	ka, _ := st.Keys().Add(ctx, admin, "boxa", "signa", "l")
-	st.Keys().Add(ctx, bob, "boxb0", "signb0", "l")
-	kb, _ := st.Keys().Add(ctx, bob, "boxb", "signb", "l")
-	if kids, err := st.Keys().Current(ctx, []int64{admin, bob, 999}); err != nil || len(kids) != 2 || kids[admin] != ka || kids[bob] != kb {
-		t.Fatalf("current: %v %v", kids, err)
+	must(t, st.Keys().Add(ctx, admin, b64(1, 8), b64(2, 4), "l", "r"))
+	must(t, st.Keys().Add(ctx, bob, b64(3, 8), b64(4, 4), "l", "r"))
+	must(t, st.Keys().Add(ctx, bob, b64(5, 8), b64(6, 4), "l", "r"))
+	ka, kb := model.KeyID(b64(1, 8), b64(2, 4)), model.KeyID(b64(5, 8), b64(6, 4))
+	carol := user(t, st, ws, "carol@x.co")
+	keys, err := st.Keys().Current(ctx, []int64{admin, bob, carol, 1 << 40})
+	if err != nil || len(keys) != 3 || keys[admin].Kid != ka || keys[bob].Kid != kb || keys[bob].Box != b64(5, 8) || keys[carol] != nil {
+		t.Fatalf("current: %v %v", keys, err)
 	}
 	// nothing is sealed to a deactivated account
-	carol := user(t, st, ws, "carol@x.co")
-	st.Keys().Add(ctx, carol, "boxc", "signc", "l")
 	must(t, st.Users().Deactivate(ctx, ws, carol))
-	if kids, _ := st.Keys().Current(ctx, []int64{admin, carol}); len(kids) != 1 {
-		t.Fatalf("current of a deactivated account: %v", kids)
+	if keys, _ := st.Keys().Current(ctx, []int64{admin, carol}); len(keys) != 1 {
+		t.Fatalf("current of a deactivated account: %v", keys)
 	}
-	// the user object carries the newest key
-	if u, _ := st.Users().Get(ctx, bob); string(u.Key) != fmt.Sprintf(`{"kid":"%d","box":"boxb","sign":"signb"}`, kb) {
+	// the user object carries the newest key with its kid
+	want := fmt.Sprintf(`{"box":"%s","kid":"%s","sign":"%s"}`, b64(5, 8), kb, b64(6, 4))
+	if u, _ := st.Users().Get(ctx, bob); string(u.Key) != want {
 		t.Fatalf("user key: %s", u.Key)
 	}
 	if list, _ := st.Users().List(ctx, ws); list[0].Key == nil || list[1].Key == nil {
@@ -282,18 +298,12 @@ func testE2E(t *testing.T, st store.Store) {
 	must(t, err)
 	m, err := st.Messages().InsertTop(ctx, ws, dm, admin, clientID(), "")
 	must(t, err)
-	if m.E2E != nil {
-		t.Fatalf("plain message: %s", m.E2E)
-	}
-	if a, _ := st.Channels().Access(ctx, ws, dm, admin); a.Encrypted {
+	if a, _ := st.Channels().Access(ctx, ws, dm, admin); a.Encrypted || m.E2E != nil {
 		t.Fatal("dm encrypted before any encrypted message")
 	}
-	keys := []model.MessageKey{{UserID: admin, Kid: ka, Enc: "ea"}, {UserID: bob, Kid: kb, Enc: "eb"}}
-	must(t, st.Messages().SetE2E(ctx, m.ID, `{"v":1,"ct":"x"}`, keys))
-	got, _ := st.Messages().Get(ctx, m.ID)
-	want := fmt.Sprintf(`{"v":1,"ct":"x","keys":[{"user_id":"%d","kid":"%d","enc":"ea"},{"user_id":"%d","kid":"%d","enc":"eb"}]}`, admin, ka, bob, kb)
-	if string(got.E2E) != want {
-		t.Fatalf("e2e:\n got %s\nwant %s", got.E2E, want)
+	must(t, st.Messages().SetE2E(ctx, m.ID, `{"v":6,"ct":"x"}`))
+	if got, _ := st.Messages().Get(ctx, m.ID); string(got.E2E) != `{"v":6,"ct":"x"}` {
+		t.Fatalf("e2e: %s", got.E2E)
 	}
 	if a, _ := st.Channels().Access(ctx, ws, dm, admin); !a.Encrypted {
 		t.Fatal("dm not encrypted")
@@ -301,16 +311,10 @@ func testE2E(t *testing.T, st store.Store) {
 	if c, _ := st.Channels().Get(ctx, bob, dm); !c.Encrypted {
 		t.Fatal("channel list does not say encrypted")
 	}
-	// the sync log carries it too
 	if ch, _ := st.Messages().Changes(ctx, ws, 0, bob, 10); len(ch) != 0 && ch[len(ch)-1].Message.E2E == nil {
 		t.Fatal("change without e2e")
 	}
-	// an edit replaces the keys
-	must(t, st.Messages().SetE2E(ctx, m.ID, `{"v":1,"ct":"y"}`, keys[:1]))
-	if got, _ := st.Messages().Get(ctx, m.ID); !strings.Contains(string(got.E2E), `"ct":"y"`) || strings.Contains(string(got.E2E), `"eb"`) {
-		t.Fatalf("after edit: %s", got.E2E)
-	}
-	if err := st.Messages().SetE2E(ctx, 1<<40, "{}", nil); !errors.Is(err, store.ErrNotFound) {
+	if err := st.Messages().SetE2E(ctx, 1<<40, "{}"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("unknown message: %v", err)
 	}
 	if _, err := st.Messages().Delete(ctx, m.ID); err != nil {
@@ -318,168 +322,6 @@ func testE2E(t *testing.T, st store.Store) {
 	}
 	if got, _ := st.Messages().Get(ctx, m.ID); got.E2E != nil {
 		t.Fatalf("deleted: %s", got.E2E)
-	}
-
-	if p, err := st.Users().Pins(ctx, bob); p != "" || err != nil {
-		t.Fatalf("no pins: %q %v", p, err)
-	}
-	must(t, st.Users().SetPins(ctx, bob, "sealed"))
-	if p, _ := st.Users().Pins(ctx, bob); p != "sealed" {
-		t.Fatalf("pins %q", p)
-	}
-	if err := st.Users().SetPins(ctx, 1<<40, "x"); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("pins of nobody: %v", err)
-	}
-}
-
-// After a reset, the other member of a dm seals the old message keys to the new kid.
-func testRecovery(t *testing.T, st store.Store) {
-	ws, ada, _ := seed(t, st)
-	bob := user(t, st, ws, "bob@x.co")
-	adaOld, _ := st.Keys().Add(ctx, ada, "a1", "s1", "l")
-	bk, _ := st.Keys().Add(ctx, bob, "b1", "s1", "l")
-	dm, _, err := st.Channels().OpenDM(ctx, ws, fmt.Sprintf("%d:%d", ada, bob), ada, []int64{ada, bob})
-	must(t, err)
-	other, _, _ := st.Channels().OpenDM(ctx, ws, fmt.Sprint(bob), bob, []int64{bob})
-	var ids []int64
-	for range 3 {
-		m, err := st.Messages().InsertTop(ctx, ws, dm, ada, clientID(), "")
-		must(t, err)
-		must(t, st.Messages().SetE2E(ctx, m.ID, "{}", []model.MessageKey{{UserID: ada, Kid: adaOld, Enc: "a"}, {UserID: bob, Kid: bk, Enc: "b"}}))
-		ids = append(ids, m.ID)
-	}
-	plain, _ := st.Messages().InsertTop(ctx, ws, dm, ada, clientID(), "plain")
-	elsewhere, _ := st.Messages().InsertTop(ctx, ws, other, bob, clientID(), "")
-	must(t, st.Messages().SetE2E(ctx, elsewhere.ID, "{}", []model.MessageKey{{UserID: bob, Kid: bk, Enc: "x"}}))
-
-	// a device that still has the old key seals it again, only where nothing opens it
-	must(t, st.Keys().Relock(ctx, ada, nil))
-	adaNew, _ := st.Keys().Add(ctx, ada, "a2", "s2", "l2")
-	must(t, st.Keys().Lock(ctx, ada, adaOld, "again"))
-	if err := st.Keys().Lock(ctx, ada, adaOld, "twice"); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("lock a locked key: %v", err)
-	}
-	if err := st.Keys().Lock(ctx, bob, adaOld, "x"); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("lock someone else's key: %v", err)
-	}
-
-	if _, err := st.Keys().KeyRequest(ctx, dm, ada); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("no request: %v", err)
-	}
-	opened := func(kid int64, again, want bool) {
-		t.Helper()
-		if ok, err := st.Keys().RequestKeys(ctx, dm, ada, kid, again); err != nil || ok != want {
-			t.Fatalf("request %d again=%v: %v %v", kid, again, ok, err)
-		}
-	}
-	opened(adaOld, false, true)
-	opened(adaNew, false, true)
-	opened(adaNew, false, false) // already open
-	if kid, err := st.Keys().KeyRequest(ctx, dm, ada); err != nil || kid != adaNew {
-		t.Fatalf("request: %d %v", kid, err)
-	}
-	if list, _ := st.Keys().KeyRequests(ctx, bob); len(list) != 1 || list[0].UserID != ada || list[0].Kid != adaNew {
-		t.Fatalf("bob's requests: %+v", list)
-	}
-	if list, _ := st.Keys().KeyRequests(ctx, ada); len(list) != 1 {
-		t.Fatalf("ada's own request: %+v", list)
-	}
-
-	// bob's keys of the dm's encrypted messages, in pages
-	held, err := st.Keys().Held(ctx, dm, bob, ada, adaNew, 0, 2)
-	if err != nil || len(held) != 2 || held[0].ID != ids[0] || !strings.Contains(string(held[0].E2E), `"enc":"b"`) {
-		t.Fatalf("held: %+v %v", held, err)
-	}
-	if held, _ = st.Keys().Held(ctx, dm, bob, ada, adaNew, held[1].ID, 2); len(held) != 1 || held[0].ID != ids[2] {
-		t.Fatalf("second page: %+v", held)
-	}
-	if gave, err := st.Keys().Gave(ctx, dm, bob, ada, adaNew); gave || err != nil {
-		t.Fatalf("gave before: %v %v", gave, err)
-	}
-	n, err := st.Keys().AddMessageKeys(ctx, dm, ada, adaNew, bob, map[int64]string{ids[0]: "n0", ids[1]: "n1", plain.ID: "p", elsewhere.ID: "e"})
-	if err != nil || n != 2 {
-		t.Fatalf("added %d, %v", n, err)
-	}
-	if gave, _ := st.Keys().Gave(ctx, dm, bob, ada, adaNew); !gave {
-		t.Fatal("bob gave")
-	}
-	// added ones are no longer missing for bob, and a second upload adds nothing
-	if held, _ = st.Keys().Held(ctx, dm, bob, ada, adaNew, 0, 10); len(held) != 1 || held[0].ID != ids[2] {
-		t.Fatalf("still missing: %+v", held)
-	}
-	if n, _ := st.Keys().AddMessageKeys(ctx, dm, ada, adaNew, bob, map[int64]string{ids[0]: "again"}); n != 0 {
-		t.Fatalf("added again: %d", n)
-	}
-	// another member's copy sits beside bob's: junk from one cannot block the other
-	carol := user(t, st, ws, "carol@x.co")
-	if n, _ := st.Keys().AddMessageKeys(ctx, dm, ada, adaNew, carol, map[int64]string{ids[0]: "junk"}); n != 1 {
-		t.Fatalf("carol's copy: %d", n)
-	}
-	if m, _ := st.Messages().Get(ctx, ids[0]); !strings.Contains(string(m.E2E), `"enc":"n0"`) || !strings.Contains(string(m.E2E), `"enc":"junk"`) {
-		t.Fatalf("message keys: %s", m.E2E)
-	}
-	must(t, st.Keys().CloseKeyRequest(ctx, dm, ada))
-	if list, _ := st.Keys().KeyRequests(ctx, bob); len(list) != 0 {
-		t.Fatalf("closed: %+v", list)
-	}
-	// the next login does not ask for the same kid again; asking again does
-	opened(adaNew, false, false)
-	opened(adaNew, true, true)
-	if _, err := st.Keys().KeyRequest(ctx, dm, ada); err != nil {
-		t.Fatalf("asked again: %v", err)
-	}
-	// in a group, another member only hides the request from themselves; it
-	// closes once every other member did, and asking again shows it to all
-	group, _, err := st.Channels().OpenDM(ctx, ws, fmt.Sprintf("%d:%d:%d", ada, bob, carol), ada, []int64{ada, bob, carol})
-	must(t, err)
-	if _, err := st.Keys().RequestKeys(ctx, group, ada, adaNew, false); err != nil {
-		t.Fatal(err)
-	}
-	dismiss := func(member int64, want bool) {
-		t.Helper()
-		if closed, err := st.Keys().DismissKeyRequest(ctx, group, ada, member); err != nil || closed != want {
-			t.Fatalf("dismiss by %d: %v %v", member, closed, err)
-		}
-	}
-	sees := func(member int64, want int) {
-		t.Helper()
-		if list, _ := st.Keys().KeyRequests(ctx, member); len(list) != want {
-			t.Fatalf("requests of %d: %+v", member, list)
-		}
-	}
-	dismiss(bob, false)
-	dismiss(bob, false) // twice is once
-	sees(bob, 1)        // only the 1:1 request, asked again above
-	sees(carol, 1)
-	dismiss(carol, true)
-	sees(carol, 0)
-	// a deactivated member is not waited for; a deactivated requester's ends
-	if _, err := st.Keys().RequestKeys(ctx, group, ada, adaNew, true); err != nil {
-		t.Fatal(err)
-	}
-	dismiss(bob, false)
-	must(t, st.Users().Deactivate(ctx, ws, carol))
-	dismiss(bob, true)
-	if _, err := st.Keys().RequestKeys(ctx, group, bob, bk, false); err != nil {
-		t.Fatal(err)
-	}
-	sees(ada, 2) // her own 1:1 request, and bob's
-	must(t, st.Users().Deactivate(ctx, ws, bob))
-	sees(ada, 1)
-	for _, id := range []int64{bob, carol} {
-		if _, err := st.Users().Reactivate(ctx, id, "x", "", "", "member"); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if again, _ := st.Keys().RequestKeys(ctx, group, ada, adaNew, true); !again {
-		t.Fatal("asked again in the group")
-	}
-	sees(bob, 2)
-
-	// an edit seals a new message key: copies given back go with the old one
-	must(t, st.Messages().SetE2E(ctx, ids[0], "{}", []model.MessageKey{{UserID: ada, Kid: adaNew, Enc: "e"}}))
-	if m, _ := st.Messages().Get(ctx, ids[0]); strings.Contains(string(m.E2E), `"enc":"n0"`) {
-		t.Fatalf("given copies left after an edit: %s", m.E2E)
 	}
 }
 
@@ -497,8 +339,8 @@ func testResets(t *testing.T, st store.Store) {
 	}
 	valid := func(token string, want bool) {
 		t.Helper()
-		if ok, err := st.Users().ResetValid(ctx, []byte(token), now); err != nil || ok != want {
-			t.Fatalf("valid %q: %v %v", token, ok, err)
+		if id, err := st.Users().ResetUser(ctx, []byte(token), now); (err == nil) != want || want && id != admin {
+			t.Fatalf("valid %q: %v %v", token, id, err)
 		}
 	}
 	valid("old", false)
@@ -2159,7 +2001,11 @@ func testIDs(t *testing.T, st store.Store) {
 			},
 		},
 		"user_keys": {
-			func() int64 { return newID(st.Keys().Add(ctx, admin, "box", "sign", "l")) },
+			func() int64 {
+				must(t, st.Keys().Add(ctx, admin, "box", "sign", "l", "r"))
+				k, err := st.Keys().Last(ctx, admin)
+				return newID(k.ID, err)
+			},
 		},
 		"reminders": {
 			func() int64 {

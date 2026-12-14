@@ -332,14 +332,12 @@ func TestResetLink(t *testing.T) {
 	if code, _ := call(t, srv, "POST", "/api/reset/"+token, "", body); code != 404 {
 		t.Fatalf("second use: %d", code)
 	}
-	// the key from the invite stays for old messages but nothing opens it; the new one is open
-	// the sealed keys need the password, not only the session
+	// the new key is the current one, sealed by the new password; the sealed keys need the password, not only the session
 	if code, out := call(t, srv, "POST", "/api/me/keys", fresh, map[string]any{"auth_key": authKey("bob password")}); code != 403 || out["error"] != "wrong_password" {
 		t.Fatalf("keys with the old password: %d %v", code, out)
 	}
 	_, keys := call(t, srv, "POST", "/api/me/keys", fresh, map[string]any{"auth_key": authKey("new password")})
-	list := keys["keys"].([]any)
-	if len(list) != 2 || list[0].(map[string]any)["locked"] != nil || list[1].(map[string]any)["locked"] != testKey["locked"] {
+	if k := keys["key"].(map[string]any); k["locked"] != testKey["locked"] {
 		t.Fatalf("keys: %v", keys)
 	}
 	if code, _ := call(t, srv, "POST", "/api/login", "", map[string]any{
@@ -423,29 +421,29 @@ func TestChangePassword(t *testing.T) {
 	admin := setup(t, srv)
 	other := logIn(t, srv, "ada@example.com", "correct horse")
 	_, keys := call(t, srv, "POST", "/api/me/keys", admin, map[string]any{"auth_key": authKey("correct horse")})
-	kid := keys["keys"].([]any)[0].(map[string]any)["kid"].(string)
-	change := func(old string, locked map[string]any) (int, map[string]any) {
+	kid := keys["key"].(map[string]any)["kid"].(string)
+	change := func(old string, locked any) (int, map[string]any) {
 		return call(t, srv, "POST", "/api/me/password", admin, map[string]any{
-			"old_auth_key": authKey(old), "auth_key": authKey("new horse"), "salt": b64(16), "locked": locked,
+			"old_auth_key": authKey(old), "auth_key": authKey("new horse"), "salt": b64(16), "kid": kid, "locked": locked,
 		})
 	}
-	if code, out := change("correct horse", map[string]any{kid: "not base64!"}); code != 400 {
+	if code, out := change("correct horse", "not base64!"); code != 400 {
 		t.Fatalf("bad locked: %d %v", code, out)
 	}
-	if code, out := change("correct horse", map[string]any{}); code != 400 {
-		t.Fatalf("newest key left out: %d %v", code, out)
+	if code, out := change("correct horse", nil); code != 400 {
+		t.Fatalf("no locked: %d %v", code, out)
 	}
-	if code, out := change("wrong", map[string]any{kid: b64(100)}); code != 403 || out["error"] != "wrong_password" {
+	if code, out := change("wrong", b64(100)); code != 403 || out["error"] != "wrong_password" {
 		t.Fatalf("wrong password: %d %v", code, out)
 	}
-	if code, out := change("correct horse", map[string]any{kid: b64(100)}); code != 204 {
+	if code, out := change("correct horse", b64(100)); code != 204 {
 		t.Fatalf("change: %d %v", code, out)
 	}
 	if code, _ := call(t, srv, "GET", "/api/me", other, nil); code != 401 {
 		t.Fatalf("other session: %d", code)
 	}
 	_, keys = call(t, srv, "POST", "/api/me/keys", admin, map[string]any{"auth_key": authKey("new horse")})
-	if k := keys["keys"].([]any)[0].(map[string]any); k["locked"] != b64(100) {
+	if k := keys["key"].(map[string]any); k["locked"] != b64(100) {
 		t.Fatalf("relocked: %v", k)
 	}
 	logIn(t, srv, "ada@example.com", "new horse")
@@ -455,9 +453,9 @@ func TestChangePassword(t *testing.T) {
 		t.Fatalf("settings: %d", code)
 	}
 	for range 3 {
-		change("guess", map[string]any{kid: b64(100)})
+		change("guess", b64(100))
 	}
-	if code, out := change("new horse", map[string]any{kid: b64(100)}); code != 429 {
+	if code, out := change("new horse", b64(100)); code != 429 {
 		t.Fatalf("after 3 guesses: %d %v", code, out)
 	}
 }

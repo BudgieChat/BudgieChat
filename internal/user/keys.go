@@ -46,10 +46,10 @@ func (h *Handler) proven(w http.ResponseWriter, r *http.Request, authKey []byte)
 	return u, l, true
 }
 
-// MyKeys is POST /api/me/keys {auth_key}: every key pair of the user, oldest
-// first, with the secret keys sealed by the current password where it still
-// opens them. A sealed key is something to guess the password against offline,
-// so it needs the password, not only the session.
+// MyKeys is POST /api/me/keys {auth_key}: the user's current key pair, its
+// secret keys sealed by the password, {"key": null} for none. A sealed key is
+// something to guess the password against offline, so it needs the password,
+// not only the session.
 func (h *Handler) MyKeys(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		AuthKey string `json:"auth_key"`
@@ -66,8 +66,8 @@ func (h *Handler) MyKeys(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	keys, err := h.st.Keys().List(r.Context(), u.ID)
-	if err != nil {
+	key, err := h.st.Keys().Last(r.Context(), u.ID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		httpx.Internal(w, r, err)
 		return
 	}
@@ -77,120 +77,67 @@ func (h *Handler) MyKeys(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusForbidden, "wrong_password", "the password is wrong")
 		return
 	}
-	if keys == nil {
-		keys = []model.Key{}
+	out := map[string]any{"key": nil, "has_recovery": false}
+	if key.Kid != "" {
+		// the app shows a banner until there is a code; the lock itself only the reset link gives
+		out["has_recovery"] = key.RecoveryLocked != nil
+		key.RecoveryLocked = nil
+		out["key"] = key
 	}
-	httpx.JSON(w, http.StatusOK, map[string]any{"keys": keys})
+	httpx.JSON(w, http.StatusOK, out)
 }
 
-// UserKeys is GET /api/users/{id}/keys: someone's public keys, oldest first,
-// for checking the signatures of their old messages.
-func (h *Handler) UserKeys(w http.ResponseWriter, r *http.Request) {
-	s := auth.FromContext(r.Context())
-	id, ok := httpx.PathID(w, r, "id")
-	if !ok {
-		return
-	}
-	ctx := r.Context()
-	u, err := h.st.Users().Get(ctx, id)
-	if errors.Is(err, store.ErrNotFound) || err == nil && u.WorkspaceID != s.WorkspaceID {
-		httpx.NotFound(w)
-		return
-	}
-	keys, err := h.st.Keys().List(ctx, id)
-	if err != nil {
-		httpx.Internal(w, r, err)
-		return
-	}
-	out := []model.Key{}
-	for _, k := range keys {
-		k.Locked = nil // never anyone else's
-		out = append(out, k)
-	}
-	httpx.JSON(w, http.StatusOK, map[string]any{"keys": out})
-}
-
-// LockKey is PUT /api/me/keys/{kid} {"auth_key","locked"}: after a reset, a
-// device that still holds an old key seals it with the new password, so every
-// device of the user opens the old messages again. Only a kid nothing opens
-// takes it. It needs the password: with a session alone, junk written there
-// would block the real key and make clients take it for not lost, so nobody
-// would ask the other members for its messages.
-func (h *Handler) LockKey(w http.ResponseWriter, r *http.Request) {
-	kid, ok := httpx.PathID(w, r, "kid")
-	if !ok {
-		return
-	}
+// SetRecovery is PUT /api/me/recovery {auth_key, kid, recovery_locked}: a new
+// recovery code for the current key. The old one stops opening it from the
+// server. It needs the password: a stolen session must not put its own code there.
+func (h *Handler) SetRecovery(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		AuthKey string `json:"auth_key"`
-		Locked  string `json:"locked"`
+		AuthKey        string `json:"auth_key"`
+		Kid            string `json:"kid"`
+		RecoveryLocked string `json:"recovery_locked"`
 	}
 	if !httpx.Decode(w, r, &req) {
 		return
 	}
 	authKey, okKey := b64(req.AuthKey, keyLen)
-	if _, ok := b64(req.Locked, -1); !ok || !okKey {
-		httpx.Error(w, http.StatusBadRequest, "invalid_input", "auth_key must be 32 bytes and locked base64")
+	if _, ok := b64(req.RecoveryLocked, -1); !ok || !okKey {
+		httpx.Error(w, http.StatusBadRequest, "invalid_input", "auth_key must be 32 bytes and recovery_locked base64")
 		return
 	}
-	if _, _, ok := h.proven(w, r, authKey); !ok {
+	u, _, ok := h.proven(w, r, authKey)
+	if !ok {
 		return
 	}
-	s := auth.FromContext(r.Context())
-	done(w, r, h.st.Tx(r.Context(), func(tx store.Store) error {
-		return tx.Keys().Lock(r.Context(), s.UserID, kid, req.Locked)
-	}))
+	err := h.st.Tx(r.Context(), func(tx store.Store) error {
+		return tx.Keys().SetRecovery(r.Context(), u.ID, req.Kid, req.RecoveryLocked)
+	})
+	if errors.Is(err, store.ErrConflict) {
+		keyChanged(w)
+		return
+	}
+	done(w, r, err)
 }
 
-// maxPins is the size of the sealed pins: a few hundred people's keys.
-const maxPins = 64 << 10
-
-// Pins is GET /api/me/pins: the keys the user pinned and verified, sealed by
-// their client, so a new device does not trust every key from scratch.
-func (h *Handler) Pins(w http.ResponseWriter, r *http.Request) {
-	pins, err := h.st.Users().Pins(r.Context(), auth.FromContext(r.Context()).UserID)
-	if err != nil {
-		httpx.Internal(w, r, err)
-		return
-	}
-	var out *string
-	if pins != "" {
-		out = &pins
-	}
-	httpx.JSON(w, http.StatusOK, map[string]any{"pins": out})
-}
-
-// PutPins is PUT /api/me/pins {"pins": "<sealed>"}.
-func (h *Handler) PutPins(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Pins string `json:"pins"`
-	}
-	if !httpx.Decode(w, r, &req) {
-		return
-	}
-	if len(req.Pins) > maxPins {
-		httpx.Error(w, http.StatusBadRequest, "invalid_input", "pins are too long")
-		return
-	}
-	s := auth.FromContext(r.Context())
-	done(w, r, h.st.Tx(r.Context(), func(tx store.Store) error {
-		return tx.Users().SetPins(r.Context(), s.UserID, req.Pins)
-	}))
+// keyChanged answers a kid that is not the current key any more.
+func keyChanged(w http.ResponseWriter) {
+	httpx.Error(w, http.StatusConflict, "key_changed", "your key changed; log in again")
 }
 
 var errWrongPassword = errors.New("wrong password")
 
-// ChangePassword is POST /api/me/password. The client opened the user's keys
-// with the old password and sends them sealed again with the new one; a kid it
-// leaves out cannot be opened any more. Messages are not touched. Other
-// sessions end, and a reset link the user had stops working.
+// ChangePassword is POST /api/me/password. The client opened the current key
+// with the old password and sends it sealed again with the new one, with its
+// kid. Older keys stop opening from the server; devices keep their own copies.
+// Messages are not touched. Other sessions end, and a reset link the user had
+// stops working.
 func (h *Handler) ChangePassword(w http.ResponseWriter, r *http.Request) {
 	s := auth.FromContext(r.Context())
 	var req struct {
-		OldAuthKey string            `json:"old_auth_key"`
-		AuthKey    string            `json:"auth_key"`
-		Salt       string            `json:"salt"`
-		Locked     map[string]string `json:"locked"` // kid: sealed secret keys
+		OldAuthKey string `json:"old_auth_key"`
+		AuthKey    string `json:"auth_key"`
+		Salt       string `json:"salt"`
+		Kid        string `json:"kid"`
+		Locked     string `json:"locked"`
 	}
 	if !httpx.Decode(w, r, &req) {
 		return
@@ -198,15 +145,9 @@ func (h *Handler) ChangePassword(w http.ResponseWriter, r *http.Request) {
 	old, okOld := b64(req.OldAuthKey, keyLen)
 	authKey, okNew := b64(req.AuthKey, keyLen)
 	salt, okSalt := b64(req.Salt, saltLen)
-	locked, okLocked := map[int64]string{}, true
-	for kid, l := range req.Locked {
-		id, err := strconv.ParseInt(kid, 10, 64)
-		_, ok := b64(l, -1)
-		okLocked = okLocked && ok && err == nil
-		locked[id] = l
-	}
+	_, okLocked := b64(req.Locked, -1)
 	if !okOld || !okNew || !okSalt || !okLocked {
-		httpx.Error(w, http.StatusBadRequest, "invalid_input", "auth keys must be 32 bytes, salt 16, locked by kid, all base64")
+		httpx.Error(w, http.StatusBadRequest, "invalid_input", "auth keys must be 32 bytes, salt 16 and locked set, all base64")
 		return
 	}
 	u, l, ok := h.proven(w, r, old)
@@ -214,18 +155,7 @@ func (h *Handler) ChangePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	keys, err := h.st.Keys().List(ctx, s.UserID)
-	if err != nil {
-		httpx.Internal(w, r, err)
-		return
-	}
-	// a client that sends nothing would lock the user out of every key
-	if n := len(keys); n > 0 && locked[keys[n-1].ID] == "" {
-		httpx.Error(w, http.StatusBadRequest, "invalid_input", "locked must have the newest key")
-		return
-	}
-
-	err = h.st.Tx(ctx, func(tx store.Store) error {
+	err := h.st.Tx(ctx, func(tx store.Store) error {
 		// another change may have committed since the check
 		if cur, err := tx.Users().Login(ctx, u.Email); err != nil || !bytes.Equal(cur.PasswordHash, l.PasswordHash) {
 			return errors.Join(errWrongPassword, err)
@@ -233,19 +163,20 @@ func (h *Handler) ChangePassword(w http.ResponseWriter, r *http.Request) {
 		if err := tx.Users().SetPassword(ctx, s.WorkspaceID, s.UserID, newCred(salt, authKey)); err != nil {
 			return err
 		}
-		if err := tx.Keys().Relock(ctx, s.UserID, locked); err != nil {
+		if err := tx.Keys().Relock(ctx, s.UserID, req.Kid, req.Locked); err != nil {
 			return err
 		}
 		return tx.Sessions().DeleteForUser(ctx, s.UserID, s.ID)
 	})
-	if errors.Is(err, errWrongPassword) {
+	switch {
+	case errors.Is(err, errWrongPassword):
 		httpx.Error(w, http.StatusForbidden, "wrong_password", "the password is wrong")
-		return
-	}
-	if err != nil {
+	case errors.Is(err, store.ErrConflict):
+		keyChanged(w)
+	case err != nil:
 		httpx.Internal(w, r, err)
-		return
+	default:
+		h.hub.Kick(s.UserID, s.ID)
+		w.WriteHeader(http.StatusNoContent)
 	}
-	h.hub.Kick(s.UserID, s.ID)
-	w.WriteHeader(http.StatusNoContent)
 }

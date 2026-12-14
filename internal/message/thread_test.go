@@ -31,7 +31,7 @@ func TestThread(t *testing.T) {
 	bob := member(t, db, admin, ch, "bob@x.co")
 	carol := member(t, db, admin, ch, "carol@x.co")
 
-	root, _, _, err := h.send(ctx, admin, ch, 0, uuid(), "lunch?", nil, nil, false, false)
+	root, _, _, err := h.send(ctx, admin, ch, 0, uuid(), "lunch?", nil, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,14 +50,14 @@ func TestThread(t *testing.T) {
 		return n
 	}
 
-	reply, _, _, err := h.send(ctx, bob, ch, root.ID, uuid(), "yes", nil, nil, false, false)
+	reply, _, _, err := h.send(ctx, bob, ch, root.ID, uuid(), "yes", nil, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if reply.Seq != nil || *reply.ParentID != root.ID {
 		t.Fatalf("reply: %+v", reply)
 	}
-	reply2, _, _, err := h.send(ctx, bob, ch, root.ID, uuid(), fmt.Sprintf("<@%d> too?", carol.UserID), nil, nil, false, false)
+	reply2, _, _, err := h.send(ctx, bob, ch, root.ID, uuid(), fmt.Sprintf("<@%d> too?", carol.UserID), nil, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,9 +102,9 @@ func TestThread(t *testing.T) {
 	}
 
 	// no replies to replies, to other channels or to unknown messages
-	other, _, _, _ := h.send(ctx, admin, channels[1], 0, uuid(), "elsewhere", nil, nil, false, false)
+	other, _, _, _ := h.send(ctx, admin, channels[1], 0, uuid(), "elsewhere", nil, nil, false)
 	for _, parent := range []int64{reply.ID, other.ID, 999999} {
-		if _, _, _, err := h.send(ctx, bob, ch, parent, uuid(), "x", nil, nil, false, false); err != errBadParent {
+		if _, _, _, err := h.send(ctx, bob, ch, parent, uuid(), "x", nil, nil, false); err != errBadParent {
 			t.Fatalf("parent %d: %v", parent, err)
 		}
 	}

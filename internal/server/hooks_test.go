@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -258,7 +261,7 @@ func TestHookAdmin(t *testing.T) {
 		t.Fatalf("create: %d %v", code, out)
 	}
 	id, token := out["id"].(string), out["token"].(string)
-	if _, _, signed := newHook(t, srv, admin, general, "s3cret"); signed == "" {
+	if _, _, signed := newHook(t, srv, admin, general, "s3cret-s3cret-16"); signed == "" {
 		t.Fatal("no bot user")
 	}
 	// the bot user is in the user list as a bot
@@ -399,9 +402,9 @@ func TestHookSignature(t *testing.T) {
 	srv, _ := newServer(t)
 	admin := setup(t, srv)
 	general := channels(t, srv, admin)["general"]["id"].(string)
-	_, token, _ := newHook(t, srv, admin, general, "s3cret")
+	_, token, _ := newHook(t, srv, admin, general, "s3cret-s3cret-16")
 	sign := func(b []byte) string {
-		m := hmac.New(sha256.New, []byte("s3cret"))
+		m := hmac.New(sha256.New, []byte("s3cret-s3cret-16"))
 		m.Write(b)
 		return hex.EncodeToString(m.Sum(nil))
 	}
@@ -423,7 +426,7 @@ func TestHookSignature(t *testing.T) {
 		{"github bad", "github", push, []string{"X-GitHub-Event", "push", "X-Hub-Signature-256", "sha256=" + sign([]byte("x"))}, 401},
 		{"github without sha256=", "github", push, []string{"X-GitHub-Event", "push", "X-Hub-Signature-256", sign(push)}, 401},
 		{"github missing", "github", push, []string{"X-GitHub-Event", "push"}, 401},
-		{"gitlab good", "gitlab", pipeline, []string{"X-Gitlab-Event", "Pipeline Hook", "X-Gitlab-Token", "s3cret"}, 200},
+		{"gitlab good", "gitlab", pipeline, []string{"X-Gitlab-Event", "Pipeline Hook", "X-Gitlab-Token", "s3cret-s3cret-16"}, 200},
 		{"gitlab bad", "gitlab", pipeline, []string{"X-Gitlab-Event", "Pipeline Hook", "X-Gitlab-Token", "s3cre"}, 401},
 		{"sentry good", "sentry", alert, []string{"Sentry-Hook-Resource", "event_alert", "Sentry-Hook-Signature", sign(alert)}, 200},
 		{"sentry bad", "sentry", alert, []string{"Sentry-Hook-Resource", "event_alert", "Sentry-Hook-Signature", sign(push)}, 401},
@@ -433,6 +436,19 @@ func TestHookSignature(t *testing.T) {
 		code, body, _ := hookPost(t, srv, "/hooks/"+token+"/"+c.kind, c.body, c.headers...)
 		if code != c.code || code == 401 && !strings.Contains(body, `"error":"bad_signature"`) || code == 200 && body != "ok" {
 			t.Errorf("%s: %d %s", c.name, code, body)
+		}
+	}
+	// github and sentry sign the body alone: a replay with new unsigned headers is a duplicate
+	for _, c := range []struct {
+		kind    string
+		body    []byte
+		headers []string
+	}{
+		{"github", push, []string{"X-GitHub-Event", "push", "X-Hub-Signature-256", "sha256=" + sign(push), "X-GitHub-Delivery", "new"}},
+		{"sentry", alert, []string{"Sentry-Hook-Resource", "event_alert", "Sentry-Hook-Signature", sign(alert), "Sentry-Hook-Timestamp", "1"}},
+	} {
+		if code, b, _ := hookPost(t, srv, "/hooks/"+token+"/"+c.kind, c.body, c.headers...); code != 200 || b != "duplicate" {
+			t.Errorf("%s replay: %d %s", c.kind, code, b)
 		}
 	}
 }
@@ -464,10 +480,10 @@ func TestHookSecretClosesUnsignedKinds(t *testing.T) {
 	srv, _ := newServer(t)
 	admin := setup(t, srv)
 	general := channels(t, srv, admin)["general"]["id"].(string)
-	_, token, _ := newHook(t, srv, admin, general, "s3cret")
+	_, token, _ := newHook(t, srv, admin, general, "s3cret-s3cret-16")
 	before := len(lastMessages(t, srv, admin, general))
 	for _, path := range []string{"/hooks/" + token, "/hooks/" + token + "/slack"} {
-		code, body, _ := hookPost(t, srv, path, []byte(`{"text":"hi"}`), "X-Hub-Signature-256", "sha256=00", "X-Gitlab-Token", "s3cret")
+		code, body, _ := hookPost(t, srv, path, []byte(`{"text":"hi"}`), "X-Hub-Signature-256", "sha256=00", "X-Gitlab-Token", "s3cret-s3cret-16")
 		if code != 401 || !strings.Contains(body, `"error":"bad_signature"`) {
 			t.Errorf("%s: %d %s", path, code, body)
 		}
@@ -476,7 +492,7 @@ func TestHookSecretClosesUnsignedKinds(t *testing.T) {
 		t.Fatalf("unsigned kinds posted: %d then %d", before, n)
 	}
 	push := []byte(`{"ref":"refs/heads/m","sender":{"login":"ada"},"repository":{"full_name":"a/b"}}`)
-	m := hmac.New(sha256.New, []byte("s3cret"))
+	m := hmac.New(sha256.New, []byte("s3cret-s3cret-16"))
 	m.Write(push)
 	code, body, _ := hookPost(t, srv, "/hooks/"+token+"/github", push, "X-GitHub-Event", "push", "X-Hub-Signature-256", "sha256="+hex.EncodeToString(m.Sum(nil)))
 	if code != 200 || body != "ok" || len(lastMessages(t, srv, admin, general)) != before+1 {
@@ -604,8 +620,8 @@ func TestHookRawJSONAsForm(t *testing.T) {
 		t.Fatalf("posted: %d then %d", before, n)
 	}
 
-	_, signed, _ := newHook(t, srv, admin, general, "s3cret")
-	m := hmac.New(sha256.New, []byte("s3cret"))
+	_, signed, _ := newHook(t, srv, admin, general, "s3cret-s3cret-16")
+	m := hmac.New(sha256.New, []byte("s3cret-s3cret-16"))
 	m.Write(pr)
 	if code, body, _ := hookPost(t, srv, "/hooks/"+signed+"/github", pr, "X-GitHub-Event", "pull_request", "Content-Type", ct,
 		"X-Hub-Signature-256", "sha256="+hex.EncodeToString(m.Sum(nil))); code != 200 || body != "ok" {
@@ -623,15 +639,78 @@ func TestHookBadSignatureKeepsBucket(t *testing.T) {
 	if code, out := call(t, srv, "PATCH", "/api/admin/settings", admin, map[string]any{"webhook.per_s": 1}); code != 200 {
 		t.Fatalf("settings: %d %v", code, out)
 	}
-	_, token, _ := newHook(t, srv, admin, general, "s3cret")
+	_, token, _ := newHook(t, srv, admin, general, "s3cret-s3cret-16")
 	body := []byte(`{"text":"hi"}`)
 	for range 5 {
 		if code, b, _ := hookPost(t, srv, "/hooks/"+token+"/gitlab", body, "X-Gitlab-Token", "nope"); code != 401 {
 			t.Fatalf("bad: %d %s", code, b)
 		}
 	}
-	if code, b, _ := hookPost(t, srv, "/hooks/"+token+"/gitlab", body, "X-Gitlab-Token", "s3cret"); code != 200 {
+	if code, b, _ := hookPost(t, srv, "/hooks/"+token+"/gitlab", body, "X-Gitlab-Token", "s3cret-s3cret-16"); code != 200 {
 		t.Fatalf("good after bad ones: %d %s", code, b)
+	}
+}
+
+// Bad signatures have a small bucket per webhook and address: past 30 that address gets 429.
+func TestHookBadSignatureLimit(t *testing.T) {
+	t.Parallel()
+	srv, _ := newServer(t)
+	admin := setup(t, srv)
+	general := channels(t, srv, admin)["general"]["id"].(string)
+	_, token, _ := newHook(t, srv, admin, general, "s3cret-s3cret-16")
+	body := []byte(`{"text":"hi"}`)
+	for range 30 {
+		if code, b, _ := hookPost(t, srv, "/hooks/"+token+"/gitlab", body, "X-Gitlab-Token", "nope"); code != 401 {
+			t.Fatalf("bad: %d %s", code, b)
+		}
+	}
+	for _, secret := range []string{"nope", "s3cret-s3cret-16"} {
+		code, b, h := hookPost(t, srv, "/hooks/"+token+"/gitlab", body, "X-Gitlab-Token", secret)
+		if code != 429 || h.Get("Retry-After") == "" {
+			t.Fatalf("%s after 30 bad: %d %s", secret, code, b)
+		}
+	}
+}
+
+// A plain secret needs 16 characters when set; a short one already saved still works.
+func TestHookShortSecret(t *testing.T) {
+	t.Parallel()
+	srv, db := newServer(t)
+	admin := setup(t, srv)
+	general := channels(t, srv, admin)["general"]["id"].(string)
+	code, out := call(t, srv, "POST", "/api/admin/webhooks", admin, map[string]any{"channel_id": general, "name": "x", "secret": "short"})
+	if code != 400 || out["error"] != "invalid_input" {
+		t.Fatalf("short on create: %d %v", code, out)
+	}
+	id, token, _ := newHook(t, srv, admin, general, "s3cret-s3cret-16")
+	if _, err := db.DB().Exec("UPDATE webhooks SET secret = 'short' WHERE id = ?", id); err != nil {
+		t.Fatal(err)
+	}
+	if code, out := call(t, srv, "PATCH", "/api/admin/webhooks/"+id, admin, map[string]any{"secret": "short"}); code != 400 {
+		t.Fatalf("short on update: %d %v", code, out)
+	}
+	if code, out := call(t, srv, "PATCH", "/api/admin/webhooks/"+id, admin, map[string]any{"name": "renamed"}); code != 200 {
+		t.Fatalf("rename with a short saved secret: %d %v", code, out)
+	}
+	if code, b, _ := hookPost(t, srv, "/hooks/"+token+"/gitlab", []byte(`{"text":"hi"}`), "X-Gitlab-Token", "short"); code != 200 {
+		t.Fatalf("saved short secret: %d %s", code, b)
+	}
+}
+
+// A duplicate is answered before the bucket, so it costs no token.
+func TestHookDuplicateKeepsBucket(t *testing.T) {
+	t.Parallel()
+	srv, _ := newServer(t)
+	admin := setup(t, srv)
+	general := channels(t, srv, admin)["general"]["id"].(string)
+	if code, out := call(t, srv, "PATCH", "/api/admin/settings", admin, map[string]any{"webhook.per_s": 2}); code != 200 {
+		t.Fatalf("settings: %d %v", code, out)
+	}
+	_, token, _ := newHook(t, srv, admin, general, "")
+	for _, c := range []struct{ key, want string }{{"k1", "ok"}, {"k1", "duplicate"}, {"k1", "duplicate"}, {"k2", "ok"}} {
+		if code, b, _ := hookPost(t, srv, "/hooks/"+token, []byte(`{"text":"hi"}`), "Idempotency-Key", c.key); code != 200 || b != c.want {
+			t.Fatalf("%s: %d %s, want %s", c.key, code, b, c.want)
+		}
 	}
 }
 
@@ -717,7 +796,7 @@ func TestHookUpdate(t *testing.T) {
 	id, token, user := newHook(t, srv, admin, general, "")
 	path := "/api/admin/webhooks/" + id
 
-	code, out := call(t, srv, "PATCH", path, admin, map[string]any{"name": " Deploys ", "channel_id": ci, "secret": "s3cret"})
+	code, out := call(t, srv, "PATCH", path, admin, map[string]any{"name": " Deploys ", "channel_id": ci, "secret": "s3cret-s3cret-16"})
 	if code != 200 || out["name"] != "Deploys" || out["channel_id"] != ci || out["has_secret"] != true || out["token"] != nil {
 		t.Fatalf("update: %d %v", code, out)
 	}
@@ -818,8 +897,194 @@ func TestHookGitLabSigningToken(t *testing.T) {
 		}
 	}
 	// the secret token still works for hooks made the old way
-	_, plain, _ := newHook(t, srv, admin, general, "s3cret")
-	if code, b, _ := hookPost(t, srv, "/hooks/"+plain+"/gitlab", body, "X-Gitlab-Event", "Pipeline Hook", "X-Gitlab-Token", "s3cret"); code != 200 {
+	_, plain, _ := newHook(t, srv, admin, general, "s3cret-s3cret-16")
+	if code, b, _ := hookPost(t, srv, "/hooks/"+plain+"/gitlab", body, "X-Gitlab-Event", "Pipeline Hook", "X-Gitlab-Token", "s3cret-s3cret-16"); code != 200 {
 		t.Errorf("secret token: %d %s", code, b)
+	}
+	// a hook with both tokens in GitLab still checks the secret token it saved
+	if code, b, _ := hookPost(t, srv, "/hooks/"+plain+"/gitlab", body, "X-Gitlab-Event", "Pipeline Hook", "X-Gitlab-Token", "s3cret-s3cret-16",
+		"Webhook-Signature", "v1,AAAA", "Webhook-Timestamp", now); code != 200 {
+		t.Errorf("secret token with a signature too: %d %s", code, b)
+	}
+}
+
+// The v1 and v2a examples of the Standard Webhooks spec.
+func TestStandardSignedSpec(t *testing.T) {
+	const (
+		ep   = "ep_2fVZdC8Kx9TR4ZoCqHWt3NnLgRb"
+		pub  = "whpk_uWKK13PfwqyOgrqT0OrWKcS2uVD7e89+oUKnkoPjx7w="
+		old  = "whpk_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+		sig  = "v2a,kG9XaxZjAEpKB8KeQQb5G1Xp73YH5Rf5gxoWe7cg1kYMiyspdtZXe9w+dAwKeOurAwxfqmlOG/QR4m9s37DzAg=="
+		body = `{"type":"contact.created","timestamp":"2022-11-03T20:26:10.344522Z","data":{"id":"1f81eb52-5198-4599-803e-771906343485"}}`
+	)
+	at := time.Unix(1674087231, 0)
+	for _, c := range []struct {
+		name, secret, sig, body string
+		now                     time.Time
+		want                    bool
+	}{
+		{"v2a", ep + " " + pub, sig, body, at, true},
+		{"second key, after other signatures", ep + " " + old + " " + pub, "v1,abc v2a v2a,AAAA v2a,! " + sig, body, at, true},
+		{"other endpoint", "ep_other " + pub, sig, body, at, false},
+		{"other key", ep + " " + old, sig, body, at, false},
+		{"other body", ep + " " + pub, sig, body + " ", at, false},
+		{"old", ep + " " + pub, sig, body, at.Add(6 * time.Minute), false},
+		{"as v1a", ep + " " + pub, strings.Replace(sig, "v2a", "v1a", 1), body, at, false},
+		{"no endpoint id", pub, sig, body, at, false},
+	} {
+		h := http.Header{}
+		h.Set("Webhook-Id", "msg_2KWPBgLlAfxdpx2AI54pPJ85f4W")
+		h.Set("Webhook-Timestamp", "1674087231")
+		h.Set("Webhook-Signature", c.sig)
+		if got := standardSigned(c.secret, h, []byte(c.body), c.now); got != c.want {
+			t.Errorf("%s: %v", c.name, got)
+		}
+	}
+	// a public key is known to anyone, so it must not pass as an hmac key or a token
+	secret := ep + " " + pub
+	m := hmac.New(sha256.New, []byte(secret))
+	m.Write([]byte(body))
+	sum := hex.EncodeToString(m.Sum(nil))
+	h := http.Header{}
+	h.Set("X-Hub-Signature-256", "sha256="+sum)
+	h.Set("X-Gitlab-Token", secret)
+	h.Set("Sentry-Hook-Resource", "issue")
+	h.Set("Sentry-Hook-Signature", sum)
+	for _, kind := range []string{"github", "gitlab", "sentry", "standard", ""} {
+		if hookSigned(kind, &secret, h, []byte(body)) {
+			t.Errorf("%q passed with the public key", kind)
+		}
+	}
+	for s, ok := range map[string]bool{
+		secret: true, secret + " " + old: true, "plain": false, "a-plain-secret-16": true, "whsec_x": true,
+		pub: false, pub + " " + ep: false, "a.b " + pub: false, ep + " whpk_AAAA": false, ep + " x " + pub: false,
+	} {
+		if msg := hookInvalid(1, "n", s); (msg == "") != ok {
+			t.Errorf("%s: %q", s, msg)
+		}
+	}
+}
+
+// The test vector of the Standard Webhooks libraries: our check matches theirs.
+func TestStandardSignedVector(t *testing.T) {
+	h := http.Header{}
+	h.Set("Webhook-Id", "msg_p5jXN8AQM9LWM0D4loKWxJek")
+	h.Set("Webhook-Timestamp", "1614265330")
+	h.Set("Webhook-Signature", "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE=")
+	at := time.Unix(1614265330, 0)
+	if !standardSigned("whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw", h, []byte(`{"test": 2432232314}`), at) {
+		t.Fatal("vector does not verify")
+	}
+	if standardSigned("whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw", h, []byte(`{"test": 2432232315}`), at) {
+		t.Fatal("other body verifies")
+	}
+}
+
+func TestStandardHook(t *testing.T) {
+	for _, c := range []struct{ name, body, want string }{
+		{"data", `{"type":"user.created","timestamp":"2026-12-02T10:00:00Z","data":{"name":"Ada *x*","id":7,"admin":true,"url":"https://x.co/u/7","tags":["a"],"meta":{"a":1},"gone":null,"blank":" "}}`,
+			"**user.created**\n- admin: true\n- id: 7\n- name: Ada \\*x\\*\n- url: https://x.co/u/7"},
+		{"squashed", `{"type":"invoice.paid","timestamp":"t","amount":12.5}`, "**invoice.paid**\n- amount: 12.5"},
+		{"data not an object", `{"type":"ping","data":"x"}`, "**ping**"},
+		{"long value", `{"type":"t","data":{"v":"` + strings.Repeat("é", 120) + `"}}`, "**t**\n- v: " + strings.Repeat("é", 100) + "…"},
+		{"type escaped", `{"type":"a_b*c"}`, "**a\\_b\\*c**"},
+	} {
+		if got, err := standardHook(nil, []byte(c.body)); err != nil || got != c.want {
+			t.Errorf("%s: %q %v\nwant %q", c.name, got, err, c.want)
+		}
+	}
+	many := `{"type":"t","data":{`
+	for i := range 15 {
+		many += fmt.Sprintf(`"k%02d":%d,`, i, i)
+	}
+	if got, _ := standardHook(nil, []byte(strings.TrimSuffix(many, ",")+"}}")); strings.Count(got, "\n- ") != 10 {
+		t.Errorf("more than 10 fields: %q", got)
+	}
+	for _, body := range []string{`[1]`, `{"data":{}}`, `{"type":" "}`, `{"type":3}`} {
+		if _, err := standardHook(nil, []byte(body)); err == nil {
+			t.Errorf("%s: no error", body)
+		}
+	}
+}
+
+// /standard checks the v1 signature with any secret, like GitLab's signing token.
+func TestHookStandardKind(t *testing.T) {
+	t.Parallel()
+	srv, _ := newServer(t)
+	admin := setup(t, srv)
+	unlimited(t, srv, admin)
+	general := channels(t, srv, admin)["general"]["id"].(string)
+	key := []byte("0123456789abcdef0123456789abcdef")
+	_, token, _ := newHook(t, srv, admin, general, "whsec_"+base64.StdEncoding.EncodeToString(key))
+	body := []byte(`{"type":"order.paid","data":{"total":"12 EUR"}}`)
+	now := strconv.FormatInt(time.Now().Unix(), 10)
+	m := hmac.New(sha256.New, key)
+	m.Write([]byte("msg_1." + now + "."))
+	m.Write(body)
+	sig := "v1," + base64.StdEncoding.EncodeToString(m.Sum(nil))
+	h := []string{"Webhook-Id", "msg_1", "Webhook-Timestamp", now, "Webhook-Signature", sig}
+	if code, b, _ := hookPost(t, srv, "/hooks/"+token+"/standard", body, h...); code != 200 || b != "ok" {
+		t.Fatalf("signed: %d %s", code, b)
+	}
+	if got := lastMessages(t, srv, admin, general); got[len(got)-1]["body"] != "**order.paid**\n- total: 12 EUR" {
+		t.Fatalf("message: %v", got[len(got)-1]["body"])
+	}
+	if code, b, _ := hookPost(t, srv, "/hooks/"+token+"/standard", body, h...); code != 200 || b != "duplicate" {
+		t.Errorf("again: %d %s", code, b)
+	}
+	if code, b, _ := hookPost(t, srv, "/hooks/"+token+"/standard", body, "Webhook-Id", "msg_2", "Webhook-Timestamp", now); code != 401 {
+		t.Errorf("unsigned: %d %s", code, b)
+	}
+}
+
+// Posts sent at once each hold a bad signature token, so they cannot all pass the gate.
+func TestHookBadSignatureAtOnce(t *testing.T) {
+	t.Parallel()
+	srv, _ := newServer(t)
+	admin := setup(t, srv)
+	general := channels(t, srv, admin)["general"]["id"].(string)
+	_, token, _ := newHook(t, srv, admin, general, "s3cret-s3cret-16")
+	// the bodies stay open until every post is past the gate
+	var wg sync.WaitGroup
+	var bad atomic.Int32
+	writers := make([]*io.PipeWriter, 80)
+	for i := range writers {
+		pr, pw := io.Pipe()
+		writers[i] = pw
+		wg.Go(func() {
+			req, _ := http.NewRequest("POST", srv.URL+"/hooks/"+token+"/gitlab", pr)
+			req.Header.Set("X-Gitlab-Token", "nope")
+			if resp, err := http.DefaultClient.Do(req); err == nil {
+				if resp.StatusCode == 401 {
+					bad.Add(1)
+				}
+				resp.Body.Close()
+			}
+		})
+	}
+	time.Sleep(500 * time.Millisecond)
+	for _, pw := range writers {
+		go func() { pw.Write([]byte(`{"text":"hi"}`)); pw.Close() }()
+	}
+	wg.Wait()
+	if n := bad.Load(); n > 31 {
+		t.Fatalf("%d bad signatures were checked", n)
+	}
+}
+
+func TestBadSigKeyGroupsIPv6(t *testing.T) {
+	key := func(hook int64, addr string) int64 {
+		r := httptest.NewRequest("POST", "/", nil)
+		r.RemoteAddr = addr
+		return badSigKey(hook, r)
+	}
+	if key(1, "[2001:db8::1]:1") != key(1, "[2001:db8::ffff]:2") {
+		t.Fatal("one /64 got two buckets")
+	}
+	if key(1, "[2001:db8::1]:1") == key(1, "[2001:db8:0:1::1]:1") || key(1, "10.0.0.1:1") == key(1, "10.0.0.2:1") {
+		t.Fatal("two clients share a bucket")
+	}
+	if key(1, "10.0.0.1:1") == key(2, "10.0.0.1:1") {
+		t.Fatal("two webhooks share a bucket")
 	}
 }

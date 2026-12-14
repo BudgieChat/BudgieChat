@@ -39,7 +39,7 @@ export interface Limits {
   'upload.image_max_px': number
   'avatar.max_kb': number
   'avatar.max_px': number
-  'message.max_chars': number
+  'message.max_chars'?: number // the server's default when missing, see maxChars
   'dm.max_members': number
 }
 
@@ -95,14 +95,15 @@ export interface Reaction {
   user_ids: string[]
 }
 
-// An encrypted message: see crypto.ts.
+// An encrypted message, v6: see crypto.ts.
 export interface Envelope {
-  v: 1
-  kid: string
+  v: 6
+  kid: string // the sender's
   nonce: string
   ct: string
+  kc: string // commits to the message key
+  keys: { user_id: string; kid: string; enc: string }[] // the key sealed to each recipient
   sig: string
-  keys: { user_id: string; kid: string; enc: string }[]
 }
 
 // The markdown tree parse() in markdown.ts builds from a body.
@@ -132,6 +133,9 @@ export interface Message {
   channel_id: string
   user_id: string
   parent_id: string | null // thread root, null for top level messages
+  // a reply's root: who wrote it and its client_id, as the server says; a signature covers them
+  parent_user_id?: string
+  parent_client_id?: string
   seq: number | null // null for thread replies
   client_id: string
   body: string
@@ -192,9 +196,6 @@ export type ServerEvent =
   | { type: 'typing'; channel_id: string; root_id?: string; user_id: string }
   | { type: 'license.updated' }
   | { type: 'dnd.digest'; count: number; notify: boolean }
-  | { type: 'key_request'; channel_id: string; user_id: string; kid: string }
-  | { type: 'key_request.closed'; channel_id: string; user_id: string }
-  | { type: 'key_request.given'; channel_id: string; user_id: string; by: string }
 
 export interface Device {
   platform: 'web' | 'ios' | 'android' | 'macos'
@@ -212,6 +213,7 @@ export interface NewKey {
   box: string
   sign: string
   locked: string
+  recovery_locked: string
 }
 
 // What a request that sets a password carries.
@@ -229,6 +231,7 @@ export interface LoginResult {
 
 export interface KeyRecord extends PublicKey {
   locked: string | null
+  recovery_locked?: string | null
   created_at?: string
 }
 
@@ -274,11 +277,4 @@ export interface StorageUse {
   storage: string
   files: number
   bytes: number
-}
-
-export interface KeyRequestInfo {
-  channel_id: string
-  user_id: string
-  kid: string
-  created_at?: string
 }

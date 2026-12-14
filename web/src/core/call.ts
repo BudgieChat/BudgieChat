@@ -95,6 +95,7 @@ const ERRORS: Record<string, string> = {
   forbidden: 'You cannot join this call.',
   full: 'This call is full.',
   failed: 'Could not start the call.',
+  too_many_calls: 'You started too many calls. Try again in a minute.',
   removed: 'You left this conversation, so the call ended.',
   idle: 'The call ended because nobody spoke for 30 minutes.',
   shutdown: 'The server is restarting. Join again in a moment.',
@@ -200,7 +201,23 @@ export class CallClient {
   socketLost() {
     if (this.channel && !this.socketLostAt) this.note('socket_lost')
 
-    if (!this.socketLostAt) this.socketLostAt = this.host.now()
+    if (this.socketLostAt) return
+
+    const at = (this.socketLostAt = this.host.now())
+
+    // the socket may never come back, the mic and screen still go at the deadline
+    this.host.later(() => {
+      if (this.socketLostAt === at) this.lostTooLong()
+    }, REJOIN_WITHIN)
+  }
+
+  private lostTooLong() {
+    if (!this.channel || this.status === 'idle') return
+
+    this.attempt++
+    this.reset()
+    this.error = 'You lost the connection and left the call.'
+    this.host.changed()
   }
 
   // Goes to the server with the next stats frame, also from a later connection.
@@ -222,14 +239,7 @@ export class CallClient {
 
     if (!this.channel || this.status === 'idle') return
 
-    if (lostFor > REJOIN_WITHIN) {
-      this.attempt++
-      this.reset()
-      this.error = 'You lost the connection and left the call.'
-      this.host.changed()
-
-      return
-    }
+    if (lostFor > REJOIN_WITHIN) return this.lostTooLong()
 
     this.closeConnection()
     this.status = 'reconnecting'

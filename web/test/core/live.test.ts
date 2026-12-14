@@ -8,6 +8,7 @@ import { afterAll, afterEach, beforeAll, expect, it } from 'vitest'
 import { createClient, type Client } from '../../src/core/client'
 import type { KeyValueStore, Platform, SocketLike } from '../../src/core/adapters'
 import type { LoginResult } from '../../src/core/types'
+import type { Plain } from '../../src/core/e2e'
 import { accounts, checkServer, normalizeServer } from '../../src/core/accounts'
 
 const backend = new URL('../../../', import.meta.url).pathname
@@ -65,9 +66,11 @@ function platform(): Platform {
   }
 }
 
+// secure: the server is on 127.0.0.1 over http, but the test plays an app on https
 const newClient = (token: string | null = null) =>
   createClient({
     server,
+    secure: true,
     token,
     device: { platform: 'macos', name: 'core test' },
     platform: platform(),
@@ -95,7 +98,11 @@ let setUp: {
   after: unknown
   keyCount: number
   hasKey: boolean
+  noRecovery: boolean
 }
+// the recovery code setup showed; the others are saved at once
+let adaCode = ''
+const saved = async () => {}
 
 beforeAll(async () => {
   if (!hasGo) return
@@ -128,14 +135,17 @@ beforeAll(async () => {
   const before = await checkServer(look, normalizeServer(server))
 
   admin = newClient()
-  const res = await admin.auth.setup({
-    workspace_name: 'Acme',
-    email: 'ada@example.com',
-    display_name: 'Ada',
-    nick: 'ada',
-    setup_code: setupCode,
-    password: 'Correct-horse-1',
-  })
+  const res = await admin.auth.setup(
+    {
+      workspace_name: 'Acme',
+      email: 'ada@example.com',
+      display_name: 'Ada',
+      nick: 'ada',
+      setup_code: setupCode,
+      password: 'Correct-horse-1',
+    },
+    async (code) => void (adaCode = code),
+  )
 
   setUp = {
     before,
@@ -143,6 +153,7 @@ beforeAll(async () => {
     after: await checkServer(look, server),
     keyCount: admin.get().e2e.keyCount,
     hasKey: admin.e2e.hasMyKey(),
+    noRecovery: admin.get().e2e.noRecovery,
   }
   // every test invites its own people
   await admin.api.patchSettings({ 'write.burst': 1000, 'write.per_min': 6000 })
@@ -169,12 +180,16 @@ async function person(name: string, password = 'Battery-staple-2') {
   const email = `${name.toLowerCase()}${n}@example.com`
   const invite = await admin.api.createInvite({ role: 'member', email })
   const client = newClient()
-  const res = await client.auth.acceptInvite(invite.token, {
-    email,
-    display_name: name,
-    nick: `${name.toLowerCase()}${n}`,
-    password,
-  })
+  const res = await client.auth.acceptInvite(
+    invite.token,
+    {
+      email,
+      display_name: name,
+      nick: `${name.toLowerCase()}${n}`,
+      password,
+    },
+    saved,
+  )
 
   running.push(client)
 
@@ -215,6 +230,9 @@ it.runIf(hasGo)('sets up a server, and sees it needs no setup after', () => {
   // the keys of the new password opened on this device
   expect(setUp.keyCount).toBe(1)
   expect(setUp.hasKey).toBe(true)
+  // the code was shown before the request, and the server keeps its lock
+  expect(adaCode).toMatch(/^[0-9A-Z]{4}(-[0-9A-Z]{4}){5}-[0-9A-Z]{2}$/)
+  expect(setUp.noRecovery).toBe(false)
 })
 
 it.runIf(hasGo)('stores the account under the workspace uid', async () => {
@@ -241,12 +259,16 @@ it.runIf(hasGo)(
     const ada = await started(admin)
     const invite = await ada.api.createInvite({ role: 'member', email: 'bob@example.com' })
     const bob = newClient()
-    const res = await bob.auth.acceptInvite(invite.token, {
-      email: 'bob@example.com',
-      display_name: 'Bob',
-      nick: 'bob',
-      password: 'Battery-staple-2',
-    })
+    const res = await bob.auth.acceptInvite(
+      invite.token,
+      {
+        email: 'bob@example.com',
+        display_name: 'Bob',
+        nick: 'bob',
+        password: 'Battery-staple-2',
+      },
+      saved,
+    )
 
     expect(res.user.display_name).toBe('Bob')
     await started(bob)
@@ -290,6 +312,58 @@ it.runIf(hasGo)(
 
     // a search finds it
     await until(async () => (await bob.api.search('hello')).messages.length)
+  },
+  30000,
+)
+
+it.runIf(hasGo)(
+  'writes an encrypted dm the server takes, and the other side opens it, its reply and its edit',
+  async () => {
+    const { ada, bob } = await pair()
+    const bobId = bob.get().me!.id
+    const dm = await ada.state.openDm([bobId])
+    const data = new TextEncoder().encode('a secret file')
+    const up = await ada.state.upload(dm.id, {
+      name: 'plan.txt',
+      mime: 'text/plain',
+      size: data.length,
+      data,
+      bytes: async () => data,
+    })
+
+    ada.state.send(dm.id, null, 'hello bob', [
+      { id: up.file.id, name: 'plan.txt', sealed: up.sealed },
+    ])
+    await until(() => !ada.get().pending[`c:${dm.id}`]?.length)
+    expect(ada.get().pending[`c:${dm.id}`] ?? []).toEqual([])
+    await until(() => bob.get().channels[dm.id])
+    await bob.state.openChannel(dm.id)
+    await until(() => bob.get().pages[dm.id]?.list.length)
+    const m = bob.get().pages[dm.id].list.at(-1)!
+
+    // the server got no text, and bob reads it
+    expect(m.body).toBe('')
+    await until(() => typeof bob.e2e.plainOf(m) === 'object')
+    const opened = bob.e2e.plainOf(m) as Plain
+
+    expect(opened.body).toBe('hello bob')
+    expect(await bob.state.openSealedFile(opened.files![0])).toEqual(data)
+
+    // a reply in its thread, and ada's edit keeps the file
+    await bob.state.openThread(m.id, dm.id)
+    bob.state.send(dm.id, m.id, 'got it')
+    await ada.state.openThread(m.id, dm.id)
+    await until(() => ada.get().threads[m.id]?.replies.length)
+    expect(ada.e2e.plainOf(ada.get().threads[m.id].replies[0])).toEqual({
+      body: 'got it',
+      files: [],
+    })
+    await ada.state.editMessage(ada.get().threads[m.id].root, 'hello bob, again')
+    await until(
+      () =>
+        (bob.e2e.plainOf(bob.get().pages[dm.id].list.at(-1)!) as Plain).body === 'hello bob, again',
+    )
+    expect((bob.e2e.plainOf(bob.get().pages[dm.id].list.at(-1)!) as Plain).files).toHaveLength(1)
   },
   30000,
 )
@@ -371,6 +445,36 @@ it.runIf(hasGo)(
     expect(res.token).toBeTruthy()
     // the same key pair opens with the new password
     expect(again.get().e2e.keyCount).toBe(1)
+    expect(again.get().e2e.alarm).toBe(false)
+  },
+  60000,
+)
+
+it.runIf(hasGo)(
+  'makes a new recovery code that opens the key from a reset link, or resets without it',
+  async () => {
+    const { client: bob, email, res } = await person('Bob', 'Battery-staple-2')
+    let code = ''
+
+    await bob.auth.newRecoveryCode(email, 'Battery-staple-2', async (c) => void (code = c))
+    const { token } = await admin.api.resetLink(res.user.id)
+    const anon = newClient()
+    const { key } = await anon.api.resetKey(token)
+    const c = await anon.e2e.crypto()
+    const opened = c.opened(
+      c.unlock(key!.recovery_locked!, c.recoveryKey(c.parseRecoveryCode(code)!))!,
+    )
+
+    expect(opened.kid).toBe(bob.e2e.myKey()!.kid)
+    expect(key!.kid).toBe(opened.kid)
+
+    // the web resets without the code: a new key, which a login on bob's device adds
+    await anon.auth.resetPassword(token, email, 'Battery-staple-4', saved)
+    expect(anon.e2e.myKey()!.kid).not.toBe(opened.kid)
+    await bob.auth.login(email, 'Battery-staple-4')
+    expect(bob.get().e2e.keyCount).toBe(2)
+    expect(bob.e2e.keyAlarm()).toBe(false)
+    expect(bob.e2e.myKey()!.kid).toBe(anon.e2e.myKey()!.kid)
   },
   60000,
 )

@@ -991,8 +991,10 @@
               bind:value={hookSecret}
             />
             <p id="hook-secret-hint" class="text-xs text-meta">
-              With a secret, only the /github, /gitlab and /sentry URLs work. GitLab takes its
-              signing token or a secret token.
+              With a secret, only the /github, /gitlab, /sentry and /standard URLs work. GitLab
+              takes its signing token or a secret token. For a Standard Webhooks sender with public
+              keys, enter its endpoint ID, a space, then the whpk_ key. Any other secret needs 16
+              characters or more.
             </p>
           </div>
           <button class="btn btn-primary h-11 px-5" disabled={!hookName.trim() || hookBusy}
@@ -1015,7 +1017,8 @@
               >
             </div>
             <p class="text-xs text-meta">
-              Shown once. Add /github, /gitlab or /sentry to the URL for those services.
+              Shown once. Add /github, /gitlab or /sentry to the URL for those services, /standard
+              for one that sends Standard Webhooks.
             </p>
           </div>
         {/if}

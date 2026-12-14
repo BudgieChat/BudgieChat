@@ -54,6 +54,13 @@ func newHookLimit(st *settings.Store) *writeLimit {
 	return &writeLimit{limits: limits, now: time.Now, users: map[int64]*writeBucket{}}
 }
 
+// newBadSigLimit counts bad signatures of a webhook and address: 30 at once (a
+// sender's posts in flight hold one each), then 10 a minute.
+func newBadSigLimit() *writeLimit {
+	limits := func(int64) (int, int) { return 30, 10 }
+	return &writeLimit{limits: limits, now: time.Now, users: map[int64]*writeBucket{}}
+}
+
 func (l *writeLimit) wrap(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		s := auth.FromContext(r.Context())
@@ -76,6 +83,16 @@ func (l *writeLimit) take(ws, userID int64) time.Duration { return l.use(ws, use
 // wait is take that keeps the token: a request is turned away before its body is
 // read, and only one that passes its checks pays.
 func (l *writeLimit) wait(ws, userID int64) time.Duration { return l.use(ws, userID, false) }
+
+// give returns a token that take spent.
+func (l *writeLimit) give(ws, userID int64) {
+	n, _ := l.limits(ws)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if b := l.users[userID]; b != nil {
+		b.tokens = min(float64(n), b.tokens+1)
+	}
+}
 
 func (l *writeLimit) use(ws, userID int64, spend bool) time.Duration {
 	n, perMin := l.limits(ws)

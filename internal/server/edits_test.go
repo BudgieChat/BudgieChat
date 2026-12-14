@@ -254,7 +254,7 @@ func TestDMThreadFollowed(t *testing.T) {
 	_, dm := call(t, srv, "POST", "/api/dms", admin, map[string]any{"user_ids": []string{bobID, carolID}})
 	dmID := dm["id"].(string)
 	root := send(t, srv, admin, dmID, "lunch?")["id"].(string)
-	code, out := call(t, srv, "POST", "/api/channels/"+dmID+"/messages", bob, map[string]any{"client_id": clientID(), "body": "yes", "parent_id": root})
+	code, out := call(t, srv, "POST", "/api/channels/"+dmID+"/messages", bob, map[string]any{"client_id": clientID(), "e2e": sealedFor(t, srv, bob, dmID), "parent_id": root})
 	if code != 201 {
 		t.Fatalf("reply: %d %v", code, out)
 	}

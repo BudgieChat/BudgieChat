@@ -124,10 +124,9 @@ func setupFailed(w http.ResponseWriter, r *http.Request, err error) {
 	httpx.Internal(w, r, err)
 }
 
-// addKey stores the first key pair of a new password.
+// addKey stores the key pair of a new password; it becomes the current one.
 func addKey(ctx context.Context, tx store.Store, userID int64, k newKey) error {
-	_, err := tx.Keys().Add(ctx, userID, k.Box, k.Sign, k.Locked)
-	return err
+	return tx.Keys().Add(ctx, userID, k.Box, k.Sign, k.Locked, k.RecoveryLocked)
 }
 
 // Prelogin gives the salt and kdf a client needs to turn the password into

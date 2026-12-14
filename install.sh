@@ -300,6 +300,8 @@ if [ "$where" = 2 ]; then
 		if [ "$code" = 201 ]; then
 			# setup logs in; this session is not needed
 			curl -s -o /dev/null -b "$tmp/jar" -X POST "$base/api/logout" || true
+			say "Your recovery code: $(cat "$tmp/err")"
+			say "Write it down. If you forget your password, it opens your encrypted messages again."
 			break
 		fi
 		msg=$(sed -n 's/.*"message":"\([^"]*\)".*/\1/p' "$tmp/resp" 2>/dev/null)

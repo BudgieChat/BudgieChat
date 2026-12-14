@@ -3,9 +3,11 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"time"
 
 	"github.com/budgiechat/budgiechat/model"
+	"github.com/budgiechat/budgiechat/store"
 )
 
 type workspaces struct{ *Store }
@@ -47,7 +49,7 @@ type users struct{ *Store }
 
 const userCols = `id, workspace_id, email, display_name, role, dnd_since, dnd_until, dnd_mode, deactivated_at IS NOT NULL,
 	CASE WHEN avatar_file_id IS NULL THEN NULL ELSE '/api/files/' || avatar_file_id END,
-	(SELECT json_object('kid', CAST(k.id AS TEXT), 'box', k.box, 'sign', k.sign) FROM user_keys k
+	(SELECT json_object('box', k.box, 'sign', k.sign) FROM user_keys k
 		WHERE k.user_id = users.id ORDER BY k.id DESC LIMIT 1), bot, nick, title`
 
 func scanUser(r *sql.Rows) (model.User, error) {
@@ -58,7 +60,11 @@ func scanUser(r *sql.Rows) (model.User, error) {
 	err := r.Scan(&u.ID, &u.WorkspaceID, &u.Email, &u.DisplayName, &u.Role, &since, &until, &mode, &u.Deactivated, &u.AvatarURL, &key, &u.Bot, &u.Nick, &u.Title)
 	u.DND = model.NewDND(since, until, mode)
 	if key != nil {
-		u.Key = []byte(*key)
+		var k struct{ Box, Sign string }
+		if err := json.Unmarshal([]byte(*key), &k); err != nil {
+			return u, err
+		}
+		u.Key, _ = json.Marshal(map[string]string{"kid": model.KeyID(k.Box, k.Sign), "box": k.Box, "sign": k.Sign})
 	}
 	return u, err
 }
@@ -147,10 +153,10 @@ func (s users) SetReset(ctx context.Context, ws, id int64, tokenHash []byte, unt
 const resettable = `reset_hash = ?1 AND reset_until > ?2 AND deactivated_at IS NULL AND (reset_by IS NULL OR EXISTS
 	(SELECT 1 FROM users a WHERE a.id = users.reset_by AND a.role = 'admin' AND a.deactivated_at IS NULL))`
 
-func (s users) ResetValid(ctx context.Context, tokenHash []byte, now time.Time) (bool, error) {
-	var ok bool
-	err := s.rd().QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM users WHERE "+resettable+")", tokenHash, now).Scan(&ok)
-	return ok, err
+func (s users) ResetUser(ctx context.Context, tokenHash []byte, now time.Time) (int64, error) {
+	var id int64
+	err := s.rd().QueryRowContext(ctx, "SELECT id FROM users WHERE "+resettable, tokenHash, now).Scan(&id)
+	return id, fail(err)
 }
 
 func (s users) UseReset(ctx context.Context, tokenHash []byte, now time.Time) (int64, int64, error) {
@@ -171,13 +177,8 @@ func (s users) Deactivate(ctx context.Context, ws, id int64) error {
 			return err
 		}
 		// same for reset links this admin made
-		if _, err := s.wr().ExecContext(ctx, `UPDATE users SET reset_hash = NULL, reset_until = NULL, reset_by = NULL
-			WHERE workspace_id = ? AND reset_by = ?`, ws, id); err != nil {
-			return err
-		}
-		// and requests for old message keys: nobody should give keys to an account that is off
-		_, err := s.wr().ExecContext(ctx, `UPDATE key_requests SET closed_at = CAST(unixepoch('subsec') * 1000 AS INTEGER)
-			WHERE user_id = ? AND closed_at IS NULL`, id)
+		_, err := s.wr().ExecContext(ctx, `UPDATE users SET reset_hash = NULL, reset_until = NULL, reset_by = NULL
+			WHERE workspace_id = ? AND reset_by = ?`, ws, id)
 		return err
 	})
 }
@@ -209,19 +210,6 @@ func (s users) Bot(ctx context.Context, ws int64) (model.User, error) {
 		return model.User{}, err
 	}
 	return oneUser(ctx, s.wr(), "SELECT "+userCols+" FROM users WHERE workspace_id = ? AND bot AND email = ''", ws)
-}
-
-func (s users) Pins(ctx context.Context, id int64) (string, error) {
-	var pins *string
-	err := s.rd().QueryRowContext(ctx, "SELECT pins FROM users WHERE id = ?", id).Scan(&pins)
-	if pins == nil {
-		return "", fail(err)
-	}
-	return *pins, fail(err)
-}
-
-func (s users) SetPins(ctx context.Context, id int64, pins string) error {
-	return one(s.wr().ExecContext(ctx, "UPDATE users SET pins = nullif(?, '') WHERE id = ?", pins, id))
 }
 
 func (s users) AvatarID(ctx context.Context, id int64) (*int64, error) {
@@ -260,139 +248,94 @@ func (s users) Names(ctx context.Context, ws int64, ids []int64) (map[int64]stri
 
 type keys struct{ *Store }
 
-func (s keys) Add(ctx context.Context, userID int64, box, sign, locked string) (int64, error) {
-	var id int64
-	err := s.atomic(ctx, func(s *Store) error {
-		return s.wr().QueryRowContext(ctx, `INSERT INTO user_keys (id, user_id, box, sign, locked) VALUES (?, ?, ?, ?, ?)
-			RETURNING id`, s.newID(), userID, box, sign, locked).Scan(&id)
-	})
-	return id, err
+const keyCols = "id, box, sign, locked, recovery_locked, created_at"
+
+func scanKey(r *sql.Rows) (model.Key, error) {
+	var k model.Key
+	err := r.Scan(&k.ID, &k.Box, &k.Sign, &k.Locked, &k.RecoveryLocked, &k.CreatedAt)
+	k.Kid = model.KeyID(k.Box, k.Sign)
+	return k, err
 }
 
-func (s keys) List(ctx context.Context, userID int64) ([]model.Key, error) {
-	return query(ctx, s.rd(), func(r *sql.Rows) (model.Key, error) {
-		var k model.Key
-		return k, r.Scan(&k.ID, &k.Box, &k.Sign, &k.Locked, &k.CreatedAt)
-	}, "SELECT id, box, sign, locked, created_at FROM user_keys WHERE user_id = ? ORDER BY id", userID)
-}
-
-func (s keys) Relock(ctx context.Context, userID int64, locked map[int64]string) error {
+func (s keys) Add(ctx context.Context, userID int64, box, sign, locked, recoveryLocked string) error {
 	return s.atomic(ctx, func(s *Store) error {
-		if _, err := s.wr().ExecContext(ctx, "UPDATE user_keys SET locked = NULL WHERE user_id = ?", userID); err != nil {
+		if _, err := s.wr().ExecContext(ctx, "UPDATE user_keys SET locked = NULL, recovery_locked = NULL WHERE user_id = ?",
+			userID); err != nil {
 			return err
 		}
-		for kid, l := range locked {
-			if _, err := s.wr().ExecContext(ctx, "UPDATE user_keys SET locked = ? WHERE id = ? AND user_id = ?", l, kid, userID); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-}
-
-func (s keys) Current(ctx context.Context, userIDs []int64) (map[int64]int64, error) {
-	type row struct{ user, kid int64 }
-	rows, err := query(ctx, s.rd(), func(r *sql.Rows) (row, error) {
-		var x row
-		return x, r.Scan(&x.user, &x.kid)
-	}, `SELECT k.user_id, max(k.id) FROM user_keys k JOIN users u ON u.id = k.user_id AND u.deactivated_at IS NULL
-		WHERE k.user_id IN (SELECT value FROM json_each(?)) GROUP BY k.user_id`, list(userIDs))
-	kids := map[int64]int64{}
-	for _, x := range rows {
-		kids[x.user] = x.kid
-	}
-	return kids, err
-}
-
-func (s keys) Lock(ctx context.Context, userID, kid int64, locked string) error {
-	return one(s.wr().ExecContext(ctx, "UPDATE user_keys SET locked = ? WHERE id = ? AND user_id = ? AND locked IS NULL",
-		locked, kid, userID))
-}
-
-func (s keys) RequestKeys(ctx context.Context, channelID, userID, kid int64, again bool) (bool, error) {
-	return changed(s.wr().ExecContext(ctx, `INSERT INTO key_requests (channel_id, user_id, kid) VALUES (?1, ?2, ?3)
-		ON CONFLICT (channel_id, user_id) DO UPDATE SET kid = excluded.kid, created_at = excluded.created_at, closed_at = NULL,
-			dismissed = '[]'
-		WHERE key_requests.kid <> excluded.kid OR ?4 AND key_requests.closed_at IS NOT NULL`,
-		channelID, userID, kid, again))
-}
-
-func (s keys) KeyRequest(ctx context.Context, channelID, userID int64) (int64, error) {
-	var kid int64
-	err := s.rd().QueryRowContext(ctx, "SELECT kid FROM key_requests WHERE channel_id = ? AND user_id = ? AND closed_at IS NULL",
-		channelID, userID).Scan(&kid)
-	return kid, fail(err)
-}
-
-func (s keys) KeyRequests(ctx context.Context, userID int64) ([]model.KeyRequest, error) {
-	return query(ctx, s.rd(), func(r *sql.Rows) (model.KeyRequest, error) {
-		var k model.KeyRequest
-		return k, r.Scan(&k.ChannelID, &k.UserID, &k.Kid, &k.CreatedAt)
-	}, `SELECT r.channel_id, r.user_id, r.kid, r.created_at FROM key_requests r
-		JOIN channel_members m ON m.channel_id = r.channel_id AND m.user_id = ?1
-		WHERE r.closed_at IS NULL AND NOT EXISTS (SELECT 1 FROM json_each(r.dismissed) WHERE value = ?1)
-		ORDER BY r.created_at`, userID)
-}
-
-func (s keys) CloseKeyRequest(ctx context.Context, channelID, userID int64) error {
-	_, err := s.wr().ExecContext(ctx, `UPDATE key_requests SET closed_at = CAST(unixepoch('subsec') * 1000 AS INTEGER)
-		WHERE channel_id = ? AND user_id = ? AND closed_at IS NULL`, channelID, userID)
-	return err
-}
-
-func (s keys) DismissKeyRequest(ctx context.Context, channelID, userID, member int64) (bool, error) {
-	var closed bool
-	err := s.atomic(ctx, func(s *Store) error {
-		if _, err := s.wr().ExecContext(ctx, `UPDATE key_requests SET dismissed = json_insert(dismissed, '$[#]', ?3)
-			WHERE channel_id = ?1 AND user_id = ?2 AND closed_at IS NULL
-			AND NOT EXISTS (SELECT 1 FROM json_each(dismissed) WHERE value = ?3)`, channelID, userID, member); err != nil {
-			return err
-		}
-		var err error
-		closed, err = changed(s.wr().ExecContext(ctx, `UPDATE key_requests SET closed_at = CAST(unixepoch('subsec') * 1000 AS INTEGER)
-			WHERE channel_id = ?1 AND user_id = ?2 AND closed_at IS NULL AND NOT EXISTS (SELECT 1 FROM channel_members m
-				JOIN users u ON u.id = m.user_id AND u.deactivated_at IS NULL
-				WHERE m.channel_id = ?1 AND m.user_id <> ?2 AND m.user_id NOT IN (SELECT value FROM json_each(dismissed)))`,
-			channelID, userID))
+		_, err := s.wr().ExecContext(ctx, `INSERT INTO user_keys (id, user_id, box, sign, locked, recovery_locked)
+			VALUES (?, ?, ?, ?, ?, ?)`, s.newID(), userID, box, sign, locked, recoveryLocked)
 		return err
 	})
-	return closed, err
 }
 
-func (s keys) Held(ctx context.Context, channelID, holder, user, kid, after int64, limit int) ([]model.Message, error) {
-	return query(ctx, s.rd(), scanMessage, "SELECT "+msgCols+msgFrom+`WHERE m.channel_id = ?1 AND m.id > ?5 AND m.e2e IS NOT NULL
-		AND EXISTS (SELECT 1 FROM message_keys k WHERE k.message_id = m.id AND k.user_id = ?2)
-		AND EXISTS (SELECT 1 FROM message_keys o WHERE o.message_id = m.id AND o.user_id = ?3 AND o.given_by = m.user_id)
-		AND NOT EXISTS (SELECT 1 FROM message_keys x WHERE x.message_id = m.id AND x.user_id = ?3 AND x.kid = ?4
-			AND x.given_by IN (?2, m.user_id))
-		ORDER BY m.id LIMIT ?6`, channelID, holder, user, kid, after, limit)
+func (s keys) Last(ctx context.Context, userID int64) (model.Key, error) {
+	list, err := query(ctx, s.rd(), scanKey, "SELECT "+keyCols+" FROM user_keys WHERE user_id = ? ORDER BY id DESC LIMIT 1", userID)
+	if err == nil && len(list) == 0 {
+		err = store.ErrNotFound
+	}
+	if err != nil {
+		return model.Key{}, err
+	}
+	return list[0], nil
 }
 
-func (s keys) AddMessageKeys(ctx context.Context, channelID, userID, kid, givenBy int64, keys map[int64]string) (int, error) {
-	added := 0
-	err := s.atomic(ctx, func(s *Store) error {
-		for id, enc := range keys {
-			res, err := s.wr().ExecContext(ctx, `INSERT OR IGNORE INTO message_keys (message_id, user_id, kid, given_by, enc)
-				SELECT id, ?1, ?2, ?3, ?4 FROM messages m WHERE id = ?5 AND channel_id = ?6 AND e2e IS NOT NULL
-				AND EXISTS (SELECT 1 FROM message_keys o WHERE o.message_id = m.id AND o.user_id = ?1 AND o.given_by = m.user_id)`,
-				userID, kid, givenBy, enc, id, channelID)
-			if err != nil {
-				return err
-			}
-			n, _ := res.RowsAffected()
-			added += int(n)
+// last is the current key read inside a write, checked against kid.
+func (s keys) last(ctx context.Context, userID int64, kid string) (int64, error) {
+	list, err := query(ctx, s.wr(), scanKey, "SELECT "+keyCols+" FROM user_keys WHERE user_id = ? ORDER BY id DESC LIMIT 1", userID)
+	switch {
+	case err != nil:
+		return 0, err
+	case len(list) == 0 || list[0].Kid != kid:
+		return 0, store.ErrConflict
+	}
+	return list[0].ID, nil
+}
+
+func (s keys) Relock(ctx context.Context, userID int64, kid, locked string) error {
+	return s.atomic(ctx, func(s *Store) error {
+		id, err := keys{s}.last(ctx, userID, kid)
+		if err != nil {
+			return err
 		}
-		return nil
+		if _, err := s.wr().ExecContext(ctx, "UPDATE user_keys SET locked = NULL WHERE user_id = ? AND id <> ?", userID, id); err != nil {
+			return err
+		}
+		_, err = s.wr().ExecContext(ctx, "UPDATE user_keys SET locked = ? WHERE id = ?", locked, id)
+		return err
 	})
-	return added, err
 }
 
-func (s keys) Gave(ctx context.Context, channelID, giver, user, kid int64) (bool, error) {
-	var ok bool
-	err := s.rd().QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM message_keys k JOIN messages m ON m.id = k.message_id
-		WHERE k.user_id = ? AND k.kid = ? AND k.given_by = ? AND m.channel_id = ? AND m.user_id <> k.given_by)`,
-		user, kid, giver, channelID).Scan(&ok)
-	return ok, err
+func (s keys) SetRecovery(ctx context.Context, userID int64, kid, recoveryLocked string) error {
+	return s.atomic(ctx, func(s *Store) error {
+		id, err := keys{s}.last(ctx, userID, kid)
+		if err != nil {
+			return err
+		}
+		_, err = s.wr().ExecContext(ctx, "UPDATE user_keys SET recovery_locked = ? WHERE id = ?", recoveryLocked, id)
+		return err
+	})
+}
+
+func (s keys) Current(ctx context.Context, userIDs []int64) (map[int64]*model.Key, error) {
+	type row struct {
+		user      int64
+		box, sign *string
+	}
+	rows, err := query(ctx, s.rd(), func(r *sql.Rows) (row, error) {
+		var x row
+		return x, r.Scan(&x.user, &x.box, &x.sign)
+	}, `SELECT u.id, k.box, k.sign FROM users u
+		LEFT JOIN user_keys k ON k.id = (SELECT max(id) FROM user_keys WHERE user_id = u.id)
+		WHERE u.id IN (SELECT value FROM json_each(?)) AND u.deactivated_at IS NULL`, list(userIDs))
+	out := map[int64]*model.Key{}
+	for _, x := range rows {
+		out[x.user] = nil
+		if x.box != nil {
+			out[x.user] = &model.Key{Kid: model.KeyID(*x.box, *x.sign), Box: *x.box, Sign: *x.sign}
+		}
+	}
+	return out, err
 }
 
 type sessions struct{ *Store }

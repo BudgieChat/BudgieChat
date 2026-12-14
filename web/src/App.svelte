@@ -12,7 +12,7 @@
   import { ApiError, errorText } from './lib/api'
   import { watchPageExit } from './lib/call.svelte'
   import { watchClock } from './lib/dnd.svelte'
-  import { active, myKey } from './lib/e2e.svelte'
+  import { active, e2e, keyAlarm, myKey } from './lib/e2e.svelte'
   import { badge, badgeCount, homeChannel } from '@budgiechat/core'
   import { client, s } from './lib/client.svelte'
   import { channelPath } from './lib/route'
@@ -144,7 +144,15 @@
         ? 'max-md:hidden'
         : ''}"
     >
-      {#if active() && !myKey()}<UnlockKeys />{/if}
+      {#if active() && (!myKey() || keyAlarm())}
+        <UnlockKeys />
+      {:else if active() && e2e.noRecovery}
+        <!-- it never stops writing -->
+        <p class="bg-new-bg px-6 py-2.5 text-sm font-semibold text-new-ink">
+          You have no recovery code yet. <a class="underline" href="/profile">Make one</a> so a lost password
+          does not lock your messages.
+        </p>
+      {/if}
       {#if app.parked}
         <p class="bg-new-bg px-6 py-2.5 text-sm font-semibold text-new-ink">
           Budgie is open in many other tabs, so this one paused.

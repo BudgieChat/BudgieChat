@@ -528,5 +528,14 @@ func TestWebAndUnknownAPI(t *testing.T) {
 			h.Get("X-Content-Type-Options") != "nosniff" || h.Get("Referrer-Policy") != "same-origin") {
 			t.Errorf("%s: headers %v", path, h)
 		}
+		if code == 200 && h.Get("Strict-Transport-Security") != "" {
+			t.Errorf("%s: hsts over http", path)
+		}
+	}
+	// over https the browser is told to stay there
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "https://x.co/", nil))
+	if rec.Header().Get("Strict-Transport-Security") != "max-age=86400" {
+		t.Errorf("hsts: %v", rec.Header())
 	}
 }

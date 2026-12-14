@@ -1,6 +1,7 @@
 <script lang="ts">
   import AuthLayout from '../components/AuthLayout.svelte'
   import Problem from '../components/Problem.svelte'
+  import RecoveryCode from '../components/RecoveryCode.svelte'
   import NewPassword from '../components/NewPassword.svelte'
   import NickField from '../components/NickField.svelte'
   import { ApiError, errorText } from '../lib/api'
@@ -22,6 +23,7 @@
   })
   let done = $state(false)
   let busy = $state(false)
+  let recovery = $state<RecoveryCode>()
 
   async function submit(e: SubmitEvent) {
     e.preventDefault()
@@ -29,14 +31,17 @@
     busy = true
     error = ''
     try {
-      await client.auth.setup({
-        workspace_name: workspace,
-        display_name: name,
-        nick: nickField!.nick(),
-        email,
-        setup_code: code,
-        password,
-      })
+      await client.auth.setup(
+        {
+          workspace_name: workspace,
+          display_name: name,
+          nick: nickField!.nick(),
+          email,
+          setup_code: code,
+          password,
+        },
+        (c) => recovery!.show(c),
+      )
       location.assign('/')
     } catch (err) {
       if (err instanceof ApiError && err.code === 'already_set_up') done = true
@@ -98,4 +103,5 @@
       <button class="btn btn-primary h-11 text-sm" disabled={busy}>Create the workspace</button>
     </form>
   {/if}
+  <RecoveryCode bind:this={recovery} />
 </AuthLayout>

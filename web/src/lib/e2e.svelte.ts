@@ -1,24 +1,18 @@
 // Encrypted dms for the components: core's E2e. Each read first touches s(), so a
-// screen reads again when core changes, e.g. when a message finishes decrypting.
+// screen reads again when core changes, e.g. when a pin or a key changes.
 import type { Channel, Message } from '@budgiechat/core'
 import { client, s } from './client.svelte'
 
-export type { KeyRequest, SealedFile } from '@budgiechat/core'
+export type { SealedFile } from '@budgiechat/core'
 
 const x = client.e2e
 
 export const e2e = {
-  get pins() {
-    return s().e2e.pins // user id -> pin
+  get pending() {
+    return s().e2e.pending // user id -> a new key waiting for approval
   },
-  get requests() {
-    return s().e2e.requests // others asking me for their old keys
-  },
-  get asked() {
-    return s().e2e.asked // dms where my own request is open
-  },
-  get missing() {
-    return s().e2e.missing // dms with messages sealed to none of my keys
+  get noRecovery() {
+    return s().e2e.noRecovery
   },
 }
 
@@ -31,27 +25,24 @@ const read =
 
 export const active = read(() => x.active())
 export const myKey = read(() => x.myKey())
-export const tampered = read(() => x.tampered())
-export const wasEncrypted = read((ch: Channel | undefined) => x.wasEncrypted(ch))
+export const keyAlarm = read(() => x.keyAlarm())
+export const searchable = read((m: Message) => client.state.searchable(m))
+export const isDm = read((id: string) => x.isDm(id))
 export const encrypts = read((ch: Channel | undefined) => x.encrypts(ch))
 export const blocked = read((ch: Channel | undefined) => x.blocked(ch))
 export const alarming = (why: string) => x.alarming(why)
-export const changed = read((ch: Channel | undefined) => x.changed(ch))
-export const unconfirmed = read((ch: Channel | undefined) => x.unconfirmed(ch))
-export const plainOf = read((m: Message) => x.plainOf(m))
+export const plainOf = read((m: Message, also?: Channel | null) => x.plainOf(m, also))
+export const isVerified = read((userId: string) => x.isVerified(userId))
+export const changesIn = read((id: string) => x.changesIn(id))
+// a dm whose members the user confirms once before writing
+export const toConfirm = read((id: string) => s().e2e.confirm.includes(id))
 // an encrypted dm this device cannot write to takes no edits; nor does a message it cannot read
 export const editable = (m: Message, canWrite: boolean) =>
   canWrite && read((msg: Message) => client.state.canEdit(msg))(m)
 
-export const rememberKeys = x.rememberKeys.bind(x)
 export const unlock = x.unlock.bind(x)
-export const retryFailed = x.retryFailed.bind(x)
-export const forget = x.forget.bind(x)
 export const openFile = x.openFile.bind(x)
-export const askAgain = x.askAgain.bind(x)
-export const closeMine = x.closeMine.bind(x)
-export const myCode = x.myCode.bind(x)
-export const decline = x.decline.bind(x)
-export const giveBack = x.giveBack.bind(x)
 export const securityCode = x.securityCode.bind(x)
-export const trust = x.trust.bind(x)
+export const verifyCode = x.verifyCode.bind(x)
+export const approveKey = x.approveKey.bind(x)
+export const confirmMembers = x.confirm.bind(x)

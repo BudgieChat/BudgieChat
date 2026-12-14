@@ -1,8 +1,7 @@
 <script lang="ts">
-  // Asks for the password once on a device that has no keys for encrypted
-  // messages yet.
+  // Asks for the password on a device that does not have my current key yet.
   import { errorText } from '../lib/api'
-  import { retryFailed, tampered, unlock } from '../lib/e2e.svelte'
+  import { keyAlarm, unlock } from '../lib/e2e.svelte'
   import Icon from './Icon.svelte'
 
   let password = $state('')
@@ -16,7 +15,6 @@
     try {
       await unlock(password)
       password = ''
-      retryFailed()
     } catch (err) {
       error = errorText(err)
     }
@@ -24,14 +22,13 @@
   }
 </script>
 
-{#if tampered()}
+{#if keyAlarm()}
   <p
     class="flex items-center gap-2 border-b border-alarm-line bg-error-bg px-6 py-2.5 text-sm font-semibold text-alarm-ink max-md:px-4"
     role="alert"
   >
     <Icon name="shield" size={18} class="text-error-text" />
-    The server lists a key as yours that your password did not make. Encrypted messages stay off on this
-    device: someone may have changed the server.
+    The server shows a key for you that this device doesn't know. Encrypted messages are off.
   </p>
 {:else}
   <form

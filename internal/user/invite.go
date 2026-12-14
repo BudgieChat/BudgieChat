@@ -111,8 +111,8 @@ func nickTaken(w http.ResponseWriter) {
 
 // AcceptInvite creates the account and logs in. A deactivated account comes back
 // with the new name, password and role, but only through an invite made for its email:
-// otherwise anyone with a link could take over its private channels and dms. Its
-// old keys stay locked with the old password; the new key pair starts from here.
+// otherwise anyone with a link could take over its private channels and dms. A
+// new key pair starts from here; the server opens none of the old ones any more.
 func (h *Handler) AcceptInvite(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Email       string `json:"email"`
@@ -179,9 +179,6 @@ func (h *Handler) AcceptInvite(w http.ResponseWriter, r *http.Request) {
 			// their own old nick is not a clash
 			if err = nickFree(ctx, tx, in.WorkspaceID, req.Nick, id); err == nil {
 				u, err = tx.Users().Reactivate(ctx, id, req.DisplayName, req.Nick, req.cred(), in.Role)
-			}
-			if err == nil {
-				err = tx.Keys().Relock(ctx, id, nil)
 			}
 		}
 		if err == nil {

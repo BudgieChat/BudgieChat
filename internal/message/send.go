@@ -23,13 +23,13 @@ var (
 // A retry with the same client_id gets the first message back and writes nothing.
 // env is the envelope of an encrypted dm message, nil for a plain one.
 // urgent goes through the members' dnd, dms only.
-func (h *Handler) send(ctx context.Context, s auth.Session, channelID, rootID int64, clientID, body string, fileIDs []int64, env []byte, https, urgent bool) (Message, int64, map[int64]int64, error) {
-	return h.sendRef(ctx, s, channelID, rootID, clientID, body, fileIDs, env, https, urgent, 0, nil)
+func (h *Handler) send(ctx context.Context, s auth.Session, channelID, rootID int64, clientID, body string, fileIDs []int64, env []byte, urgent bool) (Message, int64, map[int64]int64, error) {
+	return h.sendRef(ctx, s, channelID, rootID, clientID, body, fileIDs, env, urgent, 0, nil)
 }
 
 // sendRef is send with ref, the message a budgie reminder points at (0 for none),
 // and guard, which runs inside the write transaction (nil for none).
-func (h *Handler) sendRef(ctx context.Context, s auth.Session, channelID, rootID int64, clientID, body string, fileIDs []int64, env []byte, https, urgent bool, ref int64, guard func(tx store.Store) error) (Message, int64, map[int64]int64, error) {
+func (h *Handler) sendRef(ctx context.Context, s auth.Session, channelID, rootID int64, clientID, body string, fileIDs []int64, env []byte, urgent bool, ref int64, guard func(tx store.Store) error) (Message, int64, map[int64]int64, error) {
 	m, err := h.st.Messages().ByClientID(ctx, s.UserID, clientID)
 	if err == nil {
 		return h.retried(ctx, s, channelID, m)
@@ -68,7 +68,7 @@ func (h *Handler) sendRef(ctx context.Context, s auth.Session, channelID, rootID
 				return err
 			}
 		}
-		if err := h.mayWrite(ctx, tx, s.WorkspaceID, channelID, s.UserID, env, https); err != nil {
+		if err := h.mayWrite(ctx, tx, s.WorkspaceID, channelID, s.UserID, env); err != nil {
 			return err
 		}
 		var err error

@@ -19,8 +19,13 @@ func b64(n int) string { return base64.StdEncoding.EncodeToString(bytes.Repeat([
 
 var (
 	testSalt = b64(16)
-	testKey  = map[string]string{"box": b64(32), "sign": b64(32), "locked": b64(136)}
+	testKey  = map[string]string{"box": b64(1216), "sign": b64(32), "locked": b64(136), "recovery_locked": b64(136)}
 )
+
+// freshKey is a key pair with a box no one else has, so its kid is new.
+func freshKey() map[string]string {
+	return map[string]string{"box": randB64(1216), "sign": b64(32), "locked": b64(136), "recovery_locked": b64(136)}
+}
 
 // logIn logs in from another device and returns its token.
 func logIn(t *testing.T, srv *httptest.Server, email, password string) string {

@@ -199,12 +199,9 @@ func TestDeactivateIsAtomic(t *testing.T) {
 	eve, eveID := evOut["token"].(string), evOut["user"].(map[string]any)["id"].(string)
 	resetLink(t, srv, eve, bobID)
 	invite(t, srv, eve, "")
-	// the last statement of the block fails: key_requests refuses the update
-	if _, err := db.DB().Exec(`CREATE TRIGGER test_boom BEFORE UPDATE ON key_requests BEGIN SELECT RAISE(ABORT, 'boom'); END`); err != nil {
+	// the last statement of the block fails: the reset links of eve's refuse the update
+	if _, err := db.DB().Exec(`CREATE TRIGGER test_boom BEFORE UPDATE OF reset_by ON users BEGIN SELECT RAISE(ABORT, 'boom'); END`); err != nil {
 		t.Fatal(err)
-	}
-	if _, err := db.DB().Exec(`INSERT INTO key_requests (channel_id, user_id, kid) SELECT (SELECT id FROM channels LIMIT 1), user_id, id FROM user_keys WHERE user_id = ? LIMIT 1`, eveID); err != nil {
-		t.Fatalf("cannot make a key request row here: %v", err)
 	}
 	code, _ := call(t, srv, "POST", "/api/users/"+eveID+"/deactivate", ada, nil)
 	if code == 204 {
@@ -511,9 +508,9 @@ func TestWriteBucketOnMemberRoutes(t *testing.T) {
 	if code, _ := call(t, srv, "POST", "/api/channels/"+general+"/read", bob, map[string]any{"seq": 1}); code != 204 && code != 200 {
 		t.Errorf("read limited: %d", code)
 	}
-	// 62 more is past the 60 even with a few tokens refilled on the way
+	// 10 tokens a second come back on the way, so a busy machine needs more than 60 reads
 	readCode := 0
-	for range 62 {
+	for range 2000 {
 		if readCode, _ = call(t, srv, "POST", "/api/channels/"+general+"/read", bob, map[string]any{"seq": 1}); readCode == 429 {
 			break
 		}

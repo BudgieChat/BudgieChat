@@ -3,6 +3,7 @@
   import NewPassword from '../components/NewPassword.svelte'
   import NickField from '../components/NickField.svelte'
   import Problem from '../components/Problem.svelte'
+  import RecoveryCode from '../components/RecoveryCode.svelte'
   import { ApiError, errorText } from '../lib/api'
   import { client } from '../lib/client.svelte'
 
@@ -20,6 +21,7 @@
     error = ''
   })
   let busy = $state(false)
+  let recovery = $state<RecoveryCode>()
 
   async function submit(e: SubmitEvent) {
     e.preventDefault()
@@ -28,12 +30,16 @@
     error = ''
     try {
       // the keys of encrypted messages open with the same password, before the page reloads
-      await client.auth.acceptInvite(token, {
-        display_name: name,
-        nick: nickField!.nick(),
-        email,
-        password,
-      })
+      await client.auth.acceptInvite(
+        token,
+        {
+          display_name: name,
+          nick: nickField!.nick(),
+          email,
+          password,
+        },
+        (c) => recovery!.show(c),
+      )
       location.assign('/')
     } catch (err) {
       if (err instanceof ApiError && err.code === 'nick_taken') nickField!.markTaken()
@@ -75,4 +81,5 @@
   {#snippet footer()}
     Have an account? <a class="link" href="/login">Log in</a>
   {/snippet}
+  <RecoveryCode bind:this={recovery} />
 </AuthLayout>

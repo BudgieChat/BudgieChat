@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/mail"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strings"
@@ -79,13 +80,29 @@ func oneOf(values ...string) func(string) error {
 	}
 }
 
-// endpoint is the s3 service's base url, without the bucket
+// endpoint is the s3 service's base url, without the bucket. Plain http only
+// to a host on this machine or network: the files and the signed requests
+// would cross the internet in the clear.
 func endpoint(s string) error {
 	u, err := url.Parse(s)
 	if s != "" && (err != nil || u.Scheme != "https" && u.Scheme != "http" || u.Host == "" || u.Path != "" && u.Path != "/" || u.RawQuery != "" || u.User != nil || u.Fragment != "") {
 		return errors.New("must be a url like https://s3.eu-central-1.amazonaws.com")
 	}
+	if s != "" && u.Scheme == "http" && !localHost(u.Hostname()) {
+		return errors.New("must be https, or http to a local address like http://minio:9000")
+	}
 	return nil
+}
+
+// localHost is a loopback or private address, or a name only a local network
+// resolves: one label (a docker service), .local, .internal or .localhost.
+func localHost(h string) bool {
+	if ip, err := netip.ParseAddr(h); err == nil {
+		return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast()
+	}
+	h = strings.ToLower(strings.TrimSuffix(h, "."))
+	return h != "" && !strings.Contains(h, ".") || strings.HasSuffix(h, ".local") ||
+		strings.HasSuffix(h, ".internal") || strings.HasSuffix(h, ".localhost")
 }
 
 func bucket(s string) error {

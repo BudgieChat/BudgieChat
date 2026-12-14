@@ -223,3 +223,37 @@ func channelEncrypted(t *testing.T, srv *httptest.Server, token, id string) bool
 	}
 	return false
 }
+
+// a push job that counted a message before the call keeps it when the call ends
+func TestCallEndKeepsEarlierMessagePush(t *testing.T) {
+	srv, db := startCalls(t, push.Log{}, nil, withCalls(t))
+	admin := setup(t, srv)
+	unlimited(t, srv, admin)
+	bob, bobID := join(t, srv, admin, "bob@example.com")
+	_, dm := call(t, srv, "POST", "/api/dms", admin, map[string]any{"user_ids": []string{bobID}})
+	dmID := dm["id"].(string)
+	first := send(t, srv, admin, dmID, "before the call")
+	adminWS, bobWS := dial(t, srv, admin), dial(t, srv, bob)
+
+	sendFrame(t, adminWS, map[string]any{"type": "call_join", "channel_id": dmID, "ref": "r"})
+	offer := waitFor(t, adminWS, "call.offer")
+	lineOn(t, bobWS) // started
+	sendFrame(t, bobWS, map[string]any{"type": "call_join", "channel_id": dmID, "ref": "b"})
+	bobOffer := waitFor(t, bobWS, "call.offer")
+	sendFrame(t, adminWS, map[string]any{"type": "call_leave", "session": offer["session"]})
+	sendFrame(t, bobWS, map[string]any{"type": "call_leave", "session": bobOffer["session"]})
+	lineOn(t, adminWS) // started
+	if _, line := lineOn(t, adminWS); line["event"] != "ended" {
+		t.Fatalf("ended line: %v", line)
+	}
+
+	var last string
+	var count int
+	if err := db.DB().QueryRow(`SELECT last_message_id, msg_count FROM notify_jobs WHERE user_id = ? AND channel_id = ?`,
+		bobID, dmID).Scan(&last, &count); err != nil {
+		t.Fatalf("job gone: %v", err)
+	}
+	if last != first["id"] || count != 1 {
+		t.Fatalf("job: last %s count %d, want %v 1", last, count, first["id"])
+	}
+}

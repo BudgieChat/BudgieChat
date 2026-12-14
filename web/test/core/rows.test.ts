@@ -66,32 +66,24 @@ test('unsent messages join my last card', () => {
   expect(shape(rows(list, unsent, 'other', '', now))).toEqual(['day', '1', 'xb', 'yt'])
 })
 
-test('a line where the dm turned encrypted', () => {
-  const plain = msg('1', 'a', '2026-10-14T10:00:00Z')
-  const sealed = { ...msg('2', 'a', '2026-10-14T10:01:00Z'), e2e: {} as Message['e2e'] }
+test('a line where a security code changed, between the messages around it', () => {
+  const a = msg('1', 'a', '2026-10-14T10:00:00Z')
+  const b = msg('2', 'a', '2026-10-14T10:02:00Z')
+  const at = (t: string) => Date.parse(t)
+  const codes = [
+    { user_id: 'b', at: at('2026-10-14T10:01:00Z') },
+    { user_id: 'b', at: at('2026-10-14T10:03:00Z') },
+    // before the first message loaded: it shows once older ones load
+    { user_id: 'b', at: at('2026-10-14T09:00:00Z') },
+  ]
+  const out = rows([a, b], [], 'a', '', Date.now(), codes)
 
-  expect(rows([plain, sealed], [], 'a').map((r) => r.kind)).toEqual([
-    'day',
-    'msg',
-    'encrypted',
-    'msg',
-  ])
-  // from the start, nothing to mark
-  expect(rows([sealed], [], 'a').map((r) => r.kind)).toEqual(['day', 'msg'])
+  expect(out.map((r) => r.kind)).toEqual(['day', 'msg', 'code', 'msg', 'code'])
+  // the line splits the cards
+  expect(out[1]).toMatchObject({ bottom: false })
 })
 
-test('lines where a dm goes plain and back, across a deleted message', () => {
-  const at = (n: number) => `2026-10-14T10:0${n}:00Z`
-  const first = { ...msg('1', 'a', at(1)), e2e: {} as Message['e2e'] }
-  const gone = { ...msg('2', 'a', at(2)), deleted: true }
-  const plain = msg('3', 'a', at(3))
-  const sealed = { ...msg('4', 'a', at(4)), e2e: {} as Message['e2e'] }
-  const kinds = rows([first, gone, plain, sealed], [], 'a').map((r) => r.kind)
-
-  expect(kinds).toEqual(['day', 'msg', 'msg', 'plain', 'msg', 'encrypted', 'msg'])
-})
-
-test('a call line splits the cards and says nothing about encryption', () => {
+test('a call line splits the cards', () => {
   const line = (id: string, at: string, event: 'started' | 'ended') => ({
     ...msg(id, 'a', at),
     call: { event, by: 'a' },

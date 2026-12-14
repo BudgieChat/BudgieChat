@@ -85,6 +85,7 @@ func New(d Deps) http.Handler {
 	mux.HandleFunc("POST /api/setup", users.Setup)
 	mux.HandleFunc("POST /api/prelogin", users.Prelogin)
 	mux.HandleFunc("POST /api/login", users.Login)
+	mux.HandleFunc("GET /api/reset/{token}", users.ResetKey)
 	mux.HandleFunc("POST /api/reset/{token}", users.Reset)
 	mux.Handle("POST /api/logout", a.Require(users.Logout))
 	mux.Handle("GET /api/ws", a.Require(hub.Serve))
@@ -98,10 +99,7 @@ func New(d Deps) http.Handler {
 	mux.Handle("PATCH /api/me", a.Require(writes.wrap(users.PatchMe)))
 	mux.Handle("PUT /api/me/push-token", a.Require(writes.wrap(users.PutPushToken)))
 	mux.Handle("POST /api/me/keys", a.Require(users.MyKeys))
-	mux.Handle("PUT /api/me/keys/{kid}", a.Require(users.LockKey))
-	mux.Handle("GET /api/me/pins", a.Require(users.Pins))
-	mux.Handle("PUT /api/me/pins", a.Require(writes.wrap(users.PutPins)))
-	mux.Handle("GET /api/users/{id}/keys", a.Require(users.UserKeys))
+	mux.Handle("PUT /api/me/recovery", a.Require(writes.wrap(users.SetRecovery)))
 	mux.Handle("POST /api/me/password", a.Require(users.ChangePassword))
 	mux.Handle("PUT /api/me/avatar", a.Require(writes.wrap(users.PutAvatar)))
 	mux.Handle("DELETE /api/me/avatar", a.Require(writes.wrap(users.DeleteAvatar)))
@@ -142,11 +140,6 @@ func New(d Deps) http.Handler {
 	mux.Handle("GET /api/reminders", a.Require(messages.ListReminders))
 	mux.Handle("POST /api/reminders/{id}/done", a.Require(writes.wrap(messages.DoneReminder)))
 	mux.Handle("DELETE /api/reminders/{id}", a.Require(writes.wrap(messages.DeleteReminder)))
-	mux.Handle("POST /api/dms/{id}/key-requests", a.Require(writes.wrap(messages.AskKeys)))
-	mux.Handle("GET /api/key-requests", a.Require(messages.KeyRequests))
-	mux.Handle("GET /api/dms/{id}/missing-keys", a.Require(messages.MissingKeys))
-	mux.Handle("POST /api/dms/{id}/message-keys", a.Require(writes.wrap(messages.GiveKeys)))
-	mux.Handle("DELETE /api/dms/{id}/key-requests/{user_id}", a.Require(writes.wrap(messages.CloseKeyRequest)))
 
 	// unknown api paths are 404; every other path is the web client
 	mux.Handle("GET /api/", apiMiss(mux))
@@ -160,7 +153,7 @@ func New(d Deps) http.Handler {
 	mux.Handle("GET /api/admin/storage", a.RequireAdmin(uploads.Storage))
 	mux.Handle("POST /api/admin/storage/test", a.RequireAdmin(writes.wrap(uploads.TestStorage)))
 
-	hooks := &webhooks{db: db, hub: hub, msgs: messages, limit: newHookLimit(st), seen: newDeliveries()}
+	hooks := &webhooks{db: db, hub: hub, msgs: messages, limit: newHookLimit(st), badSig: newBadSigLimit(), seen: newDeliveries()}
 	mux.Handle("GET /api/admin/webhooks", a.RequireAdmin(hooks.list))
 	mux.Handle("POST /api/admin/webhooks", a.RequireAdmin(writes.wrap(hooks.create)))
 	mux.Handle("POST /api/admin/webhooks/{id}/token", a.RequireAdmin(writes.wrap(hooks.token)))
@@ -244,6 +237,10 @@ func webHeaders(next http.Handler) http.Handler {
 		w.Header().Set("X-Frame-Options", "SAMEORIGIN") // for browsers without csp level 2
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "same-origin")
+		// a day to start with; a browser that saw it over https never tries http
+		if httpx.HTTPS(r) {
+			w.Header().Set("Strict-Transport-Security", "max-age=86400")
+		}
 		next.ServeHTTP(w, r)
 	})
 }

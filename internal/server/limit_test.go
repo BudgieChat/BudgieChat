@@ -39,9 +39,9 @@ func TestWriteLimit(t *testing.T) {
 	if code, _ := call(t, srv, "POST", path, bob, msg()); code != 201 {
 		t.Fatalf("another user: %d", code)
 	}
-	// pins share it too; channel prefs and read cursors have their own (TestReadLimit)
-	if code, _ := call(t, srv, "PUT", "/api/me/pins", admin, map[string]any{"pins": "sealed"}); code != 429 {
-		t.Fatalf("pins over the burst: %d", code)
+	// a new recovery code shares it too; channel prefs and read cursors have their own (TestReadLimit)
+	if code, _ := call(t, srv, "PUT", "/api/me/recovery", admin, map[string]any{}); code != 429 {
+		t.Fatalf("recovery over the burst: %d", code)
 	}
 	if code, _ := call(t, srv, "PATCH", "/api/channels/"+general+"/prefs", admin, map[string]any{"muted": true}); code != 200 {
 		t.Fatalf("prefs over the burst: %d", code)

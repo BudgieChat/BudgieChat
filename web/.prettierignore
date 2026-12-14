@@ -1,3 +1,4 @@
 dist/
 package-lock.json
 LICENSE
+test/core/e2e-vectors.json

@@ -43,19 +43,23 @@ export const digestTitle = (count: number) =>
 
 // What a notification says. A dm has the sender as title, a channel #channel and
 // "Sender: text" as body. decrypted is the text of an encrypted message, where the app
-// could open it; without it the notification says so and no more.
+// could open it; without it the notification says so and no more. sealed: a dm, so
+// plain text in it came from the server and is not shown.
 export function notificationText(
   m: Pick<Message, 'body' | 'files' | 'e2e'> & { call?: CallLine },
   ch: Pick<Channel, 'kind' | 'name'> | null,
   sender: string,
   nameOf: (id: string) => string,
   decrypted?: string,
+  sealed = false,
 ): { title: string; body: string } {
   const text = m.call
     ? 'Missed call'
     : m.e2e
       ? (decrypted ?? 'Encrypted message')
-      : plainText(parse(m.body), nameOf) || (m.files.length ? 'sent a file' : '')
+      : sealed
+        ? 'Unencrypted message'
+        : plainText(parse(m.body), nameOf) || (m.files.length ? 'sent a file' : '')
   const dm = !ch || ch.kind === 'dm'
 
   return {

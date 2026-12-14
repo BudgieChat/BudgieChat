@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/pion/webrtc/v4"
+	"golang.org/x/time/rate"
 
 	"github.com/budgiechat/budgiechat/internal/httpx"
 	"github.com/budgiechat/budgiechat/internal/realtime"
@@ -48,6 +49,10 @@ const (
 	joinGap       = time.Second            // building a connection costs CPU, so one a second per user
 	keyframeGap   = 3 * time.Second        // a keyframe costs every viewer quality, so a lossy one cannot ask often
 	shareWithin   = 30 * time.Second       // from the seat to the first screen packet; past connectWithin on purpose
+
+	// a new call writes a line that notifies, so starts are counted apart from joins
+	callStarts     = 5
+	callStartEvery = time.Minute
 )
 
 // Reasons in call.ended.
@@ -64,6 +69,7 @@ const (
 	errForbidden = "forbidden"
 	errFull      = "full"
 	errTooFast   = "too_fast"
+	errTooMany   = "too_many_calls" // too many new calls; not retried by clients
 	errFailed    = "failed"
 	errShare     = "share_taken"
 )
@@ -113,8 +119,9 @@ type Manager struct {
 	rooms   map[int64]*room // by channel
 	byUser  map[int64]*peer // a user is in one call at a time
 	joinAt  map[int64]time.Time
-	pending map[int64]update  // call.updated to send, by channel
-	waiting map[int64]*record // calls without anyone that someone can still come back to, by channel
+	starts  map[int64]*rate.Limiter // new calls, by user
+	pending map[int64]update        // call.updated to send, by channel
+	waiting map[int64]*record       // calls without anyone that someone can still come back to, by channel
 	lines   chan line
 	nextID  int64
 	closed  bool
@@ -191,7 +198,7 @@ func New(cfg Config, deps Deps) (*Manager, error) {
 	}
 	m := &Manager{deps: deps, engine: eng, udp: udp, tcp: tcp,
 		rooms: map[int64]*room{}, byUser: map[int64]*peer{}, joinAt: map[int64]time.Time{},
-		pending: map[int64]update{}, waiting: map[int64]*record{}, lines: make(chan line, maxQueuedLines), stop: make(chan struct{})}
+		starts: map[int64]*rate.Limiter{}, pending: map[int64]update{}, waiting: map[int64]*record{}, lines: make(chan line, maxQueuedLines), stop: make(chan struct{})}
 	m.wg.Go(m.tickLoop)
 	m.wg.Go(m.notifyLoop)
 	m.wg.Go(m.lineLoop)
@@ -309,6 +316,9 @@ func (m *Manager) join(ctx context.Context, s realtime.Socket, channel int64, re
 	if code != errTooFast {
 		m.joinAt[s.User] = now
 	}
+	if code == "" && m.startsCallLocked(s.User, channel) && !m.startLimitLocked(s.User).AllowN(now, 1) {
+		code = errTooMany
+	}
 	m.mu.Unlock()
 	if code != "" {
 		m.fail(s, ref, code)
@@ -394,6 +404,28 @@ func (m *Manager) joinProblemLocked(user, channel int64, now time.Time) string {
 		}
 	}
 	return ""
+}
+
+// startsCallLocked says if this join writes a started line, as openRecordLocked decides it.
+func (m *Manager) startsCallLocked(user, channel int64) bool {
+	if m.rooms[channel] != nil {
+		return false
+	}
+	c := m.waiting[channel]
+	if c == nil {
+		return true
+	}
+	_, same := c.people[user]
+	return c.direct() && !c.together && !same
+}
+
+func (m *Manager) startLimitLocked(user int64) *rate.Limiter {
+	l := m.starts[user]
+	if l == nil {
+		l = rate.NewLimiter(rate.Every(callStartEvery), callStarts)
+		m.starts[user] = l
+	}
+	return l
 }
 
 func (m *Manager) insertLocked(p *peer, s realtime.Socket, channel int64, dmSize int, now time.Time, fx *effects) {
@@ -611,6 +643,11 @@ func (m *Manager) tick(now time.Time) {
 		for user, at := range m.joinAt {
 			if now.Sub(at) >= joinGap {
 				delete(m.joinAt, user)
+			}
+		}
+		for user, l := range m.starts {
+			if l.TokensAt(now) >= callStarts {
+				delete(m.starts, user)
 			}
 		}
 		m.endWaitingLocked(now)

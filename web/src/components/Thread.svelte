@@ -20,7 +20,10 @@
     channelName,
   }: { channelId: string; rootId: string; canWrite: boolean; channelName: string } = $props()
 
-  const thread = $derived(threads.get(rootId))
+  // a thread kept for another channel is not this one's
+  const thread = $derived(
+    threads.get(rootId)?.root.channel_id === channelId ? threads.get(rootId) : undefined,
+  )
   const unsent = $derived(pending.get(viewKey(channelId, rootId)) ?? [])
   let error = $state('')
   let composer: Composer | undefined = $state()

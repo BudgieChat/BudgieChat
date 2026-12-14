@@ -13,7 +13,9 @@ var wireID = regexp.MustCompile(`^[1-9][0-9]{16,18}$`)
 
 // notRowIDs are id named fields that hold no row id.
 var notRowIDs = map[string]bool{
-	"client_id": true, // the client's uuid
+	"client_id":        true, // the client's uuid
+	"parent_client_id": true, // the root's
+	"kid":              true, // a key's fingerprint, 32 hex
 }
 
 // checkWire walks a response: row ids are strings of app made ids (or null), never
@@ -31,7 +33,7 @@ func checkWire(t *testing.T, where string, v any, seen map[string]bool) {
 			switch {
 			case notRowIDs[k]:
 				seen[k+" (not a row id)"] = true
-			case k == "id" || k == "kid" || k == "created_by" || strings.HasSuffix(k, "_id"):
+			case k == "id" || k == "created_by" || strings.HasSuffix(k, "_id"):
 				seen[k] = true
 				if s, ok := e.(string); e != nil && (!ok || !wireID.MatchString(s)) {
 					t.Errorf("%s = %#v, want an id string", at, e)
@@ -80,6 +82,10 @@ func TestWireIDs(t *testing.T) {
 	if code != 201 {
 		t.Fatalf("reply: %d %v", code, reply)
 	}
+	// a reply names who wrote its root and the root's client_id; a top level message does not
+	if reply["parent_user_id"] != adminID || reply["parent_client_id"] != top["client_id"] || top["parent_user_id"] != nil {
+		t.Fatalf("root of the reply: %v %v", reply, top)
+	}
 	members := map[string]string{adminID: kidOf(t, srv, admin, adminID), bobID: kidOf(t, srv, admin, bobID)}
 	code, sealed := call(t, srv, "POST", "/api/channels/"+dm+"/messages", admin, map[string]any{
 		"client_id": clientID(), "e2e": env(members[adminID], members)})
@@ -88,16 +94,13 @@ func TestWireIDs(t *testing.T) {
 	}
 	reminder := remind(t, srv, admin, root)
 	_ = invite(t, srv, admin, "") // stays open, so the list has it
-	// bob gets a new key and asks for the dm's keys again
+	// bob gets a new key
 	code, out := call(t, srv, "POST", "/api/reset/"+resetLink(t, srv, admin, bobID), "", map[string]any{
 		"auth_key": authKey("bob new"), "salt": testSalt, "key": testKey, "device": app})
 	if code != 200 {
 		t.Fatalf("reset: %d %v", code, out)
 	}
 	bob = out["token"].(string)
-	if code, out := call(t, srv, "POST", "/api/dms/"+dm+"/key-requests", bob, map[string]any{"kid": kidOf(t, srv, bob, bobID)}); code != 204 {
-		t.Fatalf("key request: %d %v", code, out)
-	}
 	code, hook := call(t, srv, "POST", "/api/admin/webhooks", admin, map[string]any{"channel_id": general, "name": "CI"})
 	if code != 201 {
 		t.Fatalf("webhook: %d %v", code, hook)
@@ -115,11 +118,8 @@ func TestWireIDs(t *testing.T) {
 		{admin, "/api/messages/" + root},
 		{admin, "/api/messages/" + root + "/replies"},
 		{admin, "/api/sync?since=1"},
-		{admin, "/api/users/" + bobID + "/keys"},
 		{admin, "/api/reminders"},
 		{admin, "/api/invites"},
-		{admin, "/api/key-requests"},
-		{admin, "/api/me/pins"},
 		{admin, "/api/search?q=look"},
 		{admin, "/api/admin/webhooks"},
 	} {
@@ -138,7 +138,7 @@ func TestWireIDs(t *testing.T) {
 		t.Errorf("reminder id %q", reminder)
 	}
 	// the walk reached the fields that matter
-	for _, k := range []string{"id", "kid", "created_by", "user_id", "channel_id", "parent_id", "message_id", "rev", "seq"} {
+	for _, k := range []string{"id", "kid (not a row id)", "created_by", "user_id", "channel_id", "parent_id", "message_id", "rev", "seq"} {
 		if !seen[k] {
 			t.Errorf("no %s in any response", k)
 		}

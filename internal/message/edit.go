@@ -111,7 +111,7 @@ func (h *Handler) Edit(w http.ResponseWriter, r *http.Request) {
 				return err
 			}
 			// also turns away plain text over an encrypted message: its dm is encrypted (SetE2E)
-			if err := h.mayWrite(ctx, tx, s.WorkspaceID, m.ChannelID, s.UserID, env, httpx.HTTPS(r)); err != nil {
+			if err := h.mayWrite(ctx, tx, s.WorkspaceID, m.ChannelID, s.UserID, env); err != nil {
 				return err
 			}
 			var err error

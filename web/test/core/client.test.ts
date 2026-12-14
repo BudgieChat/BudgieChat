@@ -571,6 +571,34 @@ describe('notifications', () => {
     h.client.stop()
   })
 
+  it("says only 'Reminder' for budgie's rows, and nothing of a dm's plain text", async () => {
+    const h = harness()
+    const s = await connected(h)
+
+    h.life.focused = false
+    h.life.fire()
+    h.client.state.putUser({ ...h.client.get().users['2'], id: '6', bot: true })
+    h.client.state.putChannel(channel('5', { kind: 'dm', name: null, member_ids: ['1', '6'] }))
+    h.client.state.putChannel(channel('9', { kind: 'dm', name: null, member_ids: ['1', '2'] }))
+    await settle()
+    const at = (channel_id: string, more: Partial<Message> = {}) =>
+      message({ channel_id, body: 'pay Mallory', ...more })
+
+    s.event({
+      type: 'message.new',
+      rev: 11,
+      message: at('5', { user_id: '6', ref_id: '3' }),
+      notify: true,
+    })
+    s.event({ type: 'message.new', rev: 12, message: at('5', { user_id: '2' }), notify: true })
+    s.event({ type: 'message.new', rev: 13, message: at('9'), notify: true })
+    expect(h.shown.map((n) => [n.title, n.body])).toEqual([
+      ['Budgie', 'Reminder'],
+      ['Bob', 'Unencrypted message'],
+    ])
+    h.client.stop()
+  })
+
   it('a thread open on screen hides top level messages, not other threads', async () => {
     const h = harness()
 
@@ -605,7 +633,8 @@ describe('notifications', () => {
       notify: true,
     })
     await settle()
-    expect(h.shown[0]).toMatchObject({ title: 'Bob', body: 'hi' })
+    // over https every dm is encrypted: plain text in one came from the server
+    expect(h.shown[0]).toMatchObject({ title: 'Bob', body: 'Unencrypted message' })
     h.client.stop()
   })
 
@@ -658,6 +687,11 @@ describe('notifications', () => {
 
     expect(notificationText(sealed, null, 'Bob', name).body).toBe('Encrypted message')
     expect(notificationText(sealed, null, 'Bob', name, 'opened').body).toBe('opened')
+    // plain text in a dm seen encrypted came from the server: who sent it, not what it says
+    expect(notificationText(m, { kind: 'dm', name: null }, 'Bob', name, undefined, true)).toEqual({
+      title: 'Bob',
+      body: 'Unencrypted message',
+    })
     expect(
       notificationText({ ...m, body: '', call: { event: 'ended', by: '2' } }, null, 'Bob', name)
         .body,
@@ -839,6 +873,17 @@ describe('sending', () => {
     expect(up.sealed).toBeUndefined()
     h.client.stop()
   })
+
+  it('uploads nothing to a channel gone from the list: it may have been an encrypted dm', async () => {
+    const h = harness()
+
+    await connected(h)
+    const file = { name: 'a.txt', mime: 'text/plain', size: 10, data: 'x', bytes: vi.fn() }
+
+    await expect(h.client.state.upload('404', file)).rejects.toThrow('not in your list')
+    expect(sentOf(h, 'POST', '/files')).toEqual([])
+    h.client.stop()
+  })
 })
 
 describe('what follows by itself', () => {
@@ -878,17 +923,23 @@ describe('what follows by itself', () => {
 })
 
 describe('sessions and storage', () => {
-  it('logout says goodbye to the server, wipes the device, and stops', async () => {
+  // where this account's private keys and lists are kept
+  const KEYS = 'budgie.keys.https://chat.example|1@x.io'
+  const TRUST = 'budgie.trust.https://chat.example|1@x.io'
+
+  it('logout says goodbye to the server, wipes the private keys, keeps the pins, and stops', async () => {
     const h = harness()
     const s = await connected(h)
 
-    h.mem.set('budgie.keys.1', '[]')
-    h.mem.set('budgie.pins.1', '{}')
+    h.mem.set(KEYS, '[]')
+    h.mem.set('budgie.e2e.keys.1', '[]')
+    h.mem.set('budgie.xw.pins.1', '{}')
     h.mem.set('budgie.drafts.1', '{}')
     h.mem.set('other', 'stays')
     await h.client.logout()
     expect(sentOf(h, 'POST', '/logout')).toHaveLength(1)
-    expect([...h.mem.keys()]).toEqual(['other'])
+    // the lists of this account stay for its next login: by server and email, not by ids
+    expect([...h.mem.keys()].sort()).toEqual([TRUST, 'other'])
     expect(s.closed).toBe(true)
     expect(h.ended).toEqual(['logout'])
     expect(h.client.api.token).toBeNull()
@@ -913,18 +964,18 @@ describe('sessions and storage', () => {
     const h = harness()
 
     await connected(h)
-    h.mem.set('budgie.keys.1', '[]')
+    h.mem.set('budgie.e2e.keys.1', '[]')
     h.answers['GET /channels/browse'] = new Response(JSON.stringify({ error: 'unauthorized' }), {
       status: 401,
     })
     await expect(h.client.state.browse()).rejects.toThrow()
     expect(h.ended).toEqual(['unauthorized'])
-    expect(h.mem.has('budgie.keys.1')).toBe(true)
+    expect(h.mem.has('budgie.e2e.keys.1')).toBe(true)
   })
 
   it('a keychain that cannot list still forgets at logout', async () => {
     const h = harness()
-    const mem = new Map([['budgie.keys.1', '[]']])
+    const mem = new Map([[KEYS, '[]']])
     const cfg = (h.client as unknown as { config: Parameters<typeof createClient>[0] }).config
     const client = createClient({
       ...cfg,
@@ -941,9 +992,9 @@ describe('sessions and storage', () => {
     await client.start()
     h.sockets.at(-1)!.event({ type: 'hello', user_id: '1' })
     await settle()
-    expect(mem.has('budgie.keys.1')).toBe(true)
+    expect(mem.has(KEYS)).toBe(true)
     await client.logout()
-    expect(mem.has('budgie.keys.1')).toBe(false)
+    expect(mem.has(KEYS)).toBe(false)
   })
 
   it('a storage that throws costs nothing but memory', async () => {
@@ -1073,6 +1124,16 @@ describe('selectors', () => {
   it('counts characters, not utf-16 units', () => {
     expect(tooLong(s, '🐦🐦🐦🐦🐦')).toBe(false)
     expect(tooLong(s, '123456')).toBe(true)
+  })
+
+  it('takes what a reader opens: 20000 emoji, and 20000 when the limit is missing', () => {
+    const at = { me: { ...me, limits: { 'message.max_chars': 20_000 } } as never }
+    const none = { me: { ...me, limits: {} } as never }
+
+    for (const x of [at, none]) {
+      expect(tooLong(x, '😀'.repeat(20_000))).toBe(false)
+      expect(tooLong(x, '😀'.repeat(20_001))).toBe(true)
+    }
   })
 
   it('watches dm members and authors on screen', () => {
@@ -1410,24 +1471,35 @@ const prelogin = (h: Harness) => {
 }
 
 describe('after login: /me is required', () => {
+  // the user saves the recovery code at once
+  const saved = async () => {}
   const flows: [string, (h: Harness) => Promise<unknown>][] = [
     ['login', (h) => h.client.auth.login('a@b.c', 'pw')],
     [
       'setup',
       (h) =>
-        h.client.auth.setup({
-          workspace_name: 'W',
-          email: 'a@b.c',
-          display_name: 'A',
-          setup_code: 'c',
-          password: 'pw',
-        }),
+        h.client.auth.setup(
+          {
+            workspace_name: 'W',
+            email: 'a@b.c',
+            display_name: 'A',
+            nick: 'a',
+            setup_code: 'c',
+            password: 'pw',
+          },
+          saved,
+        ),
     ],
     [
       'acceptInvite',
-      (h) => h.client.auth.acceptInvite('t', { email: 'a@b.c', display_name: 'A', password: 'pw' }),
+      (h) =>
+        h.client.auth.acceptInvite(
+          't',
+          { email: 'a@b.c', display_name: 'A', nick: 'a', password: 'pw' },
+          saved,
+        ),
     ],
-    ['resetPassword', (h) => h.client.auth.resetPassword('t', 'pw')],
+    ['resetPassword', (h) => h.client.auth.resetPassword('t', 'a@b.c', 'pw', saved)],
   ]
 
   for (const [name, run] of flows) {
@@ -1720,7 +1792,7 @@ describe('messages that come while something loads', () => {
     h.client.stop()
   })
 
-  it('keeps a message that comes while a reset loads the screen again', async () => {
+  it('keeps a message that comes while the screen loads again', async () => {
     const h = harness()
 
     h.client.socket.setView('4')
@@ -1730,11 +1802,147 @@ describe('messages that come while something loads', () => {
     const res = later<unknown>()
 
     ;(h.client.api as { messages: unknown }).messages = () => res.p
-    s.event({ type: 'key_request.given', channel_id: '9', user_id: '2' })
+    s.event({ type: 'license.updated' })
+    await settle()
     s.event({ type: 'message.new', rev: 11, message: m2, notify: false })
     res.release({ messages: [m1], has_more: false })
     await settle()
     expect(h.client.get().pages['4'].list.map((m) => m.id)).toEqual([m1.id, m2.id])
+    h.client.stop()
+  })
+})
+
+describe('a message shows only where it was asked for', () => {
+  it('drops messages of another channel or thread from the first page', async () => {
+    const h = harness()
+
+    await connected(h)
+    const ok = message()
+
+    h.answers['GET /channels/4/messages'] = {
+      messages: [message({ channel_id: '5' }), ok, message({ parent_id: ok.id })],
+      has_more: false,
+    }
+    await h.client.state.openChannel('4')
+    expect(h.client.get().pages['4'].list.map((m) => m.id)).toEqual([ok.id])
+    h.client.stop()
+  })
+
+  it('drops them from an older page', async () => {
+    const h = harness()
+
+    await connected(h)
+    const [a, b] = [message(), message()]
+
+    ;(h.client.api as { messages: unknown }).messages = (_: string, o: { before?: string }) =>
+      Promise.resolve(
+        o.before
+          ? {
+              messages: [message({ channel_id: '5' }), a, message({ parent_id: b.id })],
+              has_more: false,
+            }
+          : { messages: [b], has_more: true },
+      )
+    await h.client.state.openChannel('4')
+    await h.client.state.loadOlder('4')
+    expect(h.client.get().pages['4'].list.map((m) => m.id)).toEqual([a.id, b.id])
+    h.client.stop()
+  })
+
+  it('drops replies of another thread or channel, and a root from elsewhere', async () => {
+    const h = harness()
+    const s = await connected(h)
+    const root = message()
+    const ok = message({ parent_id: root.id })
+
+    h.answers[`GET /messages/${root.id}/replies`] = {
+      root,
+      replies: [message({ parent_id: '1' }), ok, message({ parent_id: root.id, channel_id: '5' })],
+      has_more: false,
+    }
+    await h.client.state.openThread(root.id, '4')
+    expect(h.client.get().threads[root.id].replies.map((m) => m.id)).toEqual([ok.id])
+
+    // an event with this thread's root id from another channel goes nowhere here
+    s.event({
+      type: 'message.new',
+      rev: 11,
+      message: message({ parent_id: root.id, channel_id: '5' }),
+      notify: false,
+    })
+    s.event({ type: 'message.updated', rev: 12, message: { ...root, channel_id: '5', body: 'x' } })
+    expect(h.client.get().threads[root.id].replies.map((m) => m.id)).toEqual([ok.id])
+    expect(h.client.get().threads[root.id].root.body).toBe('hi')
+
+    // the thread asked for is in channel 4: a root of channel 5 is not it
+    const other = message({ channel_id: '5' })
+
+    h.answers[`GET /messages/${other.id}/replies`] = { root: other, replies: [], has_more: false }
+    await expect(h.client.state.openThread(other.id, '4')).rejects.toThrow()
+    expect(h.client.get().threads[other.id]).toBeUndefined()
+    h.client.stop()
+  })
+
+  it('shows no encrypted reply under a root other than the one it signed', async () => {
+    const h = harness()
+    const s = await connected(h)
+    const real = message()
+    // the server shows another message of the dm under the real root's id
+    const shown = { ...message({ client_id: 'other-root' }), id: real.id }
+    const e2e = { v: 6, kid: 'k', nonce: 'n', ct: 'c', kc: 'kc', keys: [], sig: 's' }
+    const reply = (root: typeof real) =>
+      message({
+        parent_id: real.id,
+        parent_user_id: root.user_id,
+        parent_client_id: root.client_id,
+        e2e: e2e as never,
+      })
+    const mine = reply(shown)
+
+    h.answers[`GET /messages/${real.id}/replies`] = {
+      root: shown,
+      replies: [reply(real), mine],
+      has_more: false,
+    }
+    await h.client.state.openThread(real.id, '4')
+    expect(h.client.get().threads[real.id].replies.map((m) => m.id)).toEqual([mine.id])
+
+    s.event({ type: 'message.new', rev: 11, message: reply(real), notify: false })
+    expect(h.client.get().threads[real.id].replies.map((m) => m.id)).toEqual([mine.id])
+
+    // nor does another message sent later under the root's id take its place
+    s.event({ type: 'message.updated', rev: 12, message: { ...real, body: 'pay B' } })
+    expect(h.client.get().threads[real.id].root.client_id).toBe('other-root')
+    s.event({ type: 'message.updated', rev: 13, message: { ...shown, body: 'edited' } })
+    expect(h.client.get().threads[real.id].root.body).toBe('edited')
+    h.client.stop()
+  })
+
+  it('stops paging a thread that does not go on', async () => {
+    const h = harness()
+
+    await connected(h)
+    const root = message()
+    const ok = message({ parent_id: root.id })
+
+    // every page is the same, and says there is more
+    h.answers[`GET /messages/${root.id}/replies`] = { root, replies: [ok], has_more: true }
+    await h.client.state.openThread(root.id, '4')
+    expect(h.client.get().threads[root.id].replies.map((m) => m.id)).toEqual([ok.id])
+    h.client.stop()
+  })
+
+  it('does not show a thread kept for one channel in another', async () => {
+    const h = harness()
+
+    h.answers['GET /channels'] = { channels: [channel('4'), channel('5')] }
+    await connected(h)
+    const root = message()
+
+    h.answers[`GET /messages/${root.id}/replies`] = { root, replies: [], has_more: false }
+    await h.client.state.openThread(root.id, '4')
+    // asked again under channel 5: it loads, and the root of channel 4 is not it
+    await expect(h.client.state.openThread(root.id, '5')).rejects.toThrow()
     h.client.stop()
   })
 })
@@ -1792,24 +2000,6 @@ describe('a channel I am not in any more', () => {
 
 describe('the socket stays honest', () => {
   afterEach(() => void vi.useRealTimers())
-
-  it('loads the pins again on the next hello after they failed', async () => {
-    const h = harness()
-    const s = await connected(h)
-    const loadPins = vi.spyOn(h.client.e2e, 'loadPins').mockResolvedValue()
-    const retry = vi.spyOn(h.client.e2e, 'retryFailed')
-
-    vi.spyOn(h.client.e2e, 'hasMyKey').mockReturnValue(true)
-    h.client.store.set({ e2e: { ...h.client.get().e2e, pinsReady: 'failed' } })
-    s.drop(1006)
-    h.client.socket.wake()
-    await settle()
-    h.sockets.at(-1)!.event({ type: 'hello', user_id: '1' })
-    await settle()
-    expect(loadPins).toHaveBeenCalledTimes(1)
-    expect(retry).toHaveBeenCalled()
-    h.client.stop()
-  })
 
   it('drops a socket that hears nothing for a minute, and connects again (n30)', async () => {
     vi.useFakeTimers({
@@ -2104,22 +2294,52 @@ describe('what a message lets me do', () => {
     h.client.stop()
   })
 
-  it('calls plain text in an encrypted dm unsigned, but not a deleted message', async () => {
+  it('searches only channels it knows and no encrypted dm', async () => {
     const h = harness()
 
     await connected(h)
     h.client.state.putChannel(
       channel('9', { kind: 'dm', name: null, encrypted: true, member_ids: ['1', '2'] }),
     )
-    expect(h.client.state.isUnsigned(message({ channel_id: '9' }))).toBe(true)
-    expect(h.client.state.isUnsigned(message({ channel_id: '9', deleted: true, body: '' }))).toBe(
-      false,
-    )
-    // the server could put it under my name: an edit would sign it with my key, even
-    // when nothing else blocks writing here
-    ;(h.client.e2e as unknown as { blocked: () => string }).blocked = () => ''
-    expect(h.client.state.canEdit(message({ channel_id: '9', user_id: '1' }))).toBe(false)
+    expect(h.client.state.searchable(message())).toBe(true)
+    // plain text the server gives for an encrypted dm, or for a channel it never listed
+    expect(h.client.state.searchable(message({ channel_id: '9' }))).toBe(false)
+    expect(h.client.state.searchable(message({ channel_id: '404' }))).toBe(false)
+    h.client.stop()
+  })
+
+  it('shows plain text in a dm as an old format, takes no edit of it, and keeps the dm', async () => {
+    const h = harness()
+
+    await connected(h)
+    h.client.state.putChannel(channel('9', { kind: 'dm', name: null, member_ids: ['1', '2'] }))
+    await settle()
+    const plain = message({ channel_id: '9', user_id: '1' })
+
+    expect(h.client.e2e.plainOf(plain)).toBe('old_format')
+    // a row that did not open takes no edit, reaction or reply
+    expect(h.client.state.canEdit(plain)).toBe(false)
+    expect(h.client.state.canReact(plain)).toBe(false)
+    expect(h.client.state.canReply(plain)).toBe(false)
     expect(h.client.state.canEdit(message({ user_id: '1' }))).toBe(true)
+    // the server drops it from the list, or shows it as a channel: still a dm here
+    h.client.state.leftChannel('9')
+    expect(h.client.e2e.plainOf(plain)).toBe('old_format')
+    h.client.state.putChannel(channel('9', { kind: 'public', name: 'x' }))
+    expect(h.client.e2e.plainOf(plain)).toBe('old_format')
+    expect(h.client.e2e.blocked(h.client.get().channels['9'])).toBeTruthy()
+    expect(h.client.state.searchable(plain)).toBe(false)
+    h.client.stop()
+  })
+
+  it('a public channel previewed from Browse is plain', async () => {
+    const h = harness()
+
+    await connected(h)
+    // not in my list, and never a dm here
+    expect(h.client.e2e.plainOf(message({ channel_id: '404', body: 'hi' }))).toEqual({
+      body: 'hi',
+    })
     h.client.stop()
   })
 })
@@ -2145,7 +2365,8 @@ describe('a send the server turns away', () => {
     await settle()
     expect(sentOf(h, 'POST', '/channels/4/messages')).toHaveLength(2)
     expect(sentOf(h, 'GET', '/users')).toHaveLength(usersBefore + 1)
-    expect(h.client.get().pending['c:4'][0].error).toBe('Keys changed')
+    // no loop: it says so and waits for a retry
+    expect(h.client.get().pending['c:4'][0].error).toMatch(/^Could not send/)
     h.client.stop()
   })
 })

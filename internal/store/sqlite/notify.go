@@ -156,11 +156,25 @@ func (s notify) DropForUser(ctx context.Context, userID int64) error {
 	return err
 }
 
+// DropCallPending ends the pending jobs whose last message is a started call line.
+// A job that also counted earlier messages moves back to them instead.
 // ponytail: scans notify_jobs; it only holds jobs younger than notify.job_ttl_h
 func (s notify) DropCallPending(ctx context.Context, channelID int64) error {
-	_, err := s.wr().ExecContext(ctx, `DELETE FROM notify_jobs WHERE channel_id = ? AND state = 'pending'
-		AND (SELECT json_extract(call, '$.event') FROM messages WHERE id = last_message_id) = 'started'`, channelID)
-	return err
+	return s.atomic(ctx, func(s *Store) error {
+		started := `FROM notify_jobs WHERE channel_id = ?1 AND state = 'pending'
+			AND (SELECT json_extract(call, '$.event') FROM messages WHERE id = last_message_id) = 'started'`
+		ids, err := query(ctx, s.wr(), scanInt, "SELECT DISTINCT last_message_id "+started+" AND msg_count > 1", channelID)
+		if err != nil {
+			return err
+		}
+		for _, id := range ids {
+			if err := moveJobsBack(ctx, s, id, channelID, nil); err != nil {
+				return err
+			}
+		}
+		_, err = s.wr().ExecContext(ctx, "DELETE "+started, channelID)
+		return err
+	})
 }
 
 func (s notify) DropPending(ctx context.Context, userID, channelID int64) error {

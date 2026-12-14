@@ -4,10 +4,12 @@
   import Icon from '../components/Icon.svelte'
   import NewPassword from '../components/NewPassword.svelte'
   import Problem from '../components/Problem.svelte'
+  import RecoveryCode from '../components/RecoveryCode.svelte'
   import SaveButton from '../components/SaveButton.svelte'
   import SettingsHeader from '../components/SettingsHeader.svelte'
   import { api, ApiError, errorText, type Me } from '../lib/api'
   import { client } from '../lib/client.svelte'
+  import { active, e2e, myKey } from '../lib/e2e.svelte'
   import { flash } from '../lib/flash.svelte'
   import { avatarImage } from '../lib/image'
   import { askPermission, notifications, supported } from '../lib/notify.svelte'
@@ -108,7 +110,7 @@
     pwSaved = ''
     changing = true
     try {
-      await client.auth.changePassword(me.email, oldPassword, newPassword)
+      await client.auth.changePassword(client.e2e.email(), oldPassword, newPassword)
       oldPassword = newPassword = ''
       pwSaved = 'Password changed. Other devices are logged out.'
     } catch (err) {
@@ -118,6 +120,30 @@
           : errorText(err)
     }
     changing = false
+  }
+
+  // a new recovery code for my key; the password proves it is me
+  let codePassword = $state('')
+  let recovery = $state<RecoveryCode>()
+  let making = $state(false)
+  let codeError = $state('')
+  let codeSaved = $state('')
+
+  async function newCode(e: SubmitEvent) {
+    e.preventDefault()
+    codeError = codeSaved = ''
+    making = true
+    try {
+      await client.auth.newRecoveryCode(client.e2e.email(), codePassword, (c) => recovery!.show(c))
+      codePassword = ''
+      codeSaved = 'New recovery code saved. The old one no longer works.'
+    } catch (err) {
+      codeError =
+        err instanceof ApiError && err.code === 'wrong_password'
+          ? 'The password is wrong.'
+          : errorText(err)
+    }
+    making = false
   }
 
   async function logout() {
@@ -286,6 +312,35 @@
         {#if pwSaved}<Problem text={pwSaved} done />{/if}
       </form>
     </section>
+
+    {#if active() && myKey()}
+      <section class="border-b border-line py-6">
+        <form class="flex max-w-[420px] flex-col gap-3.5" onsubmit={newCode}>
+          <h2 class="text-lg font-bold">Recovery code</h2>
+          <p class="text-sm text-ink-2">
+            {e2e.noRecovery ? 'You have no recovery code yet.' : 'A new code replaces the old one.'} With
+            it, the Budgie app brings your encrypted messages back after a forgotten password.
+          </p>
+          <div class="flex flex-col gap-1.5">
+            <label for="code-password" class="text-[13px] font-semibold">Password</label>
+            <input
+              id="code-password"
+              class="input"
+              type="password"
+              autocomplete="current-password"
+              required
+              bind:value={codePassword}
+            />
+          </div>
+          <button class="btn btn-primary h-11 self-start px-5" disabled={making}
+            >{making ? 'Making…' : 'Make a new recovery code'}</button
+          >
+          {#if codeError}<Problem text={codeError} />{/if}
+          {#if codeSaved}<Problem text={codeSaved} done />{/if}
+        </form>
+        <RecoveryCode bind:this={recovery} />
+      </section>
+    {/if}
 
     <DndSettings />
 

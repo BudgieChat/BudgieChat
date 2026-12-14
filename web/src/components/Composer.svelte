@@ -47,6 +47,7 @@
     mentionOptions,
     rowMention,
     mentionQuery,
+    maxChars,
     tooLong,
   } from '@budgiechat/core'
   import { shrinkImage } from '../lib/image'
@@ -230,7 +231,7 @@
     const files = uploads.flatMap((u) => (u.file ? [{ ...u.file, sealed: u.sealed }] : []))
     if (!body && !files.length) return
     if (tooLong(s(), body)) {
-      error = `A message can be ${limits['message.max_chars']} characters at most.`
+      error = `A message can be ${maxChars(s())} characters at most.`
       return
     }
     const notifyAnyway = urgent && quiet.length > 0
@@ -497,8 +498,8 @@
             >
           {/if}
         {/if}
-        {#if length > limits['message.max_chars'] * 0.9}
-          <span>{length} / {limits['message.max_chars']}</span>
+        {#if length > maxChars(s()) * 0.9}
+          <span>{length} / {maxChars(s())}</span>
         {/if}
         <span class="ml-auto max-md:hidden">Enter to send · Shift+Enter for a new line</span>
       </div>

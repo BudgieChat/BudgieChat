@@ -11,6 +11,11 @@
     .catch(() => {})
 
   let email = $state('')
+  // the email typed here last, never the one the server shows
+  client.e2e
+    .savedEmail()
+    .then((e) => (email ||= e))
+    .catch(() => {})
   let password = $state('')
   let error = $state('')
   let busy = $state(false)

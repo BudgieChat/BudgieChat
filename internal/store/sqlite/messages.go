@@ -22,10 +22,9 @@ const msgCols = `m.id, m.channel_id, m.user_id, m.parent_id, m.seq, m.client_id,
 			FROM reactions WHERE message_id = m.id GROUP BY emoji)), '[]'),
 	coalesce((SELECT json_group_array(json_object('id', CAST(id AS TEXT), 'name', name, 'mime', mime, 'size', size) ORDER BY id)
 		FROM files WHERE message_id = m.id), '[]'),
-	CASE WHEN m.e2e IS NOT NULL THEN json_set(m.e2e, '$.keys', json((SELECT json_group_array(json_object(
-		'user_id', CAST(k.user_id AS TEXT), 'kid', CAST(k.kid AS TEXT), 'enc', k.enc) ORDER BY k.user_id, k.kid)
-		FROM message_keys k WHERE k.message_id = m.id))) END, m.ref_id, m.call,
-	(SELECT pinned_by FROM pinned_messages WHERE message_id = m.id)`
+	m.e2e, m.ref_id, m.call,
+	(SELECT pinned_by FROM pinned_messages WHERE message_id = m.id),
+	(SELECT user_id FROM messages WHERE id = m.parent_id), (SELECT client_id FROM messages WHERE id = m.parent_id)`
 
 const msgFrom = " FROM messages m LEFT JOIN threads t ON t.root_id = m.id "
 
@@ -37,12 +36,16 @@ func scanMessage(r *sql.Rows) (model.Message, error) {
 
 // scanInto reads msgCols into m, after the columns of before.
 func scanInto(r *sql.Rows, m *model.Message, before ...any) error {
-	var clientID []byte
+	var clientID, parentClient []byte
 	var reactions, files string
 	var e2e, call *string
 	err := r.Scan(append(before, &m.ID, &m.ChannelID, &m.UserID, &m.ParentID, &m.Seq, &clientID, &m.Body, &m.EditedAt,
-		&m.Deleted, &m.CreatedAt, &m.ReplyCount, &m.LastReplyAt, &reactions, &files, &e2e, &m.RefID, &call, &m.PinnedBy)...)
+		&m.Deleted, &m.CreatedAt, &m.ReplyCount, &m.LastReplyAt, &reactions, &files, &e2e, &m.RefID, &call, &m.PinnedBy,
+		&m.ParentUserID, &parentClient)...)
 	m.ClientID = uuidText(clientID)
+	if parentClient != nil {
+		m.ParentClientID = uuidText(parentClient)
+	}
 	m.Reactions, m.Files = []byte(reactions), []byte(files)
 	if e2e != nil {
 		m.E2E = []byte(*e2e)
@@ -242,22 +245,12 @@ func (s messages) Edit(ctx context.Context, id int64, body string) (model.Messag
 	return s.Get(ctx, id)
 }
 
-func (s messages) SetE2E(ctx context.Context, id int64, env string, keys []model.MessageKey) error {
+func (s messages) SetE2E(ctx context.Context, id int64, env string) error {
 	return s.atomic(ctx, func(s *Store) error {
-		var channelID, sender int64
-		if err := s.wr().QueryRowContext(ctx, "UPDATE messages SET e2e = ? WHERE id = ? RETURNING channel_id, user_id", env, id).
-			Scan(&channelID, &sender); err != nil {
+		var channelID int64
+		if err := s.wr().QueryRowContext(ctx, "UPDATE messages SET e2e = ? WHERE id = ? RETURNING channel_id",
+			env, id).Scan(&channelID); err != nil {
 			return fail(err)
-		}
-		// copies given back sealed the old key: they open nothing after an edit
-		if _, err := s.wr().ExecContext(ctx, "DELETE FROM message_keys WHERE message_id = ?", id); err != nil {
-			return err
-		}
-		for _, k := range keys {
-			if _, err := s.wr().ExecContext(ctx, `INSERT INTO message_keys (message_id, user_id, kid, given_by, enc)
-				VALUES (?, ?, ?, ?, ?)`, id, k.UserID, k.Kid, sender, k.Enc); err != nil {
-				return err
-			}
 		}
 		_, err := s.wr().ExecContext(ctx, "UPDATE channels SET encrypted = 1 WHERE id = ? AND NOT encrypted", channelID)
 		return err
@@ -279,7 +272,7 @@ func (s messages) Delete(ctx context.Context, id int64) (bool, error) {
 		}
 		done = true
 		for _, q := range []string{"DELETE FROM mentions WHERE message_id = ?", "DELETE FROM reactions WHERE message_id = ?",
-			"DELETE FROM message_keys WHERE message_id = ?", "DELETE FROM pinned_messages WHERE message_id = ?"} {
+			"DELETE FROM pinned_messages WHERE message_id = ?"} {
 			if _, err := s.wr().ExecContext(ctx, q, id); err != nil {
 				return err
 			}
@@ -300,35 +293,40 @@ func (s messages) Delete(ctx context.Context, id int64) (bool, error) {
 				}
 			}
 		}
-		// a job that counted more messages moves to the one before in the same
-		// channel or thread, if that one would notify the job's user too: not
-		// their own, and for a mentions level channel one that mentions them.
-		// Otherwise the job ends. Only the last 100 are looked at, through the
-		// (channel_id, seq) or (parent_id, id) index: a whole channel scan under
-		// the writer took 80 ms at 300k messages. A call's line notifies when started or missed.
-		recent := `SELECT id, user_id FROM messages WHERE channel_id = ?2 AND parent_id IS NULL AND deleted_at IS NULL
-			AND (call IS NULL OR json_extract(call, '$.missed') OR json_extract(call, '$.event') = 'started')
-			AND seq < (SELECT seq FROM messages WHERE id = ?1) ORDER BY seq DESC LIMIT 100`
-		if parentID != nil {
-			recent = `SELECT id, user_id FROM messages WHERE parent_id = ?3 AND id < ?1 AND deleted_at IS NULL
-				ORDER BY id DESC LIMIT 100`
-		}
-		if _, err := s.wr().ExecContext(ctx, `WITH recent AS (`+recent+`)
-			UPDATE notify_jobs SET last_message_id = p.prev, msg_count = msg_count - 1
-			FROM (SELECT j.user_id AS u, (SELECT max(r.id) FROM recent r WHERE r.user_id <> j.user_id
-					AND (?3 IS NOT NULL OR c.kind = 'dm' OR cm.notify_level = 'all'
-						OR EXISTS (SELECT 1 FROM mentions mn WHERE mn.message_id = r.id AND mn.user_id = j.user_id))) AS prev
-				FROM notify_jobs j JOIN channels c ON c.id = j.channel_id
-				LEFT JOIN channel_members cm ON cm.channel_id = j.channel_id AND cm.user_id = j.user_id
-				WHERE j.last_message_id = ?1 AND j.msg_count > 1) p
-			WHERE notify_jobs.last_message_id = ?1 AND notify_jobs.user_id = p.u AND p.prev IS NOT NULL`,
-			id, channelID, parentID); err != nil {
+		if err := moveJobsBack(ctx, s, id, channelID, parentID); err != nil {
 			return err
 		}
 		_, err = s.wr().ExecContext(ctx, "DELETE FROM notify_jobs WHERE last_message_id = ?", id)
 		return err
 	})
 	return done, err
+}
+
+// moveJobsBack moves a job that counted more messages than id to the one
+// before it in the same channel or thread, if that one would notify the job's user too: not
+// their own, and for a mentions level channel one that mentions them.
+// Otherwise the job ends. Only the last 100 are looked at, through the
+// (channel_id, seq) or (parent_id, id) index: a whole channel scan under
+// the writer took 80 ms at 300k messages. A call's line notifies when started or missed.
+func moveJobsBack(ctx context.Context, s *Store, id, channelID int64, parentID *int64) error {
+	recent := `SELECT id, user_id FROM messages WHERE channel_id = ?2 AND parent_id IS NULL AND deleted_at IS NULL
+		AND (call IS NULL OR json_extract(call, '$.missed') OR json_extract(call, '$.event') = 'started')
+		AND seq < (SELECT seq FROM messages WHERE id = ?1) ORDER BY seq DESC LIMIT 100`
+	if parentID != nil {
+		recent = `SELECT id, user_id FROM messages WHERE parent_id = ?3 AND id < ?1 AND deleted_at IS NULL
+			ORDER BY id DESC LIMIT 100`
+	}
+	_, err := s.wr().ExecContext(ctx, `WITH recent AS (`+recent+`)
+		UPDATE notify_jobs SET last_message_id = p.prev, msg_count = msg_count - 1
+		FROM (SELECT j.user_id AS u, (SELECT max(r.id) FROM recent r WHERE r.user_id <> j.user_id
+				AND (?3 IS NOT NULL OR c.kind = 'dm' OR cm.notify_level = 'all'
+					OR EXISTS (SELECT 1 FROM mentions mn WHERE mn.message_id = r.id AND mn.user_id = j.user_id))) AS prev
+			FROM notify_jobs j JOIN channels c ON c.id = j.channel_id
+			LEFT JOIN channel_members cm ON cm.channel_id = j.channel_id AND cm.user_id = j.user_id
+			WHERE j.last_message_id = ?1 AND j.msg_count > 1) p
+		WHERE notify_jobs.last_message_id = ?1 AND notify_jobs.user_id = p.u AND p.prev IS NOT NULL`,
+		id, channelID, parentID)
+	return err
 }
 
 // React keeps created_at rising within a message: reactions sort by it, and two

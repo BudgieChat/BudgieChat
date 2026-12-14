@@ -28,9 +28,8 @@ const ENC = '42%3Fx%2F..%2Fy%23z'
 // every method that takes an id, called with a hostile one
 const calls: [string, () => unknown][] = [
   ['deleteInvite', () => api.deleteInvite(BAD)],
-  ['lockKey', () => api.lockKey(BAD, 'a', 'b')],
-  ['userKeys', () => api.userKeys(BAD)],
   ['resetLink', () => api.resetLink(BAD)],
+  ['resetKey', () => api.resetKey(BAD)],
   ['deactivate', () => api.deactivate(BAD)],
   ['join', () => api.join(BAD)],
   ['leave', () => api.leave(BAD)],
@@ -51,11 +50,6 @@ const calls: [string, () => unknown][] = [
   ['unreact', () => api.unreact(BAD, 'x')],
   ['reminderDone', () => api.reminderDone(BAD)],
   ['deleteReminder', () => api.deleteReminder(BAD)],
-  ['askKeys', () => api.askKeys(BAD, 'k')],
-  ['missingKeys', () => api.missingKeys(BAD, { user_id: '1', kid: 'k' })],
-  ['giveKeys', () => api.giveKeys(BAD, { user_id: '1', kid: 'k', keys: [] })],
-  ['endKeyRequest id', () => api.endKeyRequest(BAD, '1')],
-  ['endKeyRequest user', () => api.endKeyRequest('1', BAD)],
   ['fileBytes', () => api.fileBytes(BAD)],
 ]
 

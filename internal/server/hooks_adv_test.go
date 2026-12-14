@@ -205,9 +205,9 @@ func TestAdvHookLimitBeforeBody(t *testing.T) {
 	admin := setup(t, srv)
 	general := channels(t, srv, admin)["general"]["id"].(string)
 	advSet(t, srv, admin, map[string]any{"webhook.per_s": 1})
-	_, token, _ := newHook(t, srv, admin, general, "s3cret")
+	_, token, _ := newHook(t, srv, admin, general, "s3cret-s3cret-16")
 	push := []byte(`{}`)
-	if code, body, _ := hookPost(t, srv, "/hooks/"+token+"/github", push, "X-GitHub-Event", "ping", "X-Hub-Signature-256", "sha256="+advSign("s3cret", push)); code != 200 {
+	if code, body, _ := hookPost(t, srv, "/hooks/"+token+"/github", push, "X-GitHub-Event", "ping", "X-Hub-Signature-256", "sha256="+advSign("s3cret-s3cret-16", push)); code != 200 {
 		t.Fatalf("first: %d %s", code, body)
 	}
 	before := advCount(t, db, general)
@@ -702,7 +702,7 @@ func TestAdvHookSignatureEdges(t *testing.T) {
 	admin := setup(t, srv)
 	advSet(t, srv, admin, map[string]any{"webhook.per_s": 1000})
 	general := channels(t, srv, admin)["general"]["id"].(string)
-	_, token, _ := newHook(t, srv, admin, general, "s3cret")
+	_, token, _ := newHook(t, srv, admin, general, "s3cret-s3cret-16")
 	push := []byte(`{"ref":"refs/heads/m","sender":{"login":"ada"},"repository":{"full_name":"a/b","html_url":"https://g.io/a/b"},"commits":[{"id":"abc","url":"https://g.io/c","message":"m"}]}`)
 	form := []byte(url.Values{"payload": {string(push)}}.Encode())
 	gh := func(tok string, body []byte, sig string, extra ...string) (int, string) {
@@ -714,17 +714,17 @@ func TestAdvHookSignatureEdges(t *testing.T) {
 		return c, b
 	}
 	ct := []string{"Content-Type", "application/x-www-form-urlencoded"}
-	if c, b := gh(token, form, "sha256="+advSign("s3cret", form), ct...); c != 200 || b != "ok" {
+	if c, b := gh(token, form, "sha256="+advSign("s3cret-s3cret-16", form), ct...); c != 200 || b != "ok" {
 		t.Errorf("form signed over the raw body: %d %s", c, b)
 	}
-	if c, b := gh(token, form, "sha256="+advSign("s3cret", push), ct...); c != 401 {
+	if c, b := gh(token, form, "sha256="+advSign("s3cret-s3cret-16", push), ct...); c != 401 {
 		t.Errorf("form signed over the payload: %d %s", c, b)
 	}
-	c, b := gh(token, push, "sha256="+strings.ToUpper(advSign("s3cret", push)))
+	c, b := gh(token, push, "sha256="+strings.ToUpper(advSign("s3cret-s3cret-16", push)))
 	t.Logf("upper-case hex signature: %d %s", c, b)
 	// net/http trims a header's trailing space, so this is checked below the transport
-	sec := "s3cret"
-	if hookSigned("gitlab", &sec, http.Header{"X-Gitlab-Token": {"s3cret "}}, nil) {
+	sec := "s3cret-s3cret-16"
+	if hookSigned("gitlab", &sec, http.Header{"X-Gitlab-Token": {"s3cret-s3cret-16 "}}, nil) {
 		t.Error("gitlab token with a trailing space passes")
 	}
 

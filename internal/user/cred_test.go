@@ -1,7 +1,10 @@
 package user
 
 import (
+	"github.com/budgiechat/budgiechat/model"
+
 	"bytes"
+	"crypto/hpke"
 	"encoding/base64"
 	"encoding/json"
 	"os"
@@ -35,16 +38,18 @@ func TestCred(t *testing.T) {
 
 func TestCredsCheck(t *testing.T) {
 	b := func(n int) string { return base64.StdEncoding.EncodeToString(make([]byte, n)) }
-	good := creds{AuthKey: b(32), Salt: b(16), Key: newKey{Box: b(32), Sign: b(32), Locked: b(136)}}
+	good := creds{AuthKey: b(32), Salt: b(16), Key: newKey{Box: b(boxLen), Sign: b(32), Locked: b(136), RecoveryLocked: b(136)}}
 	if msg := good.check(); msg != "" {
 		t.Fatal(msg)
 	}
 	for name, c := range map[string]creds{
 		"short key":   {AuthKey: b(31), Salt: b(16), Key: good.Key},
 		"salt":        {AuthKey: b(32), Salt: b(8), Key: good.Key},
-		"no locked":   {AuthKey: b(32), Salt: b(16), Key: newKey{Box: b(32), Sign: b(32)}},
-		"huge locked": {AuthKey: b(32), Salt: b(16), Key: newKey{Box: b(32), Sign: b(32), Locked: b(maxLocked + 1)}},
+		"no locked":   {AuthKey: b(32), Salt: b(16), Key: newKey{Box: b(boxLen), Sign: b(32)}},
+		"huge locked": {AuthKey: b(32), Salt: b(16), Key: newKey{Box: b(boxLen), Sign: b(32), Locked: b(maxLocked + 1)}},
 		"url base64":  {AuthKey: "-_" + b(32)[2:], Salt: b(16), Key: good.Key},
+		"x25519 box":  {AuthKey: b(32), Salt: b(16), Key: newKey{Box: b(32), Sign: b(32), Locked: b(136)}},
+		"no recovery": {AuthKey: b(32), Salt: b(16), Key: newKey{Box: b(boxLen), Sign: b(32), Locked: b(136)}},
 	} {
 		if c.check() == "" {
 			t.Errorf("%s passed", name)
@@ -83,7 +88,10 @@ func TestAuthKeyNFC(t *testing.T) {
 // testdata/credentials.json was made by Credentials; the web client opens its
 // locked keys, so both sides seal them the same way.
 func TestCredentials(t *testing.T) {
-	c := Credentials("correct horse ☕")
+	c, code := Credentials("correct horse ☕")
+	if len(code) != 26+6 || code[4] != '-' {
+		t.Fatalf("code: %q", code)
+	}
 	if msg := c.check(); msg != "" {
 		t.Fatal(msg)
 	}
@@ -97,6 +105,7 @@ func TestCredentials(t *testing.T) {
 	}
 	var v struct {
 		Password string `json:"password"`
+		Kid      string `json:"kid"`
 		creds
 	}
 	if err := json.Unmarshal(b, &v); err != nil || v.check() != "" {
@@ -105,5 +114,33 @@ func TestCredentials(t *testing.T) {
 	salt, _ = base64.StdEncoding.DecodeString(v.Salt)
 	if !credMatches(v.cred(), AuthKey(v.Password, salt)) {
 		t.Fatal("vector auth_key")
+	}
+	// the web client makes the same kid for the same key
+	if model.KeyID(v.Key.Box, v.Key.Sign) != v.Kid {
+		t.Fatal("vector kid")
+	}
+}
+
+// testdata/xwing.json comes from libsodium's crypto_kem_xwing_seed_keypair: Go's
+// X-Wing must give the same public key for a seed, or clients cannot open what
+// chat credentials made.
+func TestXWingSeed(t *testing.T) {
+	b, err := os.ReadFile("testdata/xwing.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v struct {
+		Seed []byte `json:"seed"`
+		Box  []byte `json:"box"`
+	}
+	if err := json.Unmarshal(b, &v); err != nil {
+		t.Fatal(err)
+	}
+	k, err := hpke.MLKEM768X25519().NewPrivateKey(v.Seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(k.PublicKey().Bytes(), v.Box) {
+		t.Fatal("go and libsodium give different x-wing keys")
 	}
 }

@@ -246,7 +246,7 @@ func TestNickRace(t *testing.T) {
 // PATCH /api/me.
 func TestNickPatch(t *testing.T) {
 	t.Parallel()
-	srv, db := newServer(t)
+	srv, _ := newServer(t)
 	admin := setup(t, srv)
 	writeBurst(t, srv, admin)
 	bob, bobID := join(t, srv, admin, "bob@example.com")
@@ -355,21 +355,6 @@ func TestNickPatch(t *testing.T) {
 		t.Fatalf("nick+dnd: %d %v", code, out)
 	}
 	next(t, adminWS)
-	// a user from before nicks can set one
-	if _, err := db.DB().ExecContext(t.Context(), "UPDATE users SET nick = NULL WHERE id = ?", bobID); err != nil {
-		t.Fatal(err)
-	}
-	if v := bobNow()["nick"]; v != nil {
-		t.Fatalf("legacy nick: %v", v)
-	}
-	if code, out := patch(bob, map[string]any{"title": "x"}); code != 200 || out["nick"] != nil {
-		t.Fatalf("title on a nickless user: %d %v", code, out)
-	}
-	next(t, adminWS)
-	if code, out := patch(bob, map[string]any{"nick": "late"}); code != 200 || out["nick"] != "late" {
-		t.Fatalf("legacy nick set: %d %v", code, out)
-	}
-
 	// nobody edits someone else's title; no session, no data
 	for _, req := range [][2]string{{"PATCH", "/api/users/" + bobID}, {"PUT", "/api/users/" + bobID}, {"POST", "/api/users/" + bobID}} {
 		if code, _ := call(t, srv, req[0], req[1], admin, map[string]any{"title": "hacked", "nick": "hacked"}); code < 400 {

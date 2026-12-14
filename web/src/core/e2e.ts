@@ -99,53 +99,8 @@ export const emptyE2e = (): E2eState => ({ ...emptyTrust(), loaded: false, keyCo
 const KEYS = 'budgie.keys.'
 const TRUST = 'budgie.trust.'
 const ACCOUNT = 'budgie.account.' // + server: the email typed there last
-// what earlier versions kept by the server's user id, moved over once and removed
-const OLD = { keys: 'budgie.e2e.keys.', trust: 'budgie.e2e.trust.' }
-const V1 = { keys: 'budgie.xw.keys.', pins: 'budgie.xw.pins.', seen: 'budgie.xw.sealed.' }
-const V1_ALSO = ['budgie.xw.lost.', 'budgie.xw.newest.', 'budgie.xw.confirmed.']
-const LEGACY = [...Object.values(OLD), ...Object.values(V1), ...V1_ALSO]
 
 type StoredKey = { kid: string; box: string; sign: string }
-
-// fromV1 builds this device's lists from what v1 kept on it. A pin keeps only
-// its current key; a verified one or one with two keys under a kid (split) is
-// verified on that key. Member sets come only from v1's own record: dms of 3+
-// people wait for the user to confirm them, a conflict never takes writes.
-export function fromV1(
-  c: Crypto,
-  keys: StoredKey[],
-  pins: Record<string, { box: string; sign: string; verified?: boolean; split?: string }>,
-  seen: { members?: Record<string, string[]>; sealed?: string[]; conflict?: string[] } | string[],
-): { keys: MyKey[]; trust: Trust } {
-  const t = emptyTrust()
-  const s = Array.isArray(seen) ? { sealed: seen } : seen
-
-  for (const [id, p] of Object.entries(pins)) {
-    const kid = c.keyId(p.box, p.sign)
-
-    t.pins[id] = {
-      keys: [{ kid, box: p.box, sign: p.sign }],
-      verified_kid: p.verified || p.split ? kid : null,
-    }
-  }
-
-  for (const id of s.sealed ?? []) t.dms[id] = null
-
-  for (const [id, m] of Object.entries(s.members ?? {})) {
-    if (!m.length && !s.conflict?.includes(id)) continue
-
-    t.dms[id] = [...m]
-
-    if (m.length >= 3) t.confirm.push(id)
-  }
-
-  for (const id of s.conflict ?? []) {
-    t.dms[id] ??= []
-    t.closed.push(id)
-  }
-
-  return { keys: keys.map((k) => c.opened(c.fromStored(k))), trust: t }
-}
 
 const TEXT: Record<Block | 'closed' | 'confirm' | 'loading', string> = {
   http: 'DMs are end-to-end encrypted and do not work over http.',
@@ -189,7 +144,6 @@ export class E2e {
   private o: E2eOptions
   private plain: KeyValueStore
   private safe: KeyValueStore
-  private old: KeyValueStore[] = [] // the workspace's stores, where older versions kept theirs
   private account = '' // server|email, see TRUST
   private mismatch = false // lists saved for other ids than /me gives now
   private typed = '' // the email the user typed here, lower case
@@ -214,11 +168,6 @@ export class E2e {
   }
   private patch(p: Partial<E2eState>) {
     this.o.store.set({ e2e: { ...this.state, ...p } })
-  }
-
-  // setScope names the workspace's stores, where older versions kept their lists.
-  setScope(scope: string) {
-    this.old = [this.o.storage(scope), this.o.secureStorage(scope)]
   }
 
   // the web's server is the page's own origin
@@ -306,21 +255,16 @@ export class E2e {
     this.patch(emptyE2e())
   }
 
-  // forget drops the private keys at logout, and what older versions kept. The
-  // lists stay: the next login of this account checks against them again.
+  // forget drops the private keys at logout. The lists stay: the next login of
+  // this account checks against them again.
   async forget() {
-    const me = this.app.me?.id ?? ''
-
-    for (const where of new Set([this.plain, this.safe, ...this.old])) {
+    for (const where of new Set([this.plain, this.safe])) {
       try {
         if (where.keys) {
-          for (const k of await where.keys())
-            if ([KEYS, ...LEGACY].some((p) => k.startsWith(p))) await where.remove(k)
+          for (const k of await where.keys()) if (k.startsWith(KEYS)) await where.remove(k)
         } else {
           // it cannot list them, but a scoped store holds only this account
           await where.remove(KEYS + this.account)
-
-          for (const p of LEGACY) await where.remove(p + me)
         }
       } catch {
         // no storage
@@ -329,37 +273,16 @@ export class E2e {
   }
 
   // others drops the private keys of other accounts, left by a session that ended
-  // without a logout, and what older versions kept for other users
-  private async others(keep: string) {
-    for (const where of new Set([this.plain, this.safe, ...this.old])) {
-      try {
-        for (const k of (await where.keys?.()) ?? []) {
-          const key = k.startsWith(KEYS) && k !== KEYS + this.account
-          const legacy = LEGACY.some((p) => k.startsWith(p) && k !== p + keep)
-
-          if (key || legacy) await where.remove(k)
-        }
-      } catch {
-        // no storage
-      }
-    }
-  }
-
-  // legacyOwner is the user id older versions saved their lists under here: mine
-  // when any are mine, else the first one found. undefined when there are none.
-  private async legacyOwner(userId: string): Promise<string | undefined> {
-    const ids = new Set<string>()
-
-    for (const where of this.old) {
+  // without a logout
+  private async others() {
+    for (const where of new Set([this.plain, this.safe])) {
       try {
         for (const k of (await where.keys?.()) ?? [])
-          for (const p of LEGACY) if (k.startsWith(p)) ids.add(k.slice(p.length))
+          if (k.startsWith(KEYS) && k !== KEYS + this.account) await where.remove(k)
       } catch {
         // no storage
       }
     }
-
-    return ids.has(userId) ? userId : ids.values().next().value
   }
 
   // --- my keys ---
@@ -371,55 +294,22 @@ export class E2e {
   }
 
   // loadKeys reads my keys and the lists from this device, before anything of the
-  // server's is used, and drops anyone else's. v1's lists move over once.
+  // server's is used, and drops anyone else's.
   async loadKeys(userId: string) {
     const gen = this.gen
 
     // the email typed last here; a session from before any typing uses /me's
     this.typed = await this.savedEmail()
     this.account = this.server() + '|' + this.email().toLowerCase()
-    let trust = await this.read<Trust | null>(this.plain, TRUST + this.account, null)
-    let keys = await this.read<StoredKey[]>(this.safe, KEYS + this.account, [])
-    const [oldPlain, oldSafe] = this.old
+    const trust = await this.read<Trust | null>(this.plain, TRUST + this.account, null)
+    const keys = await this.read<StoredKey[]>(this.safe, KEYS + this.account, [])
     const ids = { user: userId, workspace: this.app.me?.workspace?.uid ?? '' }
-    // whose lists these are: the ids saved with them, or the names an older
-    // version saved under; never only what /me says now
-    const owner = trust ? userId : ((await this.legacyOwner(userId)) ?? userId)
     const saved = trust?.ids
 
-    // other ids than the saved ones: nothing moves over or is written, and writing
-    // stays closed until a login whose ids match
-    this.mismatch =
-      owner !== userId ||
-      (!!saved && (saved.user !== ids.user || saved.workspace !== ids.workspace))
-    await this.others(owner)
-
-    if (!trust && !this.mismatch) {
-      const before = {
-        trust: await this.read<Trust | null>(oldPlain, OLD.trust + userId, null),
-        keys: await this.read<StoredKey[]>(oldSafe, OLD.keys + userId, []),
-      }
-      const v1 = {
-        keys: await this.read<StoredKey[]>(oldSafe, V1.keys + userId, []),
-        // v1 itself read only its v3 pins
-        pins: await this.read(oldPlain, V1.pins + userId, { v: 0, pins: {} }).then((p) =>
-          p.v === 3 ? (p.pins ?? {}) : {},
-        ),
-        seen: await this.read(oldPlain, V1.seen + userId, {}),
-      }
-
-      trust = emptyTrust()
-
-      if (before.trust || before.keys.length) {
-        trust = before.trust ?? trust
-        keys = before.keys
-      } else if (v1.keys.length || Object.keys(v1.pins).length || Object.keys(v1.seen).length) {
-        const got = fromV1(await this.crypto(), v1.keys, v1.pins, v1.seen)
-
-        trust = got.trust
-        keys = got.keys.map(this.c!.toStored)
-      }
-    }
+    // other ids than the saved ones: nothing is written, and writing stays closed
+    // until a login whose ids match
+    this.mismatch = !!saved && (saved.user !== ids.user || saved.workspace !== ids.workspace)
+    await this.others()
 
     if (keys.length) await this.crypto()
 
@@ -429,18 +319,6 @@ export class E2e {
     this.patch({ ...emptyTrust(), ...trust, ...(!this.mismatch && { ids }), loaded: true })
     this.setTrust({})
     await this.saveKeys()
-
-    // the old names go once the new ones are written; over http keys are not written
-    for (const p of this.o.secure() ? LEGACY : []) {
-      for (const where of this.old) {
-        try {
-          await where.remove(p + userId)
-        } catch {
-          // gone with the next logout
-        }
-      }
-    }
-
     this.sync()
   }
 

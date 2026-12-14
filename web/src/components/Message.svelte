@@ -15,7 +15,6 @@
     mentionLabel,
     mentionsMe,
     plainText,
-    typedMention,
     INLINE_IMAGES,
     canDelete as coreCanDelete,
   } from '@budgiechat/core'
@@ -103,9 +102,7 @@
 
   function startEdit() {
     menuOpen = false
-    draft = decodeMentions(text, (id) =>
-      typedMention(app.users[id]?.nick, mentionLabel(app.users[id])),
-    )
+    draft = decodeMentions(text, (id) => mentionLabel(app.users[id]))
     editing = true
   }
 

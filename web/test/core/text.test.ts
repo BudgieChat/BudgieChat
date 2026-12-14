@@ -3,28 +3,28 @@ import type { Block } from '../../src/core/types'
 import { decodeMentions, encodeMentions, mentionsMe, plainText } from '../../src/core/text'
 
 const users = [
-  { id: '1', display_name: 'Ada' },
-  { id: '2', display_name: 'Ada Lovelace' },
-  { id: '3', display_name: 'Bob' },
+  { id: '1', display_name: 'Ada', nick: 'ada' },
+  { id: '2', display_name: 'Ada Lovelace', nick: 'ada.l' },
+  { id: '3', display_name: 'Bob', nick: 'bob' },
 ]
-const names: Record<string, string> = { '1': 'Ada', '2': 'Ada Lovelace', '3': 'Bob' }
+const names: Record<string, string> = { '1': 'ada', '2': 'ada.l', '3': 'bob' }
 const nameOf = (id: string) => names[id] ?? 'unknown'
 
 test('encodeMentions', () => {
-  expect(encodeMentions('hi @Bob, see @Ada Lovelace and @Ada', users)).toBe(
-    'hi <@3>, see <@2> and <@1>',
-  )
+  expect(encodeMentions('hi @Bob, see @ada.l and @Ada', users)).toBe('hi <@3>, see <@2> and <@1>')
   expect(encodeMentions('@here lunch? @channel', users)).toBe('<!here> lunch? <!channel>')
   expect(encodeMentions('mail bob@Bob.com or @Bobby', users)).toBe('mail bob@Bob.com or @Bobby')
-  expect(encodeMentions('run `@Bob` and\n```\n@here\n```\n@Bob', users)).toBe(
-    'run `@Bob` and\n```\n@here\n```\n<@3>',
+  expect(encodeMentions('run `@bob` and\n```\n@here\n```\n@bob', users)).toBe(
+    'run `@bob` and\n```\n@here\n```\n<@3>',
   )
+  // without a nick nobody is reached by name
+  expect(encodeMentions('@Budgie', [{ id: '9', display_name: 'Budgie' }])).toBe('@Budgie')
 })
 
 test('decodeMentions is the other way', () => {
   const body = 'hi <@3>, see <@2> and <!here>'
 
-  expect(decodeMentions(body, nameOf)).toBe('hi @Bob, see @Ada Lovelace and @here')
+  expect(decodeMentions(body, nameOf)).toBe('hi @bob, see @ada.l and @here')
   expect(encodeMentions(decodeMentions(body, nameOf), users)).toBe(body)
 })
 
@@ -47,7 +47,7 @@ test('plainText', () => {
     { t: 'ul', c: [{ t: 'li', c: [{ t: 'p', c: [{ t: 'mention', v: 'here' }] }] }] },
   ]
 
-  expect(plainText(blocks, nameOf)).toBe('hi @Bob look func main @here')
+  expect(plainText(blocks, nameOf)).toBe('hi @bob look func main @here')
 })
 
 test('mentionsMe', () => {

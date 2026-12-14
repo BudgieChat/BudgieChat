@@ -11,8 +11,8 @@ import {
 } from '@budgiechat/core'
 import { notifier } from './notify.svelte'
 
-// One account per browser: the scope core passes is not needed, so the keys keep
-// the names they always had (budgie.xw.keys.<id> and so on).
+// One account per browser: the scope core passes is not needed, keys are stored
+// under their own names.
 const local: KeyValueStore = {
   get: (k) => localStorage.getItem(k),
   set: (k, v) => localStorage.setItem(k, v),

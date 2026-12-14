@@ -932,8 +932,6 @@ describe('sessions and storage', () => {
     const s = await connected(h)
 
     h.mem.set(KEYS, '[]')
-    h.mem.set('budgie.e2e.keys.1', '[]')
-    h.mem.set('budgie.xw.pins.1', '{}')
     h.mem.set('budgie.drafts.1', '{}')
     h.mem.set('other', 'stays')
     await h.client.logout()
@@ -964,13 +962,13 @@ describe('sessions and storage', () => {
     const h = harness()
 
     await connected(h)
-    h.mem.set('budgie.e2e.keys.1', '[]')
+    h.mem.set(KEYS, '[]')
     h.answers['GET /channels/browse'] = new Response(JSON.stringify({ error: 'unauthorized' }), {
       status: 401,
     })
     await expect(h.client.state.browse()).rejects.toThrow()
     expect(h.ended).toEqual(['unauthorized'])
-    expect(h.mem.has('budgie.e2e.keys.1')).toBe(true)
+    expect(h.mem.has(KEYS)).toBe(true)
   })
 
   it('a keychain that cannot list still forgets at logout', async () => {
@@ -1066,9 +1064,9 @@ describe('selectors', () => {
   const s = {
     me: me as never,
     users: {
-      '1': user('1', 'Ada'),
-      '2': user('2', 'Bob Marley'),
-      '3': user('3', 'Cem'),
+      '1': { ...user('1', 'Ada'), nick: 'ada' },
+      '2': { ...user('2', 'Bob Marley'), nick: 'bob' },
+      '3': { ...user('3', 'Cem'), nick: 'cem' },
       b: { ...user('b', 'Budgie'), bot: true },
     },
     channels: {},

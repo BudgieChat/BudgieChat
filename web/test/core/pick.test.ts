@@ -3,7 +3,7 @@ import { expect, test } from 'vitest'
 import { encodeMentions, mentionRows, rowMention } from '../../src/core/text'
 
 const us = [
-  { id: '1', display_name: 'Ali Can', nick: null },
+  { id: '1', display_name: 'Ali Can', nick: 'alican' },
   { id: '2', display_name: 'Cem', nick: 'chef' },
 ]
 const send = (q: string, i = 0) => encodeMentions(`@${rowMention(mentionRows(us, q)[i])} hi`, us)
@@ -12,15 +12,17 @@ test('popup pick encodes', () => {
   expect(send('channel')).toBe('<!channel> hi')
   expect(send('here')).toBe('<!here> hi')
   expect(send('ali')).toBe('<@1> hi')
+  expect(send('can')).toBe('<@1> hi')
   expect(send('che')).toBe('<@2> hi')
 })
 
-// people whose names collide with channel/here, and ties with nicks
+// people whose names collide with channel/here, and a name that is someone else's nick
 const odd = [
-  { id: '7', display_name: 'Channel', nick: null },
-  { id: '8', display_name: 'Here', nick: null },
-  { id: '9', display_name: 'Ali', nick: null },
+  { id: '7', display_name: 'Channel', nick: 'chan' },
+  { id: '8', display_name: 'Here', nick: 'hereford' },
+  { id: '9', display_name: 'Ali', nick: 'ali.k' },
   { id: '10', display_name: 'Veli', nick: 'ali' },
+  { id: '11', display_name: 'Budgie', nick: null }, // a bot: no nick, not listed
 ]
 const sendOdd = (row: ReturnType<typeof mentionRows>[number]) =>
   encodeMentions(`@${rowMention(row)} hi`, odd)
@@ -39,7 +41,7 @@ test('person named Channel/Here stays a person, the special row stays special', 
   expect(sendOdd(here.find((r) => r.id === '')!)).toBe('<!here> hi')
 })
 
-test('nickless Ali picked from popup is Ali even when another user has nick ali', () => {
+test('a name that is another person nick: each row reaches its own person', () => {
   const rows = mentionRows(odd, 'ali')
 
   expect(sendOdd(rows.find((r) => r.id === '9')!)).toBe('<@9> hi')

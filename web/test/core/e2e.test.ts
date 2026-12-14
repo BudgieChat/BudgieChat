@@ -1,4 +1,4 @@
-// The device side of encrypted dms: v1's lists moved over, the open steps, the
+// The device side of encrypted dms: the lists on this device, the open steps, the
 // gate before writing, edits, key changes and codes. Real crypto, no server.
 import sodium from 'libsodium-wrappers-sumo'
 import { beforeEach, expect, it } from 'vitest'
@@ -134,7 +134,6 @@ async function device(
     users: { '1': user('1', keys.at(-1)!), '2': user('2', bob), '3': user('3', carol) },
     channels: Object.fromEntries((o.channels ?? [dm('9', ['1', '2'])]).map((ch) => [ch.id, ch])),
   })
-  e.setScope(UID)
   await e.setAccount('U1@x.io')
 
   if (!o.safe) safe.set('budgie.keys.' + ACCT, JSON.stringify(keys.map(c.toStored)))
@@ -150,90 +149,17 @@ async function device(
   return { e, store, plain, safe, answers, show }
 }
 
-it('moves v1 lists over once: pins on their current key, members only from its own record', async () => {
-  const store: Store<AppState> = createStore(emptyState())
-  const plain = new Map<string, string>()
-  const safe = new Map<string, string>()
-  const e = new E2e({
-    api: {} as never,
-    store,
-    sodium: async () => sodium as never,
-    storage: () => kv(plain),
-    secureStorage: () => kv(safe),
-    secure: () => true,
-  })
-  const old = newKey()
-
-  store.set({ me: { ...user('1', ada), workspace: { uid: UID, name: 'x' } } as never })
-  e.setScope(UID)
-  // v1's kids were server numbers; old first
-  safe.set(
-    'budgie.xw.keys.1',
-    JSON.stringify([
-      { ...c.toStored(old), kid: '10' },
-      { ...c.toStored(ada), kid: '11' },
-    ]),
-  )
-  plain.set(
-    'budgie.xw.pins.1',
-    JSON.stringify({
-      v: 3,
-      pins: {
-        '2': { kid: '20', ...pub(bob), verified: true, signs: { '19': 'x' } },
-        '3': { kid: '30', ...pub(carol), verified: false, split: 'abc' },
-        '4': { kid: '40', ...pub(newKey()), verified: false, heard: ['39'] },
-      },
-    }),
-  )
-  plain.set(
-    'budgie.xw.sealed.1',
-    JSON.stringify({
-      members: { '9': ['1', '2'], '10': ['1', '2', '3'], '11': ['1', '3'] },
-      sealed: ['9', '12'],
-      conflict: ['11', '13'],
-    }),
-  )
-  // and someone else's, who used this browser before
-  plain.set('budgie.xw.pins.7', '{}')
-  await e.loadKeys('1')
-  const t = store.get().e2e
-
-  expect(t.keyCount).toBe(2)
-  expect(e.myKey()?.kid).toBe(ada.kid)
-  expect(t.pins['2']).toEqual({ keys: [{ kid: bob.kid, ...pub(bob) }], verified_kid: bob.kid })
-  expect(t.pins['3'].verified_kid).toBe(carol.kid)
-  expect(t.pins['4'].verified_kid).toBeNull()
-  expect(t.pins['4'].keys).toHaveLength(1)
-  expect(t.dms).toEqual({
-    '9': ['1', '2'],
-    '10': ['1', '2', '3'],
-    '11': ['1', '3'],
-    '12': null,
-    '13': [],
-  })
-  expect(t.confirm).toEqual(['10'])
-  expect(t.closed).toEqual(['11', '13'])
-  // v1's names are gone, the new ones written
-  expect([...plain.keys(), ...safe.keys()].filter((k) => k.includes('.xw.'))).toEqual([])
-  expect(JSON.parse(safe.get('budgie.keys.' + ACCT)!).map((k: MyKey) => k.kid)).toEqual([
-    old.kid,
-    ada.kid,
-  ])
-  expect(JSON.parse(plain.get('budgie.trust.' + ACCT)!).dms['10']).toEqual(['1', '2', '3'])
-})
-
-it('moves the lists an earlier v2 kept by user id to the account, and keeps them across logout', async () => {
+it('keeps the lists of an account across logout and drops only the private key', async () => {
   const plain = new Map<string, string>()
   const safe = new Map<string, string>()
   const pins = { '2': { keys: [{ kid: bob.kid, ...pub(bob) }], verified_kid: bob.kid } }
 
-  plain.set('budgie.e2e.trust.1', JSON.stringify({ pins, dms: { '9': ['1', '2'] } }))
-  safe.set('budgie.e2e.keys.1', JSON.stringify([c.toStored(ada)]))
+  plain.set('budgie.trust.' + ACCT, JSON.stringify({ pins, dms: { '9': ['1', '2'] } }))
+  safe.set('budgie.keys.' + ACCT, JSON.stringify([c.toStored(ada)]))
   const one = await device({ plain, safe })
 
   expect(one.e.isVerified('2')).toBe(true)
   expect(one.e.myKey()?.kid).toBe(ada.kid)
-  expect([...plain.keys(), ...safe.keys()].filter((k) => k.startsWith('budgie.e2e.'))).toEqual([])
 
   // a logout drops only the private key
   await one.e.forget()
@@ -584,7 +510,6 @@ it('keeps my keys by server and email: another workspace uid shows my old key, a
       workspace: { uid: 'c'.repeat(32), name: 'y' },
     } as never,
   })
-  e.setScope('c'.repeat(32))
   await e.setAccount('u1@x.io')
   await e.rememberKeys('8', 'auth', dmKey)
   expect(store.get().e2e.keyCount).toBe(2)
@@ -592,41 +517,7 @@ it('keeps my keys by server and email: another workspace uid shows my old key, a
   expect(e.myKey()).toBeUndefined()
 })
 
-it('moves v1 lists only for the user id they were saved under; another id keeps writing closed', async () => {
-  const store: Store<AppState> = createStore(emptyState())
-  const plain = new Map<string, string>()
-  const safe = new Map<string, string>()
-  const e = new E2e({
-    api: {} as never,
-    store,
-    sodium: async () => sodium as never,
-    storage: () => kv(plain),
-    secureStorage: () => kv(safe),
-    secure: () => true,
-  })
-
-  safe.set('budgie.xw.keys.7', JSON.stringify([{ ...c.toStored(ada), kid: '11' }]))
-  plain.set('budgie.xw.sealed.7', JSON.stringify({ members: { '9': ['7', '2'] }, sealed: ['9'] }))
-  e.setScope(UID)
-  await e.setAccount('u1@x.io')
-  // /me says user 1 now: nothing moves, nothing is written, and writing stays closed
-  store.set({ me: { ...user('1', ada), workspace: { uid: UID, name: 'x' } } as never })
-  await e.loadKeys('1')
-  expect(store.get().e2e.keyCount).toBe(0)
-  expect(store.get().e2e.dms).toEqual({})
-  expect(e.keyAlarm()).toBe(true)
-  expect(safe.has('budgie.xw.keys.7')).toBe(true)
-  expect([...plain.keys()].some((k) => k.startsWith('budgie.trust.'))).toBe(false)
-  // a login whose id matches moves them over
-  store.set({ me: { ...user('7', ada), workspace: { uid: UID, name: 'x' } } as never })
-  await e.loadKeys('7')
-  expect(e.keyAlarm()).toBe(false)
-  expect(e.myKey()?.kid).toBe(ada.kid)
-  expect(store.get().e2e.dms['9']).toEqual(['7', '2'])
-  expect(safe.has('budgie.xw.keys.7')).toBe(false)
-})
-
-it('a v1 dm known without its members is a dm everywhere until its members are seen and confirmed', async () => {
+it('a dm known without its members is a dm everywhere until its members are seen and confirmed', async () => {
   const { e, store, show } = await device({ channels: [] })
 
   store.set({ e2e: { ...store.get().e2e, dms: { '9': null } } })
@@ -700,7 +591,6 @@ it('keeps the ids it first saw for an account across logout: other ids are an al
     users: { '99': user('99', ada), '1': user('1', eve), '2': user('2', bob) },
     channels: { '9': dm('9', ['1', '2']) },
   })
-  e.setScope(UID)
   await e.setAccount('u1@x.io')
   await e.rememberKeys('99', 'auth', dmKey)
   e.sync()

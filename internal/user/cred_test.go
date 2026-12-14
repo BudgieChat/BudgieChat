@@ -21,7 +21,7 @@ func TestCred(t *testing.T) {
 	if !credMatches(c, key) || credMatches(c, bytes.Repeat([]byte{3}, keyLen)) {
 		t.Fatal("match")
 	}
-	// an account without a password, or an old bcrypt hash, matches nothing
+	// an account without a password, or a malformed cred, matches nothing
 	for _, bad := range []string{"", "$2a$10$abc", "v2$" + c[3:], "v1$short$x"} {
 		if _, ok := credSalt(bad); ok || credMatches(bad, key) {
 			t.Errorf("%q has a salt", bad)

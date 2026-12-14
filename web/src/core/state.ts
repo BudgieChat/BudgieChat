@@ -198,7 +198,6 @@ export class State {
       return
     }
 
-    this.e2e.setScope(me.workspace.uid)
     this.store.set({ me })
   }
 

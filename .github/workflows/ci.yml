@@ -1,0 +1,42 @@
+name: ci
+
+# pushes to the two long lived branches; a PR from any branch is tested as a PR
+on:
+  push:
+    branches: [main, development]
+  pull_request:
+
+# a newer push makes the older run of the same branch or PR pointless
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# make test needs no more than reading the code
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      # cheap checks first: unformatted code and what go vet finds fail before the long test run
+      - run: test -z "$(gofmt -l $(git ls-files '*.go') | tee /dev/stderr)"
+      - run: go vet ./...
+      - run: make test
+      # known vulnerabilities in code the open build calls; Pro is checked by make release.
+      # built with our toolchain, an older one cannot load the go1.27 code
+      - run: GOTOOLCHAIN=$(go env GOVERSION) go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      # live.test.ts builds and starts the server, so go comes first
+      - run: npm ci && npm run check && npm test
+        working-directory: web

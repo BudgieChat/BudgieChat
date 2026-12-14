@@ -23,7 +23,7 @@ web:
 # joins ../budgie-cloud, which has the closed Pro module in pro/; not in git. The toolchain line keeps
 # workspace builds on go.mod's toolchain. Phony, so a release always writes it fresh.
 go.work:
-	printf 'go 1.27.0\n\ntoolchain go1.27.4\n\nuse (\n\t.\n\t../budgie-cloud\n)\n' > go.work
+	printf 'go 1.27.0\n\ntoolchain go1.27.5\n\nuse (\n\t.\n\t../budgie-cloud\n)\n' > go.work
 
 # go mod tidy reads every build tag and would look for the closed module online
 tidy:

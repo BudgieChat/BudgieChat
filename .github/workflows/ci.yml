@@ -18,6 +18,8 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    outputs:
+      coverage: ${{ steps.cover.outputs.pct }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -29,6 +31,9 @@ jobs:
       - run: test -z "$(gofmt -l $(git ls-files '*.go') | tee /dev/stderr)"
       - run: go vet ./...
       - run: make test
+      # the total from cover.out, for the badge job
+      - id: cover
+        run: echo "pct=$(go tool cover -func=cover.out | awk '/^total:/ { print $3 }')" >> "$GITHUB_OUTPUT"
       # known vulnerabilities in code the open build calls; Pro is checked by make release.
       # built with our toolchain, an older one cannot load the go1.27 code
       - run: GOTOOLCHAIN=$(go env GOVERSION) go run golang.org/x/vuln/cmd/govulncheck@latest ./...
@@ -40,3 +45,24 @@ jobs:
       # live.test.ts builds and starts the server, so go comes first
       - run: npm ci && npm run check && npm test
         working-directory: web
+
+  # the README's coverage badge reads coverage.json from the badges branch through shields.io;
+  # only a push to main writes it, so a PR never gets a token that can push
+  badge:
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      PCT: ${{ needs.test.outputs.coverage }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - run: |
+          color=$(echo "$PCT" | awk '{ p = $1 + 0; print (p >= 90 ? "brightgreen" : p >= 80 ? "green" : "yellow") }')
+          mkdir badges && cd badges
+          printf '{"schemaVersion":1,"label":"coverage","message":"%s","color":"%s"}\n' "$PCT" "$color" > coverage.json
+          # one orphan commit each time, so the branch never grows
+          git init -q -b badges && git add coverage.json
+          git -c user.name=github-actions -c user.email=github-actions@users.noreply.github.com commit -q -m "coverage $PCT"
+          git push -q -f "https://x-access-token:$GH_TOKEN@github.com/$GITHUB_REPOSITORY.git" badges

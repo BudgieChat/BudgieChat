@@ -44,7 +44,27 @@ func (h *Handler) CreateResetLink(w http.ResponseWriter, r *http.Request) {
 		done(w, r, err)
 		return
 	}
-	httpx.JSON(w, http.StatusCreated, map[string]any{"token": token, "expires_at": expires})
+	out := map[string]any{"token": token, "expires_at": expires}
+	h.resetMail(r, s.WorkspaceID, id, token, expires).addTo(out)
+	httpx.JSON(w, http.StatusCreated, out)
+}
+
+// resetMail sends the link to the account's own email, never to anyone else.
+func (h *Handler) resetMail(r *http.Request, ws, id int64, token string, expires time.Time) linkMail {
+	u, err := h.st.Users().Get(r.Context(), id)
+	if err != nil {
+		return linkMail{Error: err.Error()}
+	}
+	workspace, err := h.st.Workspaces().Get(r.Context(), ws)
+	if err != nil {
+		return linkMail{Error: err.Error()}
+	}
+	body := "An admin of " + workspace.Name + " made you a link to set a new Budgie password:\n" +
+		serverURL(r) + "/reset/" + token + "\n\n" +
+		"It works once, until " + mailDate(expires) + ". To keep your encrypted messages, paste the link " +
+		"into the Budgie app and enter your recovery code there.\n\n" +
+		"If you didn't ask for it, tell your admin.\n"
+	return h.mailLink(r, ws, u.Email, "Set a new Budgie password", body)
 }
 
 // ResetKey is GET /api/reset/{token}: the user's current key with its

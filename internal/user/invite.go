@@ -50,7 +50,27 @@ func (h *Handler) CreateInvite(w http.ResponseWriter, r *http.Request) {
 		httpx.Internal(w, r, err)
 		return
 	}
-	httpx.JSON(w, http.StatusCreated, map[string]any{"token": token, "role": req.Role, "email": req.Email, "expires_at": expires})
+	out := map[string]any{"token": token, "role": req.Role, "email": req.Email, "expires_at": expires}
+	// an invite without an email has nobody to mail
+	if req.Email != nil {
+		h.inviteMail(r, s.WorkspaceID, s.UserID, *req.Email, token, expires).addTo(out)
+	}
+	httpx.JSON(w, http.StatusCreated, out)
+}
+
+func (h *Handler) inviteMail(r *http.Request, ws, by int64, to, token string, expires time.Time) linkMail {
+	workspace, err := h.st.Workspaces().Get(r.Context(), ws)
+	if err != nil {
+		return linkMail{Error: err.Error()}
+	}
+	admin, err := h.st.Users().Get(r.Context(), by)
+	if err != nil {
+		return linkMail{Error: err.Error()}
+	}
+	body := admin.DisplayName + " invited you to " + workspace.Name + " on Budgie.\n\n" +
+		"Open this link to make your account:\n" + serverURL(r) + "/invite/" + token + "\n\n" +
+		"It works once, until " + mailDate(expires) + ".\n"
+	return h.mailLink(r, ws, to, "You're invited to Budgie", body)
 }
 
 // ListInvites is for admins: the links that still work. Tokens are not kept, so

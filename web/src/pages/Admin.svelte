@@ -63,18 +63,27 @@
   // --- invites ---
   let inviteRole = $state<Role>('member')
   let inviteEmail = $state('')
-  let invite = $state<{ link: string; expires: string }>()
+  // mail: what the server said about mailing the link; null without smtp
+  type LinkMail = { mailed?: boolean; mail_error?: string }
+  let invite = $state<{ link: string; expires: string; to?: string } & LinkMail>()
   let linkInput: HTMLInputElement | undefined = $state()
 
   async function createInvite(e: SubmitEvent) {
     e.preventDefault()
     errors.invite = ''
     try {
-      const res = await api<{ token: string; expires_at: string }>('POST', '/invites', {
+      const to = inviteEmail.trim() || undefined
+      const res = await api<{ token: string; expires_at: string } & LinkMail>('POST', '/invites', {
         role: inviteRole,
-        email: inviteEmail.trim() || undefined,
+        email: to,
       })
-      invite = { link: `${location.origin}/invite/${res.token}`, expires: res.expires_at }
+      invite = {
+        link: `${location.origin}/invite/${res.token}`,
+        expires: res.expires_at,
+        to,
+        mailed: res.mailed,
+        mail_error: res.mail_error,
+      }
     } catch (err) {
       errors.invite = errorText(err)
     }
@@ -126,17 +135,23 @@
       .sort((a, b) => a.display_name.localeCompare(b.display_name)),
   )
   // the person sets the new password with the link; nobody else ever knows it
-  let reset = $state<{ id: string; link: string; expires: string }>()
+  let reset = $state<{ id: string; link: string; expires: string } & LinkMail>()
   let resetInput: HTMLInputElement | undefined = $state()
 
   async function resetLink(id: string) {
     errors.people = ''
     try {
-      const res = await api<{ token: string; expires_at: string }>(
+      const res = await api<{ token: string; expires_at: string } & LinkMail>(
         'POST',
         `/users/${id}/reset-link`,
       )
-      reset = { id, link: `${location.origin}/reset/${res.token}`, expires: res.expires_at }
+      reset = {
+        id,
+        link: `${location.origin}/reset/${res.token}`,
+        expires: res.expires_at,
+        mailed: res.mailed,
+        mail_error: res.mail_error,
+      }
     } catch (err) {
       errors.people = errorText(err)
     }
@@ -541,7 +556,13 @@
                 ><Icon name="copy" size={18} />{copied === invite.link ? 'Copied' : 'Copy'}</button
               >
             </div>
-            <p class="text-xs text-meta">Works until {formatTime(invite.expires)}.</p>
+            <p class="text-xs text-meta">
+              {#if invite.mailed}Sent to {invite.to}.
+              {/if}Works until {formatTime(invite.expires)}.
+            </p>
+            {#if invite.mail_error}<Problem
+                text={`The mail didn't go out: ${invite.mail_error}. Send the link yourself.`}
+              />{/if}
           </div>
         {/if}
         {#if errors.invite}<Problem text={errors.invite} />{/if}
@@ -595,11 +616,15 @@
                         : 'Copy'}</button
                     >
                   </div>
+                  {#if reset.mail_error}<Problem
+                      text={`The mail didn't go out: ${reset.mail_error}. Send the link yourself.`}
+                    />{/if}
                   <p class="text-xs text-meta">
-                    Send it to {u.display_name}. They pick a new password with it and are logged out
-                    everywhere else. Works once, until {formatTime(reset.expires)}. Their older
-                    encrypted messages stay locked until someone in each conversation gives them
-                    back.
+                    {reset.mailed ? `Sent to ${u.email}.` : `Send it to ${u.display_name}.`} They pick
+                    a new password with it and are logged out everywhere else. Works once, until {formatTime(
+                      reset.expires,
+                    )}. Their older encrypted messages stay locked until someone in each
+                    conversation gives them back.
                   </p>
                 </div>
               {/if}

@@ -172,7 +172,7 @@ Server releases are Linux binaries for amd64, arm64 and 32-bit Raspberry Pi.
 
 ## Security
 
-**Please do not open a public issue for a vulnerability.** Email it to [info@budgiechat.com](mailto:info@budgiechat.com) instead.
+**Please do not open a public issue for a vulnerability.** Email it to [hey@budgiechat.com](mailto:hey@budgiechat.com) instead.
 
 ## Contributing
 

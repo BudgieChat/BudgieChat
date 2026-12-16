@@ -127,9 +127,38 @@ func startCalls(hub *realtime.Hub, db store.Store, listen []string) *call.Manage
 	return calls
 }
 
+// envFile is where install.sh keeps the service's settings; tests swap it.
+var envFile = "/etc/budgie.env"
+
+// openData opens the server's database for a CLI command. The CLI does not get the
+// service's EnvironmentFile, so with no DATA_DIR set it takes DATA_DIR and TLS_DOMAIN
+// from envFile. It never creates a database: a wrong folder would get an empty one.
+func openData(ctx context.Context) (*sqlite.Store, string, error) {
+	if os.Getenv("DATA_DIR") == "" {
+		b, err := os.ReadFile(envFile)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return nil, "", fmt.Errorf("%w; run it with sudo or set DATA_DIR", err)
+		}
+		for _, line := range strings.Split(string(b), "\n") {
+			k, v, ok := strings.Cut(strings.TrimSpace(line), "=")
+			if ok && (k == "DATA_DIR" || k == "TLS_DOMAIN") && os.Getenv(k) == "" {
+				os.Setenv(k, strings.Trim(v, `"'`))
+			}
+		}
+	}
+	dir := env("DATA_DIR", "data")
+	path := filepath.Join(dir, "budgie.db")
+	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
+		return nil, "", fmt.Errorf("no database at %s; set DATA_DIR to the server's data folder", path)
+	} else if err != nil {
+		return nil, "", fmt.Errorf("%w; run it with sudo", err)
+	}
+	db, err := sqlite.Open(ctx, path)
+	return db, dir, err
+}
+
 func moveFiles(ctx context.Context, out io.Writer, to string) error {
-	dataDir := env("DATA_DIR", "data")
-	db, err := sqlite.Open(ctx, filepath.Join(dataDir, "budgie.db"))
+	db, dataDir, err := openData(ctx)
 	if err != nil {
 		return err
 	}
@@ -165,7 +194,7 @@ func passwordProblem(p string) string {
 }
 
 func resetLink(ctx context.Context, out io.Writer, email string) error {
-	db, err := sqlite.Open(ctx, filepath.Join(env("DATA_DIR", "data"), "budgie.db"))
+	db, _, err := openData(ctx)
 	if err != nil {
 		return err
 	}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -64,6 +65,36 @@ func TestResetLink(t *testing.T) {
 	}
 	if err := command(ctx, nil, &out, []string{"reset-link"}); err == nil || !strings.Contains(err.Error(), "usage") {
 		t.Fatalf("usage: %v", err)
+	}
+}
+
+// sudo budgie reset-link has no service env: it reads /etc/budgie.env and never makes a new db
+func TestCLIReadsEnvFile(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("DATA_DIR", "")
+	t.Setenv("TLS_DOMAIN", "")
+	envFile = filepath.Join(t.TempDir(), "budgie.env")
+	t.Cleanup(func() { envFile = "/etc/budgie.env" })
+	os.WriteFile(envFile, []byte("LISTEN_ADDR=:443\nDATA_DIR="+dir+"\nTLS_DOMAIN=chat.example.com\n"), 0o600)
+	ctx := context.Background()
+	var out bytes.Buffer
+	if err := command(ctx, nil, &out, []string{"reset-link", "ada@x.co"}); err == nil || !strings.Contains(err.Error(), "no database at "+dir) {
+		t.Fatalf("missing db: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "budgie.db")); err == nil {
+		t.Fatal("the cli created a database")
+	}
+	db, err := sqlite.Open(ctx, filepath.Join(dir, "budgie.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws, _ := db.Workspaces().Create(ctx, "w")
+	db.Users().Create(ctx, ws, "ada@x.co", "Ada", "", "", "admin")
+	db.Close()
+	t.Setenv("DATA_DIR", "")
+	t.Setenv("TLS_DOMAIN", "")
+	if err := command(ctx, nil, &out, []string{"reset-link", "ada@x.co"}); err != nil || !strings.HasPrefix(out.String(), "https://chat.example.com/reset/") {
+		t.Fatalf("link: %v %q", err, out.String())
 	}
 }
 

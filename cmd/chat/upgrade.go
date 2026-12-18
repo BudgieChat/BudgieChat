@@ -237,10 +237,19 @@ func (r release) open(ctx context.Context, name string) (*http.Response, error) 
 	if err != nil {
 		return nil, err
 	}
-	for k, v := range r.header {
-		req.Header[k] = v
+	client := r.client
+	if r.header != nil {
+		// a redirect would carry the secret to another host: the cloud serves files itself
+		c := *r.client
+		c.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return errors.New("Budgie Cloud redirected a download; nothing was installed")
+		}
+		client = &c
+		for k, v := range r.header {
+			req.Header[k] = v
+		}
 	}
-	resp, err := r.client.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}

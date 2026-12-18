@@ -251,6 +251,19 @@ func TestUpgradeSendsTheKey(t *testing.T) {
 	if _, err := r.get(context.Background(), "SHA256SUMS", 10); err == nil || !strings.Contains(err.Error(), "does not know") {
 		t.Fatalf("401: %v", err)
 	}
+
+	// the secret never follows a redirect to another host
+	other := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("redirect followed with %q", r.Header.Get("X-Relay-Secret"))
+	}))
+	t.Cleanup(other.Close)
+	srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		http.Redirect(w, req, other.URL+"/x", http.StatusFound)
+	})
+	h.Set("X-Relay-Secret", "s")
+	if _, err := r.get(context.Background(), "SHA256SUMS", 10); err == nil || !strings.Contains(err.Error(), "redirected") {
+		t.Fatalf("redirect: %v", err)
+	}
 }
 
 // a binary that dies on start (a failed migration) must not be reported as restarted

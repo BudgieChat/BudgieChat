@@ -57,8 +57,8 @@ func makeIn(dir string, args ...string) (string, error) {
 	return string(out), err
 }
 
-// `make committed` and the fresh go.work, in a throw away pair of repos.
-func TestMakeCommittedAndGoWork(t *testing.T) {
+// `make committed` and what `make release` builds, in a throw away repo.
+func TestMakeCommittedAndRelease(t *testing.T) {
 	if _, err := exec.LookPath("make"); err != nil {
 		t.Skip("no make")
 	}
@@ -115,24 +115,19 @@ func TestMakeCommittedAndGoWork(t *testing.T) {
 	fails("deleted file", "chat-backend has uncommitted changes")
 	git(t, be, "checkout", "a.go")
 
-	// release asks for the check first and writes go.work every time
+	// release asks for the check before the web build, and builds the open binary only
 	out, err := makeIn(be, "-n", "release", "VERSION=1.2.3", "RELEASE_KEY=x")
 	if err != nil {
 		t.Fatalf("dry run: %v %s", err, out)
 	}
-	iCheck, iWeb, iWork := strings.Index(out, "has uncommitted changes"), strings.Index(out, "npm ci"), strings.Index(out, "> go.work")
-	if iCheck < 0 || iWeb < 0 || iWork < 0 || !(iCheck < iWeb) {
-		t.Fatalf("release order: committed %d, web %d, go.work %d\n%s", iCheck, iWeb, iWork, out)
+	iCheck, iWeb := strings.Index(out, "has uncommitted changes"), strings.Index(out, "npm ci")
+	if iCheck < 0 || iWeb < 0 || !(iCheck < iWeb) {
+		t.Fatalf("release order: committed %d, web %d\n%s", iCheck, iWeb, out)
 	}
-	// with a go.work already there it is still written
-	os.WriteFile(filepath.Join(be, "go.work"), []byte("STALE\n"), 0o644)
-	if out, err := makeIn(be, "go.work"); err != nil {
-		t.Fatalf("go.work: %v %s", err, out)
+	if strings.Contains(out, "budgie-cloud") || strings.Contains(out, "-tags pro") {
+		t.Fatalf("the open release builds pro:\n%s", out)
 	}
-	b, _ := os.ReadFile(filepath.Join(be, "go.work"))
-	if strings.Contains(string(b), "STALE") || !strings.Contains(string(b), "../budgie-cloud") || !strings.Contains(string(b), "toolchain") {
-		t.Fatalf("go.work: %q", b)
-	}
-	// a go.work that is not tracked does not stop the next release
+	// a local go.work, which is not tracked, neither stops a release nor goes into it
+	os.WriteFile(filepath.Join(be, "go.work"), []byte("go 1.27.0\n"), 0o644)
 	ok("go.work untracked")
 }

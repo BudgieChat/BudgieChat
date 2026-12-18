@@ -131,8 +131,8 @@ func startCalls(hub *realtime.Hub, db store.Store, listen []string) *call.Manage
 var envFile = "/etc/budgie.env"
 
 // openData opens the server's database for a CLI command. The CLI does not get the
-// service's EnvironmentFile, so with no DATA_DIR set it takes DATA_DIR and TLS_DOMAIN
-// from envFile. It never creates a database: a wrong folder would get an empty one.
+// service's EnvironmentFile, so with no DATA_DIR set it takes DATA_DIR, TLS_DOMAIN and
+// PUSH_RELAY_URL from envFile. It never creates a database: a wrong folder would get an empty one.
 func openData(ctx context.Context) (*sqlite.Store, string, error) {
 	if os.Getenv("DATA_DIR") == "" {
 		b, err := os.ReadFile(envFile)
@@ -141,7 +141,7 @@ func openData(ctx context.Context) (*sqlite.Store, string, error) {
 		}
 		for _, line := range strings.Split(string(b), "\n") {
 			k, v, ok := strings.Cut(strings.TrimSpace(line), "=")
-			if ok && (k == "DATA_DIR" || k == "TLS_DOMAIN") && os.Getenv(k) == "" {
+			if ok && (k == "DATA_DIR" || k == "TLS_DOMAIN" || k == "PUSH_RELAY_URL") && os.Getenv(k) == "" {
 				os.Setenv(k, strings.Trim(v, `"'`))
 			}
 		}

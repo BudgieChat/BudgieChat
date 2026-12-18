@@ -75,6 +75,11 @@ func Send(ctx context.Context, c Config, to, subject, body string) error {
 		return err
 	}
 	defer cl.Close()
+	// net/smtp says "EHLO localhost" on its own, which smtp-relay.gmail.com refuses
+	_, domain, _ := strings.Cut(c.From, "@")
+	if err := cl.Hello(domain); err != nil {
+		return err
+	}
 	if c.Port != 465 {
 		// no plain text fallback: someone in between could drop the offer
 		if ok, _ := cl.Extension("STARTTLS"); !ok {

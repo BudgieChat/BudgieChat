@@ -114,6 +114,10 @@ func (s *Server) serve(raw net.Conn, tlsConf *tls.Config) {
 			return
 		}
 		switch cmd := strings.ToUpper(strings.Fields(line + " x")[0]); {
+		// like smtp-relay.gmail.com
+		case cmd == "EHLO" && strings.EqualFold(strings.TrimSpace(line[4:]), "localhost"):
+			c.PrintfLine("421 4.7.0 Try again later, closing connection. (EHLO)")
+			return
 		case cmd == "EHLO" && !secure && s.offersTLS():
 			c.PrintfLine("250-fake smtp")
 			c.PrintfLine("250 STARTTLS")

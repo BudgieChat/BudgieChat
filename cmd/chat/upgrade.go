@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/budgiechat/budgiechat/internal/releasekey"
+	"github.com/budgiechat/budgiechat/internal/settings"
 )
 
 // version is the release this binary is, which make release sets
@@ -41,13 +42,8 @@ func mustReleaseKey(s string) releasekey.Key {
 }
 
 // upgrade puts the newest release in place of this binary and restarts the service.
-// ponytail: open binaries only; the pro channel comes with budgie-cloud's /v1/download and the bdg_ key
+// A Pro build takes its release from Budgie Cloud, the open one from GitHub.
 func upgrade(ctx context.Context, out io.Writer) error {
-	// the open release has no Pro module: Pro features would be gone
-	if proRevision != "" && os.Getenv("BUDGIE_URL") == "" {
-		return errors.New("this is a Pro build and the public release is the open one; " +
-			"set BUDGIE_URL to the folder of your Pro release, or ask Budgie for the new binary")
-	}
 	exe, err := os.Executable()
 	if err == nil {
 		exe, err = filepath.EvalSymlinks(exe)
@@ -63,6 +59,12 @@ func upgrade(ctx context.Context, out io.Writer) error {
 		base:   env("BUDGIE_URL", releaseURL),
 		key:    releaseKey,
 		client: &http.Client{Timeout: 10 * time.Minute, CheckRedirect: httpsOnly},
+	}
+	// the open release has no Pro module: Pro features would be gone
+	if proRevision != "" && os.Getenv("BUDGIE_URL") == "" {
+		if r.base, r.header, err = proChannel(ctx); err != nil {
+			return err
+		}
 	}
 	next, err := r.install(ctx, exe, name, version)
 	if errors.Is(err, fs.ErrPermission) {
@@ -114,6 +116,42 @@ type release struct {
 	base   string // the folder with SHA256SUMS, its .sig and the binaries
 	key    releasekey.Key
 	client *http.Client
+	header http.Header // the workspace's key and secret for Budgie Cloud, none for GitHub
+}
+
+// proChannel is Budgie Cloud's latest Pro release, with the first workspace that
+// has a relay key: the cloud gives the Pro binary only to a Pro plan's key.
+func proChannel(ctx context.Context) (string, http.Header, error) {
+	db, _, err := openData(ctx)
+	if err != nil {
+		return "", nil, err
+	}
+	defer db.Close()
+	st, err := settings.Load(ctx, db)
+	if err != nil {
+		return "", nil, err
+	}
+	ids, err := db.Workspaces().IDs(ctx)
+	if err != nil {
+		return "", nil, err
+	}
+	for _, id := range ids {
+		key := settings.Get[string](st, id, "push.relay_key")
+		if key == "" {
+			continue
+		}
+		w, err := db.Workspaces().Get(ctx, id)
+		if err != nil {
+			return "", nil, err
+		}
+		h := http.Header{}
+		h.Set("Authorization", "Bearer "+key)
+		h.Set("X-Relay-Secret", w.RelaySecret)
+		base := strings.TrimSuffix(env("PUSH_RELAY_URL", "https://budgiechat.com"), "/")
+		return base + "/v1/download/latest", h, nil
+	}
+	return "", nil, errors.New("this is a Pro build and no workspace has a Budgie Cloud key; " +
+		"add it in the admin panel's push settings, or set BUDGIE_URL to the folder of your Pro release")
 }
 
 // install replaces exe with the release's binary called name. It returns the new
@@ -199,12 +237,21 @@ func (r release) open(ctx context.Context, name string) (*http.Response, error) 
 	if err != nil {
 		return nil, err
 	}
+	for k, v := range r.header {
+		req.Header[k] = v
+	}
 	resp, err := r.client.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
 		resp.Body.Close()
+		switch {
+		case r.header != nil && resp.StatusCode == http.StatusUnauthorized:
+			return nil, fmt.Errorf("download %s: Budgie Cloud does not know this workspace's key", name)
+		case r.header != nil && resp.StatusCode == http.StatusForbidden:
+			return nil, fmt.Errorf("download %s: the Pro binary needs a Pro plan, and the key must belong to this server", name)
+		}
 		return nil, fmt.Errorf("download %s: %s", name, resp.Status)
 	}
 	return resp, nil

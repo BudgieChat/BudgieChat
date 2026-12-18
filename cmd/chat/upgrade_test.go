@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -14,6 +15,8 @@ import (
 	"testing"
 
 	"github.com/budgiechat/budgiechat/internal/releasekey"
+	"github.com/budgiechat/budgiechat/internal/settings"
+	"github.com/budgiechat/budgiechat/internal/store/sqlite"
 )
 
 // fakeRelease serves a signed release folder; edit changes the files before they are served.
@@ -187,15 +190,66 @@ func TestBinaryName(t *testing.T) {
 	}
 }
 
-// the open release has no Pro module: putting it over a Pro build turns Pro features off
-func TestUpgradeRefusesProBuildWithoutItsURL(t *testing.T) {
+// a Pro build goes to Budgie Cloud with the key and secret of the workspace that has a key
+func TestProChannel(t *testing.T) {
 	old := proRevision
 	t.Cleanup(func() { proRevision = old })
 	proRevision = "abc123"
+	dir := t.TempDir()
 	t.Setenv("BUDGIE_URL", "")
-	err := upgrade(context.Background(), io.Discard)
-	if err == nil || !strings.Contains(err.Error(), "Pro build") || !strings.Contains(err.Error(), "BUDGIE_URL") {
-		t.Fatalf("err = %v", err)
+	t.Setenv("DATA_DIR", dir)
+	t.Setenv("PUSH_RELAY_URL", "https://cloud.example.com/")
+	ctx := context.Background()
+	db, err := sqlite.Open(ctx, filepath.Join(dir, "budgie.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.Workspaces().Create(ctx, "no key")
+	ws, _ := db.Workspaces().Create(ctx, "pro")
+	db.Close()
+
+	// the open release would turn Pro features off, so no key means no upgrade
+	if _, _, err := proChannel(ctx); err == nil || !strings.Contains(err.Error(), "no workspace has a Budgie Cloud key") {
+		t.Fatalf("no key: %v", err)
+	}
+
+	db, _ = sqlite.Open(ctx, filepath.Join(dir, "budgie.db"))
+	admin, _ := db.Users().Create(ctx, ws, "ada@x.co", "Ada", "", "", "admin")
+	st, _ := settings.Load(ctx, db)
+	if err := st.Set(ctx, ws, admin.ID, map[string]json.RawMessage{"push.relay_key": json.RawMessage(`"bdg_ABCDEFGH"`)}); err != nil {
+		t.Fatal(err)
+	}
+	w, _ := db.Workspaces().Get(ctx, ws)
+	db.Close()
+	base, h, err := proChannel(ctx)
+	if err != nil || base != "https://cloud.example.com/v1/download/latest" ||
+		h.Get("Authorization") != "Bearer bdg_ABCDEFGH" || h.Get("X-Relay-Secret") != w.RelaySecret || w.RelaySecret == "" {
+		t.Fatalf("channel: %q %v %v", base, h, err)
+	}
+}
+
+// the cloud gets the key on every file, and its refusals say what to fix
+func TestUpgradeSendsTheKey(t *testing.T) {
+	var got []string
+	status := http.StatusOK
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = append(got, r.Header.Get("Authorization"))
+		w.WriteHeader(status)
+	}))
+	t.Cleanup(srv.Close)
+	h := http.Header{}
+	h.Set("Authorization", "Bearer bdg_X")
+	r := release{base: srv.URL, client: srv.Client(), header: h}
+	if _, err := r.get(context.Background(), "SHA256SUMS", 10); err != nil || len(got) != 1 || got[0] != "Bearer bdg_X" {
+		t.Fatalf("header: %v %v", got, err)
+	}
+	status = http.StatusForbidden
+	if _, err := r.get(context.Background(), "SHA256SUMS", 10); err == nil || !strings.Contains(err.Error(), "Pro plan") {
+		t.Fatalf("403: %v", err)
+	}
+	status = http.StatusUnauthorized
+	if _, err := r.get(context.Background(), "SHA256SUMS", 10); err == nil || !strings.Contains(err.Error(), "does not know") {
+		t.Fatalf("401: %v", err)
 	}
 }
 

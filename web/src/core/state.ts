@@ -21,7 +21,7 @@ import {
 import { hoursFromNow, tomorrowAt9 } from './remind'
 import type { Store } from './store'
 import type { CallInfo, StreamLike } from './call'
-import type { Channel, Envelope, FileInfo, Me, Message, Status, User } from './types'
+import type { Channel, DND, Envelope, FileInfo, Me, Message, Status, User } from './types'
 
 export interface Pending {
   client_id: string
@@ -946,7 +946,7 @@ export class State {
     return !!this.dndOf(userId, now)?.quiet
   }
 
-  private async patchDnd(dnd: { until: string | null; focus: boolean } | null) {
+  private async patchDnd(dnd: Omit<DND, 'since'> | null) {
     try {
       this.setMe(await this.api.patchMe({ dnd }))
     } catch (e) {
@@ -959,7 +959,7 @@ export class State {
   }
 
   startDnd(until: Date | null, focus: boolean) {
-    return this.patchDnd({ until: until?.toISOString() ?? null, focus })
+    return this.patchDnd({ until: until?.toISOString() ?? null, mode: focus ? 'focus' : '' })
   }
 
   endDnd() {

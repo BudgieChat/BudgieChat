@@ -3,18 +3,18 @@ import { dndNow } from '../../src/core/dnd'
 
 const since = '2026-11-03T10:00:00.000Z'
 const at = (min: number) => new Date(since).getTime() + min * 60_000
-const focus = { since, until: null, focus: true }
+const focus = { since, until: null, mode: 'focus' }
 
 it('is off without one, and after its end', () => {
   expect(dndNow(null, true, at(0))).toBeNull()
   const until = new Date(at(10)).toISOString()
 
-  expect(dndNow({ since, until, focus: false }, true, at(9))?.quiet).toBe(true)
-  expect(dndNow({ since, until, focus: false }, true, at(10))).toBeNull()
+  expect(dndNow({ since, until, mode: '' }, true, at(9))?.quiet).toBe(true)
+  expect(dndNow({ since, until, mode: '' }, true, at(10))).toBeNull()
 })
 
 it('plain stays quiet and has no phases', () => {
-  const d = dndNow({ since, until: null, focus: false }, true, at(27))!
+  const d = dndNow({ since, until: null, mode: '' }, true, at(27))!
 
   expect(d).toMatchObject({ focus: false, lost: false, quiet: true, phaseEnd: null })
 })

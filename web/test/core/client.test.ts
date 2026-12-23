@@ -651,6 +651,20 @@ describe('notifications', () => {
     h.client.stop()
   })
 
+  it('starts Focus and plain do not disturb with the mode the server knows', async () => {
+    const h = harness()
+
+    await connected(h)
+    h.answers['PATCH /me'] = me
+    await h.client.state.startDnd(null, true)
+    await h.client.state.startDnd(new Date('2026-12-24T09:00:00Z'), false)
+    expect(sentOf(h, 'PATCH', '/me').map((c) => c.body)).toEqual([
+      { dnd: { until: null, mode: 'focus' } },
+      { dnd: { until: '2026-12-24T09:00:00.000Z', mode: '' } },
+    ])
+    h.client.stop()
+  })
+
   it('rings a dm call on the device while the app is not in front, then takes it off', async () => {
     const h = harness()
 

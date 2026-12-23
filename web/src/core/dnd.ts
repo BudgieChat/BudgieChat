@@ -21,8 +21,8 @@ export function dndNow(d: DND | null | undefined, licensed: boolean, now: number
 
   if (until && until.getTime() <= now) return null
 
-  if (!d.focus || !licensed) {
-    return { focus: false, lost: d.focus, quiet: true, until, phaseEnd: null, progress: 0 }
+  if (d.mode !== 'focus' || !licensed) {
+    return { focus: false, lost: d.mode !== '', quiet: true, until, phaseEnd: null, progress: 0 }
   }
 
   const round = Math.max(0, now - new Date(d.since).getTime()) % (QUIET + BREAK)

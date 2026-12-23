@@ -24,13 +24,13 @@ Even an old Raspberry Pi 3 is enough to get started.
 
 ## Features
 
-- **Channels, threads and DMs**: public and private channels, threads with their own unread state, group DMs, reactions, pins, reminders and full-text search.
+- **Channels, threads and DMs**: public and private channels, threads with their own unread state, group DMs, reactions, reminders and full-text search.
 - **End-to-end encrypted DMs**: direct messages are sealed on the device with X-Wing (ML-KEM-768 + X25519) and signed with Ed25519. The server stores only ciphertext and cannot read them. Your private keys are locked with a key derived from your password (Argon2id). You can restore them on a new device using a recovery code.
 - **Native apps**: iOS and macOS in Swift, Android in Kotlin. No Electron. We care about how much memory and CPU a chat app uses.
 - **Voice calls and screen sharing**: a small SFU inside the binary carries 1:1 and group calls of up to 25 people.
 - **Slack-compatible webhooks**: incoming webhooks accept Slack-compatible payloads, so integrations built for Slack keep working. GitHub, GitLab and Sentry can post to a channel directly, and Standard Webhooks signatures are checked.
 - **Mentions**: `@nick` for individual users, `@channel` for everyone in the channel and `@here` for online members.
-- **Do not disturb**: each user can set quiet hours. Urgent DMs bypass this setting.
+- **Do not disturb**: each user can pause notifications for a few hours or until they turn them back on. Urgent DMs bypass this setting.
 - **File storage**: local disk or S3-compatible storage, with per-workspace quotas.
 - **Push notifications**: Budgie Cloud relays push notifications to the official apps. Push notifications contain no message text.
 - **HTTPS built in**: Budgie automatically obtains and renews Let's Encrypt certificates for your domain. You can also run Budgie behind Caddy, nginx or a Cloudflare Tunnel.
@@ -44,7 +44,7 @@ On Linux with systemd (amd64, arm64 and 32-bit Raspberry Pi):
 curl -fsSL https://github.com/BudgieChat/BudgieChat/releases/latest/download/install.sh | sh
 ```
 
-The script asks how people will reach Budgie (through your own HTTPS proxy, with Budgie's own certificate, or only on your network), checks the binary against the signed `SHA256SUMS`, runs it as a `budgie` service and helps you create the workspace and the first admin.
+The script asks how people will reach Budgie (through your own HTTPS proxy, with Budgie's own certificate, or only on your network), checks the binary against `SHA256SUMS`, runs it as a `budgie` service and helps you create the workspace and the first admin.
 
 Configuration is stored in `/etc/budgie.env`. Data is stored in `/var/lib/budgie` by default.
 
@@ -74,7 +74,7 @@ Whether you're a team of 5 or 500, you should be able to run your own chat serve
 
 A chat app shouldn't drain your battery or take up half your RAM. And it shouldn't cost you $8–10 per user every month.
 
-If you'd rather have us host it, we can do that too. You get the same end-to-end encryption and all Pro features at roughly a quarter to a third of the price of other team chat services.
+A hosted version is planned for teams that would rather not run a server. It will have the same end-to-end encryption and all Pro features at roughly a quarter to a third of the price of other team chat services.
 </details>
 
 <details>
@@ -137,7 +137,7 @@ Direct messages, including group DMs. Channel messages are stored in plaintext o
 <summary><b>Do I need Budgie Cloud?</b></summary>
 <br>
 
-Only for push notifications on the official iOS, macOS and Android apps. Everything else runs on your own server.
+Only for push notifications on the official iOS and Android apps. The macOS app shows notifications while it is running. Everything else runs on your own server.
 
 The official apps use Budgie's APNs and FCM credentials, so push notifications go through Budgie Cloud. Your server sends no message text to Budgie Cloud, Apple or Google as part of a push notification. The installer sets `PUSH_MODE=relay` by default.
 

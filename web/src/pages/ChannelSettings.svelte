@@ -171,10 +171,18 @@
             <div class="flex flex-col gap-2">
               <span class="flex items-center gap-2 font-semibold">
                 {nameOf(uid)}
-                {#if isVerified(uid)}<span class="chip bg-new-bg text-new-ink">Verified</span>{/if}
+                {#if isVerified(uid) && !s().e2e.pending[uid]}<span
+                    class="chip bg-new-bg text-new-ink">Verified</span
+                  >{/if}
               </span>
               {#await codeOf(uid) then shown}
-                {#if shown}
+                <!-- with a key to approve, the pinned code is the old key's -->
+                {#if s().e2e.pending[uid]}
+                  <p class="text-sm text-ink-2">
+                    Their security code changed. Approve it in the conversation to see the new code,
+                    then compare it before you write.
+                  </p>
+                {:else if shown}
                   <code class="grid w-fit grid-cols-4 gap-x-4 gap-y-1 font-mono text-[15px]">
                     {#each shown.code as group, i (i)}<span>{group}</span>{/each}
                   </code>

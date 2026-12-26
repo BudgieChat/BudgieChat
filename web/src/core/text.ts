@@ -62,17 +62,21 @@ export interface MentionRow {
   nick: string | null
 }
 
+// searchKey is text as a search compares it: no case, no accents, and ı is an i
+const searchKey = (s: string) =>
+  s.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase().replaceAll('ı', 'i')
+
 // mentionRows is the @ popup: people whose nick or any word of their name starts
 // with the query, then channel and here. People without a nick cannot be mentioned,
 // so they are not listed.
 export function mentionRows(users: Named[], query: string): MentionRow[] {
-  const q = query.toLowerCase()
+  const q = searchKey(query)
   const rows: MentionRow[] = []
 
   for (const u of users) {
     if (!u.nick) continue
 
-    const name = u.display_name.toLowerCase()
+    const name = searchKey(u.display_name)
 
     if (
       u.nick.startsWith(q) ||

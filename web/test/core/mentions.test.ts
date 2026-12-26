@@ -174,6 +174,12 @@ describe('mentionRows', () => {
     expect(mentionRows(users, 'ergin e').map((x) => x.id)).toEqual(['1']) // name with a space
     expect(mentionRows(users, 'zzz')).toEqual([])
   })
+  test('no case and no accents, Turkish letters too', () => {
+    const list = [u('1', 'İrem Işık Çelik', 'polat')]
+
+    for (const q of ['irem', 'İREM', 'isik', 'ışık', 'celik'])
+      expect(mentionRows(list, q).map((x) => x.id)).toEqual(['1'])
+  })
   test('rows carry name and nick', () => {
     expect(mentionRows(users, 'esr')[0]).toEqual({ id: '2', name: 'Esra Alpay', nick: 'esra' })
     expect(mentionRows(users, 'meh')).toEqual([{ id: '3', name: 'Mehmet Ali', nick: 'mehmet' }])

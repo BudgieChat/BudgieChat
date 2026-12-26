@@ -279,9 +279,15 @@ func (e *env) roomCount() int {
 	return len(e.m.rooms)
 }
 
+// The server's DTLS is done before the client gets the server's last flight: a
+// client that closes in between sends no close_notify, and the server only sees
+// it go when ICE fails, after the test's timeout. So both sides must be up.
 func (c *client) waitConnected() {
 	c.e.t.Helper()
 	eventually(c.e.t, "connection is up", func() bool {
+		if c.pc.ConnectionState() != webrtc.PeerConnectionStateConnected {
+			return false
+		}
 		c.e.m.mu.Lock()
 		defer c.e.m.mu.Unlock()
 		p := c.e.m.byUser[c.s.User]

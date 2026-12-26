@@ -6,11 +6,12 @@ export type Role = 'admin' | 'member'
 export type Status = 'online' | 'away' | 'offline'
 export type NotifyLevel = 'all' | 'mentions' | 'none'
 
-// do not disturb; until null lasts until it is turned off, a past until means it is over
+// do not disturb; until null lasts until it is turned off, a past until means it is over.
+// mode '' is plain, any other comes from the Pro module ('focus')
 export interface DND {
   since: string
   until: string | null
-  focus: boolean
+  mode: string
 }
 
 export interface User {

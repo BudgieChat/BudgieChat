@@ -47,8 +47,8 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"; [ -z "$tty" ] || stty echo </dev/tty 2>/dev/null || true' EXIT
 trap 'exit 130' INT TERM
 
-[ "$(uname -s)" = Linux ] || die "this script is for Linux; see SELF-HOST.md for Docker"
-command -v systemctl >/dev/null || die "systemd not found; see SELF-HOST.md for Docker"
+[ "$(uname -s)" = Linux ] || die "this script is for Linux with systemd; see https://budgiechat.com/docs/install-script"
+command -v systemctl >/dev/null || die "systemd not found; see https://budgiechat.com/docs/install-script"
 command -v curl >/dev/null || die "curl not found"
 command -v sha256sum >/dev/null || die "sha256sum not found"
 SUDO=

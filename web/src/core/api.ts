@@ -229,7 +229,7 @@ export class Api {
     display_name?: string
     nick?: string
     title?: string | null
-    dnd?: { until: string | null; focus: boolean } | Pick<DND, 'focus'> | null
+    dnd?: Omit<DND, 'since'> | null
   }) => this.request<Me>('PATCH', '/me', b)
   putPushToken = (token: string | null) => this.request('PUT', '/me/push-token', { token })
   putAvatar = (file: Parameters<ApiOptions['form']>[0]) =>

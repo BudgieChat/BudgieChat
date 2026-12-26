@@ -41,7 +41,7 @@ func (h *Handler) mailLink(r *http.Request, ws int64, to, subject, body string) 
 }
 
 // serverURL is the address the admin reached the server at, the same one the web
-// client puts in front of a link. The proxy passes Host, see SELF-HOST.md.
+// client puts in front of a link. A proxy in front must pass Host.
 func serverURL(r *http.Request) string {
 	if httpx.HTTPS(r) {
 		return "https://" + r.Host

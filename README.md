@@ -16,6 +16,10 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue" alt="License: AGPL-3.0"></a>
 </p>
 
+<p align="center">
+  <img src=".github/assets/demo.gif" width="800" alt="Budgie demo: group chat, encrypted DMs and a call with screen sharing">
+</p>
+
 Budgie is a self-hosted team chat server written in Go. It uses SQLite for storage and embeds the web client and media server in the same binary.
 
 No separate database, no message queue, no container, and no extra server for voice calls. No surprise installs.

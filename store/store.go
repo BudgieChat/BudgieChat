@@ -389,6 +389,15 @@ type PrivacyStore interface {
 // ReportStore keeps reports. The admin methods never show or change a report
 // about the admin who asks.
 type ReportStore interface {
+	// Create returns false when the reporter already reported this message, or
+	// has an open report about this person.
+	Create(ctx context.Context, r model.Report) (id int64, created bool, err error)
+	// List is the open ones, or the closed ones, newest first.
+	List(ctx context.Context, ws, admin int64, closed bool) ([]model.Report, error)
+	Get(ctx context.Context, ws, admin, id int64) (model.Report, error)
+	Close(ctx context.Context, ws, admin, id int64, now time.Time) error
 	// Admins is the active admins of the workspace but except.
 	Admins(ctx context.Context, ws, except int64) ([]int64, error)
+	// DropClosed deletes reports closed before then.
+	DropClosed(ctx context.Context, before time.Time) error
 }

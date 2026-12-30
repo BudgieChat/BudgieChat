@@ -77,7 +77,7 @@ func New(d Deps) http.Handler {
 	uploads := file.NewHandler(db, st, files)
 	writes := newWriteLimit(st)
 	reads := newReadLimit()
-	account := newAccountLimit()
+	account, reports := newAccountLimit(), newReportLimit()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -111,6 +111,7 @@ func New(d Deps) http.Handler {
 	mux.Handle("GET /api/me/export", a.Require(users.ExportStatus))
 	mux.Handle("GET /api/me/export/file", a.Require(users.ExportFile))
 	mux.Handle("GET /api/users", a.Require(users.List))
+	mux.Handle("POST /api/users/{id}/report", a.Require(reports.wrap(messages.ReportUser)))
 	mux.Handle("POST /api/users/{id}/reset-link", a.RequireAdmin(users.CreateResetLink))
 	mux.Handle("POST /api/users/{id}/deactivate", a.RequireAdmin(users.Deactivate))
 
@@ -138,6 +139,10 @@ func New(d Deps) http.Handler {
 	mux.Handle("GET /api/files/{id}", a.Require(uploads.Download))
 	mux.Handle("PATCH /api/messages/{id}", a.Require(writes.wrap(messages.Edit)))
 	mux.Handle("DELETE /api/messages/{id}", a.Require(writes.wrap(messages.Delete)))
+	mux.Handle("POST /api/messages/{id}/report", a.Require(reports.wrap(messages.ReportMessage)))
+	mux.Handle("GET /api/admin/reports", a.RequireAdmin(messages.Reports))
+	mux.Handle("POST /api/admin/reports/{id}/close", a.RequireAdmin(writes.wrap(messages.CloseReport)))
+	mux.Handle("DELETE /api/admin/reports/{id}/message", a.RequireAdmin(writes.wrap(messages.DeleteReported)))
 	mux.Handle("PUT /api/messages/{id}/reactions/{emoji}", a.Require(writes.wrap(messages.React)))
 	mux.Handle("DELETE /api/messages/{id}/reactions/{emoji}", a.Require(writes.wrap(messages.Unreact)))
 	mux.Handle("PUT /api/messages/{id}/pin", a.Require(writes.wrap(messages.Pin)))

@@ -391,3 +391,23 @@ type Export struct {
 	RequestedAt time.Time
 	ExpiresAt   *time.Time
 }
+
+// Report is what a member told the admins about a message or a person.
+type Report struct {
+	ID          int64      `json:"id,string"`
+	WS          int64      `json:"-"`
+	UserID      int64      `json:"user_id,string"`     // who it is about
+	ReporterID  *int64     `json:"reporter_id,string"` // null when their account is deleted
+	MessageID   *int64     `json:"message_id,string"`  // null for a report about the person
+	Reason      string     `json:"reason"`
+	Note        string     `json:"note"`
+	Text        string     `json:"text"`   // the message when it was reported
+	Sealed      bool       `json:"sealed"` // the message is encrypted: the server cannot check text
+	Files       int        `json:"files"`
+	CreatedAt   time.Time  `json:"created_at"`
+	ClosedAt    *time.Time `json:"closed_at"`
+	ClosedBy    *int64     `json:"closed_by,string"`
+	ChannelKind *string    `json:"channel_kind"`
+	ChannelName *string    `json:"channel_name"`    // null for a dm
+	Deleted     bool       `json:"message_deleted"` // the message is gone from the channel
+}

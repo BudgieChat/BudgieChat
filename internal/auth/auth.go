@@ -37,6 +37,13 @@ func FromContext(ctx context.Context) Session {
 	return s
 }
 
+// Detached is ctx without its session and without its end: for what the server
+// writes itself after a request is done.
+func Detached(ctx context.Context) context.Context {
+	ctx = context.WithValue(context.WithoutCancel(ctx), ctxKey{}, Session{})
+	return context.WithValue(ctx, hashKey{}, []byte(nil))
+}
+
 // Guard wraps st so each write transaction of a logged in request looks at its
 // session again: Require looked before the body came, and a logout, reset or
 // deactivation may have committed since. Writes run one at a time, so nothing

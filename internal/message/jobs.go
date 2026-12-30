@@ -25,6 +25,7 @@ const (
 	jobTick      = time.Minute
 	exportFor    = 24 * time.Hour
 	exportTries  = 5
+	reportsFor   = 30 * 24 * time.Hour // a closed report stays this long
 	maxRetryWait = 6 * time.Hour
 )
 
@@ -69,9 +70,10 @@ func (h *Handler) dropExports(ctx context.Context) error {
 	return h.files.Disk.DropExports(func() ([]string, error) { return h.st.Privacy().DropExports(ctx, time.Now()) })
 }
 
-// ExportDue makes the exports people asked for and deletes the expired ones.
+// ExportDue makes the exports people asked for, deletes the expired ones and,
+// on the same tick, the reports closed long ago.
 func (h *Handler) ExportDue(ctx context.Context) error {
-	err := h.dropExports(ctx)
+	err := errors.Join(h.dropExports(ctx), h.st.Reports().DropClosed(ctx, time.Now().Add(-reportsFor)))
 	due, derr := h.st.Privacy().DueExports(ctx, time.Now())
 	if derr != nil {
 		return errors.Join(err, derr)

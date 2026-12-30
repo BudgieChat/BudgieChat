@@ -45,6 +45,8 @@ type Store interface {
 	Notify() NotifyStore
 	Keys() KeyStore
 	Reminders() ReminderStore
+	Privacy() PrivacyStore
+	Reports() ReportStore
 
 	// SQL is for the Pro module's own pro_ tables, which the store does not know;
 	// it reads the other tables, never writes them. Write inside Tx: outside, a
@@ -357,4 +359,18 @@ type NotifyStore interface {
 	// DropCallPending drops the jobs of a channel that are not pushed yet and wait
 	// on a call's started line: the call is over.
 	DropCallPending(ctx context.Context, channelID int64) error
+}
+
+// PrivacyStore deletes accounts and reads one person's data for their export.
+// Every query names the workspace or a user id of it.
+type PrivacyStore interface {
+	// Footprint counts what CloseAccount and the job after it would delete.
+	Footprint(ctx context.Context, ws, userID int64) (model.Footprint, error)
+}
+
+// ReportStore keeps reports. The admin methods never show or change a report
+// about the admin who asks.
+type ReportStore interface {
+	// Admins is the active admins of the workspace but except.
+	Admins(ctx context.Context, ws, except int64) ([]int64, error)
 }

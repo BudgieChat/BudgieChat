@@ -21,7 +21,8 @@ type User struct {
 	Role        string  `json:"role"`
 	DND         *DND    `json:"dnd"` // null: off
 	Deactivated bool    `json:"deactivated"`
-	AvatarURL   *string `json:"avatar_url"` // null: draw the initials. The url has the file id, so it never changes.
+	Deleted     bool    `json:"deleted,omitempty"` // the account is gone; the row only names old mentions
+	AvatarURL   *string `json:"avatar_url"`        // null: draw the initials. The url has the file id, so it never changes.
 	// Key is the current key pair, {"kid","box","sign"}; null for someone who never set a password since the upgrade
 	Key json.RawMessage `json:"key"`
 	Bot bool            `json:"bot,omitempty"` // budgie, which posts reminders
@@ -335,4 +336,12 @@ func (t Token) Valid() bool {
 		}
 	}
 	return true
+}
+
+// Footprint is what deleting an account would delete.
+type Footprint struct {
+	Messages int   `json:"messages"`
+	Files    int   `json:"files"`
+	Bytes    int64 `json:"bytes"`
+	Webhooks int   `json:"webhooks"` // they made these; the URLs keep working
 }

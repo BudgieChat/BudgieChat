@@ -75,6 +75,7 @@ func New(d Deps) http.Handler {
 	uploads := file.NewHandler(db, st, files)
 	writes := newWriteLimit(st)
 	reads := newReadLimit()
+	account := newAccountLimit()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -103,6 +104,7 @@ func New(d Deps) http.Handler {
 	mux.Handle("POST /api/me/password", a.Require(users.ChangePassword))
 	mux.Handle("PUT /api/me/avatar", a.Require(writes.wrap(users.PutAvatar)))
 	mux.Handle("DELETE /api/me/avatar", a.Require(writes.wrap(users.DeleteAvatar)))
+	mux.Handle("POST /api/me/verify", a.Require(account.wrap(users.Verify)))
 	mux.Handle("GET /api/users", a.Require(users.List))
 	mux.Handle("POST /api/users/{id}/reset-link", a.RequireAdmin(users.CreateResetLink))
 	mux.Handle("POST /api/users/{id}/deactivate", a.RequireAdmin(users.Deactivate))

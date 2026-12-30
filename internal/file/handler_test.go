@@ -28,8 +28,8 @@ func TestCleanNames(t *testing.T) {
 		"cv\u200b.pdf\x00":       "cv.pdf",
 	}
 	for in, want := range names {
-		if got := cleanName(in); got != want {
-			t.Errorf("cleanName(%q) = %q, want %q", in, got, want)
+		if got := CleanName(in); got != want {
+			t.Errorf("CleanName(%q) = %q, want %q", in, got, want)
 		}
 	}
 	mimes := map[string]string{

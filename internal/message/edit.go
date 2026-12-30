@@ -185,8 +185,19 @@ func (h *Handler) Delete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := h.remove(ctx, s.WorkspaceID, m); err != nil {
+		fail(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// remove deletes m and its files and tells the channel. The caller checked who may.
+func (h *Handler) remove(ctx context.Context, ws int64, m Message) error {
+	id := m.ID
 	var rev int64
 	var files []model.StoredFile
+	var err error
 	h.locked(func() {
 		err = h.st.Tx(ctx, func(tx store.Store) error {
 			done, err := tx.Messages().Delete(ctx, id)
@@ -200,7 +211,7 @@ func (h *Handler) Delete(w http.ResponseWriter, r *http.Request) {
 			if m.ParentID != nil {
 				ids = append(ids, *m.ParentID) // its reply count changed
 			}
-			rev, err = tx.Messages().RecordChange(ctx, s.WorkspaceID, m.ChannelID, ids...)
+			rev, err = tx.Messages().RecordChange(ctx, ws, m.ChannelID, ids...)
 			return err
 		})
 		if err == nil && rev != 0 {
@@ -210,12 +221,10 @@ func (h *Handler) Delete(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	})
-	if err != nil {
-		fail(w, r, err)
-		return
+	if err == nil {
+		h.files.Remove(ctx, files...) // after commit, so a rollback never loses bytes
 	}
-	h.files.Remove(ctx, files...) // after commit, so a rollback never loses bytes
-	w.WriteHeader(http.StatusNoContent)
+	return err
 }
 
 // React is PUT /api/messages/{id}/reactions/{emoji}; adding twice is fine.

@@ -33,9 +33,9 @@ func (d Disk) lost(ws, id int64) string {
 	return filepath.Join(d.Dir, "lost", strconv.FormatInt(ws, 10), strconv.FormatInt(id, 10))
 }
 
-// room says if n more bytes leave enough free space for the database and the
+// Room says if n more bytes leave enough free space for the database and the
 // admin's cleanup: 1 GB, or 5% on a disk smaller than 20 GB.
-func (d Disk) room(n int64) bool {
+func (d Disk) Room(n int64) bool {
 	free, total, ok := d.space()
 	return !ok || free-n >= keepFree(total)
 }

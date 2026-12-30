@@ -258,6 +258,7 @@ func run() error {
 		})
 	})
 	bg.Go(func() { repeat(ctx, 24*time.Hour, "optimize db", db.Optimize) })
+	bg.Go(func() { repeat(ctx, 24*time.Hour, "old database copies", db.DropExpiredSnapshots) })
 	bg.Go(func() { repeat(ctx, 2*time.Second, "wal checkpoint", db.Checkpoint) })
 	disk := file.Disk{Dir: filepath.Join(dataDir, "files")}
 	bg.Go(func() {

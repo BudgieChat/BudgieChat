@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 	"testing/fstest"
+	"time"
 )
 
 func TestMigratePro(t *testing.T) {
@@ -211,6 +212,32 @@ func TestWritesRows(t *testing.T) {
 	} {
 		if got := writesRows(body); got != want {
 			t.Errorf("writesRows(%q) = %v", body, got)
+		}
+	}
+}
+
+// The copy of the last upgrade has the data of people who left since, so it goes after 30 days.
+func TestDropExpiredSnapshots(t *testing.T) {
+	t.Parallel()
+	s, err := Open(t.Context(), filepath.Join(t.TempDir(), "budgie.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	os.MkdirAll(s.backups(), 0o700)
+	old, fresh, own := filepath.Join(s.backups(), "pre-1.db"), filepath.Join(s.backups(), "pre-2.db"), filepath.Join(s.backups(), "mine.db")
+	past := time.Now().Add(-31 * 24 * time.Hour)
+	for _, p := range []string{old, fresh, own} {
+		os.WriteFile(p, nil, 0o600)
+	}
+	os.Chtimes(old, past, past)
+	os.Chtimes(own, past, past)
+	if err := s.DropExpiredSnapshots(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for p, want := range map[string]bool{old: false, fresh: true, own: true} {
+		if _, err := os.Stat(p); (err == nil) != want {
+			t.Errorf("%s: %v", filepath.Base(p), err)
 		}
 	}
 }

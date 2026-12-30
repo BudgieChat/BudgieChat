@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 )
 
 //go:embed migrations/*.sql
@@ -194,4 +195,19 @@ func (s *Store) dropOldSnapshots(version string) {
 			}
 		}
 	}
+}
+
+// snapshotFor is how long the copy of the last upgrade stays: it still has the
+// data of accounts deleted since.
+const snapshotFor = 30 * 24 * time.Hour
+
+// DropExpiredSnapshots deletes copies older than snapshotFor.
+func (s *Store) DropExpiredSnapshots(context.Context) error {
+	old, err := filepath.Glob(filepath.Join(s.backups(), "pre-*.db"))
+	for _, p := range old {
+		if info, serr := os.Stat(p); serr == nil && time.Since(info.ModTime()) > snapshotFor {
+			err = errors.Join(err, os.Remove(p))
+		}
+	}
+	return err
 }

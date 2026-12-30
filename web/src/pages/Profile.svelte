@@ -1,6 +1,7 @@
 <script lang="ts">
   import Avatar from '../components/Avatar.svelte'
   import DndSettings from '../components/DndSettings.svelte'
+  import ExportData from '../components/ExportData.svelte'
   import Icon from '../components/Icon.svelte'
   import NewPassword from '../components/NewPassword.svelte'
   import Problem from '../components/Problem.svelte'
@@ -382,6 +383,7 @@
       {/if}
     </section>
 
+    {#if me.privacy}<ExportData />{/if}
     <section class="flex flex-col gap-3 pt-6">
       <h2 class="text-lg font-bold">Session</h2>
       <div>

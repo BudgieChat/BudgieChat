@@ -377,8 +377,11 @@ type PrivacyStore interface {
 	// ErrNotFound for the bot and other workspaces; ErrLastAdmin when no other
 	// active admin is left. Run it in a transaction with the checks before it.
 	CloseAccount(ctx context.Context, ws, userID int64, bySelf bool, total int, now time.Time) (e model.Erasure, created bool, err error)
+	Erasures(ctx context.Context, ws int64) ([]model.Erasure, error)
 	// DueErasures is the unfinished jobs whose time came, oldest first.
 	DueErasures(ctx context.Context, now time.Time) ([]model.Erasure, error)
+	// RetryErasure makes an unfinished job due now.
+	RetryErasure(ctx context.Context, ws, id int64, now time.Time) error
 	ErasureProgress(ctx context.Context, id int64, messages int) error
 	ErasureFailed(ctx context.Context, id int64, code string, next time.Time) error
 	ErasureFinished(ctx context.Context, id int64, now time.Time) error

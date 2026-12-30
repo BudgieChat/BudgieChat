@@ -96,8 +96,16 @@ func oneErasure(ctx context.Context, q querier, sqlText string, args ...any) (mo
 	return list[0], nil
 }
 
+func (s privacy) Erasures(ctx context.Context, ws int64) ([]model.Erasure, error) {
+	return query(ctx, s.rd(), scanErasure, "SELECT "+erasureCols+" FROM erasures WHERE workspace_id = ? ORDER BY id DESC", ws)
+}
+
 func (s privacy) DueErasures(ctx context.Context, now time.Time) ([]model.Erasure, error) {
 	return query(ctx, s.rd(), scanErasure, "SELECT "+erasureCols+" FROM erasures WHERE finished_at IS NULL AND next_at <= ? ORDER BY next_at, id", now)
+}
+
+func (s privacy) RetryErasure(ctx context.Context, ws, id int64, now time.Time) error {
+	return one(s.wr().ExecContext(ctx, "UPDATE erasures SET next_at = ?, attempts = 0 WHERE id = ? AND workspace_id = ? AND finished_at IS NULL", now, id, ws))
 }
 
 func (s privacy) ErasureProgress(ctx context.Context, id int64, n int) error {

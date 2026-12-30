@@ -97,7 +97,8 @@ func (h *Handler) Me(w http.ResponseWriter, r *http.Request) {
 		Limits    map[string]int  `json:"limits"`
 		License   *license.Info   `json:"license"`   // null without one
 		ProBuild  bool            `json:"pro_build"` // the binary has the Pro module
-	}{u, ws, limits, h.license.Info(s.WorkspaceID), h.license.Built()})
+		Privacy   bool            `json:"privacy"`   // the server has reports, deletion and export
+	}{u, ws, limits, h.license.Info(s.WorkspaceID), h.license.Built(), true})
 }
 
 func (h *Handler) List(w http.ResponseWriter, r *http.Request) {

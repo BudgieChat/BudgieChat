@@ -2,6 +2,7 @@
   import { api, errorText, fileURL, type Message, type MessageInfo } from '../lib/api'
   import { ask } from '../lib/confirm.svelte'
   import { rememberEmoji } from '../lib/emoji'
+  import { reporting } from '../lib/report.svelte'
   import {
     clock,
     formatSize,
@@ -82,6 +83,7 @@
   const others = $derived(plainFiles.filter((f) => !INLINE_IMAGES.includes(f.mime)))
   const canEdit = $derived(editable(m, canWrite))
   const canDelete = $derived(coreCanDelete(s(), m))
+  const canReport = $derived(!mine && !!app.me?.privacy && !!user && !user.bot && !user.deleted)
   const canReact = $derived((s(), client.state.canReact(m)))
   let editing = $state(false)
   let draft = $state('')
@@ -140,6 +142,16 @@
       await deleteMessage(m)
     } catch (e) {
       error = errorText(e)
+    }
+  }
+
+  // the server has no text of an encrypted message, so what is on screen goes with the report
+  function report() {
+    menuOpen = false
+    reporting.current = {
+      user_id: m.user_id,
+      message_id: m.id,
+      sealed: m.e2e ? text : undefined,
     }
   }
 
@@ -584,6 +596,13 @@
                   role="menuitem"
                   class="flex h-10 w-full cursor-pointer items-center gap-3 rounded-[10px] px-3 text-left font-semibold hover:bg-hover"
                   onclick={startEdit}><Icon name="edit" size={18} />Edit</button
+                >
+              {/if}
+              {#if canReport}
+                <button
+                  role="menuitem"
+                  class="flex h-10 w-full cursor-pointer items-center gap-3 rounded-[10px] px-3 text-left font-semibold hover:bg-hover"
+                  onclick={report}><Icon name="flag" size={18} />Report</button
                 >
               {/if}
               {#if canDelete}

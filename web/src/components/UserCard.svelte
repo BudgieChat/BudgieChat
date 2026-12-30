@@ -20,8 +20,10 @@
 </script>
 
 <script lang="ts">
+  import { reporting } from '../lib/report.svelte'
   import { app } from '../lib/state.svelte'
   import Avatar from './Avatar.svelte'
+  import Icon from './Icon.svelte'
 
   const GAP = 8 // between the chip and the card
   const EDGE = 12 // the card keeps this far from the window's sides
@@ -113,5 +115,15 @@
       </p>
     {/if}
     {#if user.deactivated}<span class="mt-1 chip bg-hover text-ink-2">Deactivated</span>{/if}
+    {#if app.me?.privacy && user.id !== app.me.id && !user.bot && !user.deleted}
+      <button
+        class="btn mt-3"
+        onclick={() => {
+          const id = user.id
+          close()
+          reporting.current = { user_id: id }
+        }}><Icon name="flag" size={18} />Report</button
+      >
+    {/if}
   </div>
 {/if}

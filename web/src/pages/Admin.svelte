@@ -1,17 +1,27 @@
 <script lang="ts">
   import { ask } from '../lib/confirm.svelte'
   import Avatar from '../components/Avatar.svelte'
+  import DeleteAccount from '../components/DeleteAccount.svelte'
   import Icon from '../components/Icon.svelte'
   import Problem from '../components/Problem.svelte'
   import SaveButton from '../components/SaveButton.svelte'
   import SettingsHeader from '../components/SettingsHeader.svelte'
-  import { api, errorText, type Role, type Setting } from '../lib/api'
+  import { api, errorText, type Erasure, type Report, type Role, type Setting } from '../lib/api'
+  import { client } from '../lib/client.svelte'
   import { flash } from '../lib/flash.svelte'
+  import { REASONS } from '../lib/report.svelte'
   import { formatTime } from '@budgiechat/core'
-  import { app, channelTitle, loadMe } from '../lib/state.svelte'
+  import { app, channelTitle, loadMe, nameOf } from '../lib/state.svelte'
 
   // what failed shows in the section it belongs to
-  const errors = $state({ invite: '', people: '', pro: '', webhooks: '', settings: '' })
+  const errors = $state({
+    invite: '',
+    people: '',
+    reports: '',
+    pro: '',
+    webhooks: '',
+    settings: '',
+  })
   const settingsSaved = flash()
   const mailSaved = flash()
   const storeSaved = flash()
@@ -19,13 +29,14 @@
 
   // --- the row of sections: it stays on top and jumps ---
   const PARTS = [
-    { id: 'people', label: 'Invite and people' },
+    { id: 'people', label: 'People' },
+    { id: 'reports', label: 'Reports' },
     { id: 'pro', label: 'Budgie Pro' },
     { id: 'email', label: 'Email' },
     { id: 'push', label: 'Push' },
     { id: 'storage', label: 'File storage' },
     { id: 'webhooks', label: 'Webhooks' },
-    { id: 'settings', label: 'Workspace settings' },
+    { id: 'settings', label: 'Settings' },
   ]
   const partId = (id: string) => 'admin-' + id
   let part = $state(PARTS[0].id)
@@ -131,7 +142,7 @@
   // --- people ---
   const people = $derived(
     Object.values(app.users)
-      .filter((u) => !u.bot)
+      .filter((u) => !u.bot && !u.deleted)
       .sort((a, b) => a.display_name.localeCompare(b.display_name)),
   )
   // the person sets the new password with the link; nobody else ever knows it
@@ -172,6 +183,77 @@
     } catch (err) {
       errors.people = errorText(err)
     }
+  }
+
+  // --- deleted accounts: their messages and files go in the background ---
+  let deleting = $state('') // the person whose form is open
+  let erasures = $state<Erasure[]>([])
+  const loadErasures = () =>
+    client.api
+      .erasures()
+      .then((res) => (erasures = res.erasures))
+      .catch((err) => (errors.people = errorText(err)))
+  loadErasures()
+
+  // the numbers move only while one runs
+  $effect(() => {
+    if (erasures.every((e) => e.finished_at)) return
+    const t = setInterval(loadErasures, 3000)
+    return () => clearInterval(t)
+  })
+
+  async function retryErasure(id: string) {
+    errors.people = ''
+    try {
+      await client.api.retryErasure(id)
+    } catch (err) {
+      errors.people = errorText(err)
+    }
+    await loadErasures()
+  }
+
+  // --- reports ---
+  let reportState = $state<'open' | 'closed'>('open')
+  let reports = $state<Report[]>([])
+  const reasonText = Object.fromEntries(REASONS)
+
+  async function loadReports(state: 'open' | 'closed') {
+    reportState = state
+    errors.reports = ''
+    try {
+      const res = await client.api.reports(state)
+      if (reportState === state) reports = res.reports
+    } catch (err) {
+      errors.reports = errorText(err)
+    }
+  }
+  loadReports('open')
+
+  async function onReport(action: () => Promise<void>) {
+    errors.reports = ''
+    try {
+      await action()
+      await loadReports(reportState)
+    } catch (err) {
+      errors.reports = errorText(err)
+    }
+  }
+
+  async function deleteReported(r: Report) {
+    if (
+      await ask(
+        'Delete this message?',
+        'Everyone sees “This message was deleted.” in its place. You cannot undo this.',
+        'Delete',
+      )
+    )
+      await onReport(() => client.api.deleteReported(r.id))
+  }
+
+  function where(r: Report) {
+    if (!r.message_id) return 'About the person'
+    if (r.channel_kind === 'dm') return 'In a direct message'
+    return r.channel_name ? `In #${r.channel_name}` : 'In a channel'
   }
 
   // --- webhooks ---
@@ -585,8 +667,9 @@
                 </div>
                 {#if u.deactivated}
                   <span class="chip bg-error-bg text-error-text">Deactivated</span>
-                {:else}
-                  <div class="flex gap-2">
+                {/if}
+                <div class="flex flex-wrap gap-2">
+                  {#if !u.deactivated}
                     <button class="btn" onclick={() => resetLink(u.id)}>Reset link</button>
                     {#if u.id !== app.me?.id}
                       <button
@@ -596,9 +679,31 @@
                         Deactivate
                       </button>
                     {/if}
-                  </div>
-                {/if}
+                  {/if}
+                  {#if u.id !== app.me?.id}
+                    <button
+                      class="btn btn-danger"
+                      aria-expanded={deleting === u.id}
+                      onclick={() => (deleting = deleting === u.id ? '' : u.id)}
+                    >
+                      Delete
+                    </button>
+                  {/if}
+                </div>
               </div>
+              {#if deleting === u.id}
+                <div class="ml-12 rounded-[14px] bg-stage p-3.5 max-md:ml-0">
+                  <DeleteAccount
+                    user={u}
+                    oncancel={() => (deleting = '')}
+                    ondone={() => {
+                      deleting = ''
+                      loadErasures()
+                      loadReports(reportState) // the ones about them went too
+                    }}
+                  />
+                </div>
+              {/if}
               {#if reset?.id === u.id}
                 <div class="ml-12 flex flex-col gap-1.5 rounded-[14px] bg-stage p-3.5 max-md:ml-0">
                   <div class="flex flex-wrap gap-2">
@@ -631,6 +736,122 @@
             </li>
           {/each}
         </ul>
+        {#if erasures.length}
+          <h3 class="label pt-3.5">Deleted accounts</h3>
+          <ul class="flex flex-col">
+            {#each erasures as e (e.id)}
+              <li
+                class="flex flex-wrap items-center gap-3 border-b border-hover py-2.5 text-sm last:border-0"
+              >
+                <span class="min-w-0 flex-[1_1_220px]">
+                  No. {e.user_id}
+                  <span class="text-ink-2"
+                    >· {formatTime(e.created_at)}, by {e.by_self ? 'the person' : 'an admin'}</span
+                  >
+                </span>
+                {#if e.finished_at}
+                  <span class="chip bg-ok-bg text-ok-text">Deleted</span>
+                {:else if e.error}
+                  <span class="text-error-text"
+                    >{e.error === 'storage'
+                      ? 'The file storage does not answer.'
+                      : 'Something went wrong.'} Tries again by itself.</span
+                  >
+                  <button class="btn" onclick={() => retryErasure(e.id)}>Try now</button>
+                {:else}
+                  <span class="text-ink-2"
+                    >Deleting, {e.done.toLocaleString('en')} of {e.total.toLocaleString('en')} messages</span
+                  >
+                {/if}
+              </li>
+            {/each}
+          </ul>
+        {/if}
+      </section>
+
+      <section
+        id={partId('reports')}
+        class="flex scroll-mt-16 max-md:scroll-mt-[72px] flex-col gap-3.5 border-b border-line py-6"
+      >
+        <div class="flex flex-wrap items-center gap-3">
+          <h2 class="flex-1 text-lg font-bold">Reports</h2>
+          <button
+            class="btn"
+            onclick={() => loadReports(reportState === 'open' ? 'closed' : 'open')}
+            >{reportState === 'open' ? 'Show closed' : 'Show open'}</button
+          >
+        </div>
+        <ul class="flex flex-col">
+          {#each reports as r (r.id)}
+            {@const person = app.users[r.user_id]}
+            <li class="flex flex-col gap-2.5 border-b border-hover py-3.5 last:border-0">
+              <div class="flex flex-wrap items-center gap-3">
+                <Avatar userId={r.user_id} />
+                <div class="flex min-w-0 flex-[1_1_220px] flex-col">
+                  <span class="flex flex-wrap items-center gap-2 font-bold"
+                    >{nameOf(r.user_id)}
+                    <span class="chip bg-error-bg text-error-text">{reasonText[r.reason]}</span>
+                    {#if person?.deactivated}<span class="chip bg-hover text-ink-2"
+                        >Deactivated</span
+                      >{/if}</span
+                  >
+                  <span class="text-[13px] text-ink-2"
+                    >{where(r)} · {formatTime(r.created_at)}, reported by {r.reporter_id
+                      ? nameOf(r.reporter_id)
+                      : 'a deleted account'}{r.closed_by
+                      ? `, closed by ${nameOf(r.closed_by)}`
+                      : ''}</span
+                  >
+                </div>
+              </div>
+              {#if r.text || r.files}
+                <blockquote
+                  class="max-h-60 overflow-y-auto rounded-[14px] bg-stage p-3.5 text-sm [overflow-wrap:anywhere] whitespace-pre-wrap"
+                >
+                  {r.text}{#if r.files}<span class="block text-ink-2"
+                      >{r.files === 1 ? '1 file' : `${r.files} files`}</span
+                    >{/if}
+                </blockquote>
+              {/if}
+              {#if r.sealed}
+                <p class="text-xs text-meta">
+                  An encrypted message. This text came from the reporter's app; the server could not
+                  check it.
+                </p>
+              {/if}
+              {#if r.note}
+                <p class="text-sm [overflow-wrap:anywhere] whitespace-pre-wrap">Note: {r.note}</p>
+              {/if}
+              <div class="flex flex-wrap gap-2">
+                {#if r.message_deleted}
+                  <span class="chip bg-hover text-ink-2">Message deleted</span>
+                {:else if r.message_id}
+                  <button class="btn btn-danger" onclick={() => deleteReported(r)}
+                    >Delete message</button
+                  >
+                {/if}
+                {#if person && !person.deactivated}
+                  <button
+                    class="btn btn-danger"
+                    onclick={() => deactivate(person.id, person.display_name)}>Deactivate</button
+                  >
+                {/if}
+                {#if !r.closed_at}
+                  <button class="btn" onclick={() => onReport(() => client.api.closeReport(r.id))}
+                    >Close report</button
+                  >
+                {/if}
+              </div>
+            </li>
+          {:else}
+            <li class="text-sm text-ink-2">
+              {reportState === 'open'
+                ? 'No open reports.'
+                : 'No closed reports. They are deleted after 30 days.'}
+            </li>
+          {/each}
+        </ul>
+        {#if errors.reports}<Problem text={errors.reports} />{/if}
       </section>
 
       <section

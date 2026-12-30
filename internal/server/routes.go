@@ -68,13 +68,16 @@ func New(d Deps) http.Handler {
 	}
 	if d.Worker != nil {
 		d.Worker.Reminders = messages
+		d.Worker.Jobs = messages.Jobs()
 		d.Worker.DNDRule = lic.DNDRule
 		d.Worker.Publish = hub.Publish
 		d.Worker.Digest = deliver.Digest
 	}
+	users.Wake = messages.Wake
 	uploads := file.NewHandler(db, st, files)
 	writes := newWriteLimit(st)
 	reads := newReadLimit()
+	account, reports := newAccountLimit(), newReportLimit()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -103,7 +106,16 @@ func New(d Deps) http.Handler {
 	mux.Handle("POST /api/me/password", a.Require(users.ChangePassword))
 	mux.Handle("PUT /api/me/avatar", a.Require(writes.wrap(users.PutAvatar)))
 	mux.Handle("DELETE /api/me/avatar", a.Require(writes.wrap(users.DeleteAvatar)))
+	mux.Handle("POST /api/me/verify", a.Require(account.wrap(users.Verify)))
+	mux.Handle("DELETE /api/me", a.Require(account.wrap(users.DeleteMe)))
+	mux.Handle("POST /api/me/export", a.Require(account.wrap(users.StartExport)))
+	mux.Handle("GET /api/me/export", a.Require(users.ExportStatus))
+	mux.Handle("GET /api/me/export/file", a.Require(users.ExportFile))
 	mux.Handle("GET /api/users", a.Require(users.List))
+	mux.Handle("DELETE /api/users/{id}", a.RequireAdmin(account.wrap(users.DeleteUser)))
+	mux.Handle("POST /api/users/{id}/report", a.Require(reports.wrap(messages.ReportUser)))
+	mux.Handle("GET /api/admin/erasures", a.RequireAdmin(users.Erasures))
+	mux.Handle("POST /api/admin/erasures/{id}/retry", a.RequireAdmin(writes.wrap(users.RetryErasure)))
 	mux.Handle("POST /api/users/{id}/reset-link", a.RequireAdmin(users.CreateResetLink))
 	mux.Handle("POST /api/users/{id}/deactivate", a.RequireAdmin(users.Deactivate))
 
@@ -131,6 +143,10 @@ func New(d Deps) http.Handler {
 	mux.Handle("GET /api/files/{id}", a.Require(uploads.Download))
 	mux.Handle("PATCH /api/messages/{id}", a.Require(writes.wrap(messages.Edit)))
 	mux.Handle("DELETE /api/messages/{id}", a.Require(writes.wrap(messages.Delete)))
+	mux.Handle("POST /api/messages/{id}/report", a.Require(reports.wrap(messages.ReportMessage)))
+	mux.Handle("GET /api/admin/reports", a.RequireAdmin(messages.Reports))
+	mux.Handle("POST /api/admin/reports/{id}/close", a.RequireAdmin(writes.wrap(messages.CloseReport)))
+	mux.Handle("DELETE /api/admin/reports/{id}/message", a.RequireAdmin(writes.wrap(messages.DeleteReported)))
 	mux.Handle("PUT /api/messages/{id}/reactions/{emoji}", a.Require(writes.wrap(messages.React)))
 	mux.Handle("DELETE /api/messages/{id}/reactions/{emoji}", a.Require(writes.wrap(messages.Unreact)))
 	mux.Handle("PUT /api/messages/{id}/pin", a.Require(writes.wrap(messages.Pin)))

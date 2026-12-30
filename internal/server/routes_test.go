@@ -495,7 +495,7 @@ func TestAPIErrorsAreJSON(t *testing.T) {
 	}{
 		{"GET", "/api/nope", "", 404, "not_found", ""},
 		{"POST", "/api/nope", "", 404, "not_found", ""},
-		{"POST", "/api/me", "", 405, "method_not_allowed", "GET, PATCH"},
+		{"POST", "/api/me", "", 405, "method_not_allowed", "GET, PATCH, DELETE"},
 		{"GET", "/api/logout", "", 405, "method_not_allowed", "POST"},
 		{"POST", "/api/login", "cross-site", 403, "cross_origin", ""},
 	} {

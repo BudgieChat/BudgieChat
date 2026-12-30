@@ -34,6 +34,12 @@ func (h *Handler) proven(w http.ResponseWriter, r *http.Request, authKey []byte)
 	if err == nil {
 		l, err = h.st.Users().Login(ctx, u.Email)
 	}
+	if err == nil && l.ID != u.ID {
+		err = errors.New("the email is another user's too") // another workspace: not this one's password
+	}
+	if errors.Is(err, store.ErrNotFound) {
+		err = httpx.ErrSessionEnded // the account was deleted while the body came
+	}
 	if err != nil {
 		httpx.Internal(w, r, err)
 		return User{}, model.Login{}, false

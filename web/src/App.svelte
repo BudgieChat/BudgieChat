@@ -6,6 +6,7 @@
   import ConfirmDialog from './components/ConfirmDialog.svelte'
   import Logo from './components/Logo.svelte'
   import Problem from './components/Problem.svelte'
+  import ReportDialog from './components/ReportDialog.svelte'
   import Sidebar from './components/Sidebar.svelte'
   import UserCard from './components/UserCard.svelte'
   import UnlockKeys from './components/UnlockKeys.svelte'
@@ -111,6 +112,7 @@
 {/snippet}
 
 <ConfirmDialog />
+<ReportDialog />
 <UserCard />
 
 {#if status === 'loading'}

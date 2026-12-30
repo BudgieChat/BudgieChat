@@ -221,6 +221,7 @@ export class State {
       avatar_url: u.avatar_url,
       key: u.key,
       ...(u.bot && { bot: u.bot }),
+      ...(u.deleted && { deleted: u.deleted }),
     }
 
     this.store.set({

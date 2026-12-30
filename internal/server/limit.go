@@ -43,6 +43,19 @@ func newReadLimit() *writeLimit {
 	return &writeLimit{limits: limits, now: time.Now, users: map[int64]*writeBucket{}}
 }
 
+// newAccountLimit is the bucket for what asks for the password again: deleting
+// an account and exporting its data. Each one counts a user's messages first.
+func newAccountLimit() *writeLimit {
+	limits := func(int64) (int, int) { return 20, 10 }
+	return &writeLimit{limits: limits, now: time.Now, users: map[int64]*writeBucket{}}
+}
+
+// newReportLimit is the bucket for reports; each one messages every admin.
+func newReportLimit() *writeLimit {
+	limits := func(int64) (int, int) { return 10, 1 }
+	return &writeLimit{limits: limits, now: time.Now, users: map[int64]*writeBucket{}}
+}
+
 // newHookLimit is the bucket of each webhook, keyed by its id: webhook.per_s at
 // once and a second after that.
 // ponytail: buckets of deleted webhooks stay until restart; evict idle ones if many come and go

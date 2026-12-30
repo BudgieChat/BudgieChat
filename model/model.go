@@ -21,7 +21,8 @@ type User struct {
 	Role        string  `json:"role"`
 	DND         *DND    `json:"dnd"` // null: off
 	Deactivated bool    `json:"deactivated"`
-	AvatarURL   *string `json:"avatar_url"` // null: draw the initials. The url has the file id, so it never changes.
+	Deleted     bool    `json:"deleted,omitempty"` // the account is gone; the row only names old mentions
+	AvatarURL   *string `json:"avatar_url"`        // null: draw the initials. The url has the file id, so it never changes.
 	// Key is the current key pair, {"kid","box","sign"}; null for someone who never set a password since the upgrade
 	Key json.RawMessage `json:"key"`
 	Bot bool            `json:"bot,omitempty"` // budgie, which posts reminders
@@ -335,4 +336,100 @@ func (t Token) Valid() bool {
 		}
 	}
 	return true
+}
+
+// Erasure is the deletion of an account's messages and files, running or done.
+type Erasure struct {
+	ID         int64      `json:"id,string"`
+	WS         int64      `json:"-"`
+	UserID     int64      `json:"user_id,string"`
+	BySelf     bool       `json:"by_self"` // else an admin did it
+	Total      int        `json:"total"`   // messages
+	Done       int        `json:"done"`
+	Error      *string    `json:"error"` // storage or internal: why the last try stopped, null while it runs
+	Attempts   int        `json:"-"`
+	NextAt     time.Time  `json:"next_at"` // when it tries again after an error
+	CreatedAt  time.Time  `json:"created_at"`
+	FinishedAt *time.Time `json:"finished_at"`
+}
+
+// Footprint is what deleting an account would delete.
+type Footprint struct {
+	Messages int   `json:"messages"`
+	Files    int   `json:"files"`
+	Bytes    int64 `json:"bytes"`
+	Webhooks int   `json:"webhooks"` // they made these; the URLs keep working
+}
+
+// MessageRef is a message to delete.
+type MessageRef struct {
+	ID, ChannelID int64
+	ParentID      *int64
+	ClientID      []byte
+}
+
+// OwnMessage is a message in the export of its writer.
+type OwnMessage struct {
+	ID        int64           `json:"id,string"`
+	ChannelID int64           `json:"channel_id,string"`
+	Channel   string          `json:"channel"`
+	ThreadID  *int64          `json:"thread_id,string"`
+	CreatedAt time.Time       `json:"created_at"`
+	EditedAt  *time.Time      `json:"edited_at"`
+	Body      string          `json:"body"`
+	E2E       json.RawMessage `json:"e2e,omitempty"` // an encrypted message, as the server has it
+}
+
+// OwnFile is an uploaded file in the export of its uploader.
+type OwnFile struct {
+	StoredFile
+	MessageID *int64
+	Name      string
+	CreatedAt time.Time
+}
+
+// OwnReaction is a reaction in the export of who gave it.
+type OwnReaction struct {
+	MessageID int64     `json:"message_id,string"`
+	Emoji     string    `json:"emoji"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// OwnSession is a logged in device in the export of its user.
+type OwnSession struct {
+	Platform   string    `json:"platform"`
+	DeviceName string    `json:"device_name"`
+	CreatedAt  time.Time `json:"created_at"`
+	LastSeenAt time.Time `json:"last_seen_at"`
+}
+
+// Export is a user's data copy.
+type Export struct {
+	UserID, WS  int64
+	State       string // preparing, ready or failed
+	File        string
+	Size        int64
+	Attempts    int
+	RequestedAt time.Time
+	ExpiresAt   *time.Time
+}
+
+// Report is what a member told the admins about a message or a person.
+type Report struct {
+	ID          int64      `json:"id,string"`
+	WS          int64      `json:"-"`
+	UserID      int64      `json:"user_id,string"`     // who it is about
+	ReporterID  *int64     `json:"reporter_id,string"` // null when their account is deleted
+	MessageID   *int64     `json:"message_id,string"`  // null for a report about the person
+	Reason      string     `json:"reason"`
+	Note        string     `json:"note"`
+	Text        string     `json:"text"`   // the message when it was reported
+	Sealed      bool       `json:"sealed"` // the message is encrypted: the server cannot check text
+	Files       int        `json:"files"`
+	CreatedAt   time.Time  `json:"created_at"`
+	ClosedAt    *time.Time `json:"closed_at"`
+	ClosedBy    *int64     `json:"closed_by,string"`
+	ChannelKind *string    `json:"channel_kind"`
+	ChannelName *string    `json:"channel_name"`    // null for a dm
+	Deleted     bool       `json:"message_deleted"` // the message is gone from the channel
 }

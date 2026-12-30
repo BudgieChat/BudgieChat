@@ -1,6 +1,8 @@
 <script lang="ts">
   import Avatar from '../components/Avatar.svelte'
+  import DeleteAccount from '../components/DeleteAccount.svelte'
   import DndSettings from '../components/DndSettings.svelte'
+  import ExportData from '../components/ExportData.svelte'
   import Icon from '../components/Icon.svelte'
   import NewPassword from '../components/NewPassword.svelte'
   import Problem from '../components/Problem.svelte'
@@ -382,11 +384,23 @@
       {/if}
     </section>
 
+    {#if me.privacy}<ExportData />{/if}
+
     <section class="flex flex-col gap-3 pt-6">
       <h2 class="text-lg font-bold">Session</h2>
       <div>
         <button class="btn" onclick={logout}><Icon name="logout" size={18} />Log out</button>
       </div>
     </section>
+
+    {#if me.privacy}
+      <section class="mt-6 flex flex-col gap-3.5 border-t border-line pt-6">
+        <h2 class="text-lg font-bold">Delete account</h2>
+        <p class="text-sm text-ink-2">
+          Deletes your account and every message and file you sent here, for everyone.
+        </p>
+        <DeleteAccount ondone={() => location.assign('/login?deleted')} />
+      </section>
+    {/if}
   </div>
 </div>

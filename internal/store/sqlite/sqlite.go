@@ -40,7 +40,7 @@ type Store struct {
 }
 
 // idTables are the tables whose ids come from ids.
-var idTables = []string{"workspaces", "users", "sessions", "invites", "channels", "messages", "files", "user_keys", "reminders", "webhooks"}
+var idTables = []string{"workspaces", "users", "sessions", "invites", "channels", "messages", "files", "user_keys", "reminders", "webhooks", "erasures", "reports"}
 
 var _ store.Store = (*Store)(nil)
 
@@ -200,6 +200,8 @@ func (s *Store) Files() store.FileStore           { return files{s} }
 func (s *Store) Notify() store.NotifyStore        { return notify{s} }
 func (s *Store) Keys() store.KeyStore             { return keys{s} }
 func (s *Store) Reminders() store.ReminderStore   { return reminders{s} }
+func (s *Store) Privacy() store.PrivacyStore      { return privacy{s} }
+func (s *Store) Reports() store.ReportStore       { return reports{s} }
 func (s *Store) SQL() store.Querier               { return rawSQL{s} }
 
 // rawSQL writes through the writer and reads through a reader, like the store.

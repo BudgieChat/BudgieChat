@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net/http"
+	"os"
 	"time"
 
 	"github.com/budgiechat/budgiechat/internal/settings"
@@ -75,15 +77,24 @@ var removeTimeout = 30 * time.Second // tests shorten it
 func (s Stores) Remove(ctx context.Context, files ...model.StoredFile) {
 	ctx = context.WithoutCancel(ctx)
 	for _, f := range files {
-		s.Disk.removeTmp(f.ID)
-		st, err := s.For(f.WS, f.Storage)
-		if err == nil && f.Key != "" {
-			ctx, cancel := context.WithTimeout(ctx, removeTimeout)
-			err = st.Delete(ctx, f.Key)
-			cancel()
-		}
-		if err != nil {
+		if err := s.Delete(ctx, f); err != nil {
 			slog.Warn("file not removed", "id", f.ID, "storage", f.Storage, "err", err)
 		}
 	}
+}
+
+// Delete removes the bytes of one freed file, wherever they are: its storage,
+// tmp, or lost/ when a sweep was there first.
+func (s Stores) Delete(ctx context.Context, f model.StoredFile) error {
+	s.Disk.removeTmp(f.ID)
+	if err := os.Remove(s.Disk.lost(f.WS, f.ID)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	st, err := s.For(f.WS, f.Storage)
+	if err != nil || f.Key == "" {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, removeTimeout)
+	defer cancel()
+	return st.Delete(ctx, f.Key)
 }

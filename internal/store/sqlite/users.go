@@ -47,17 +47,17 @@ func (s workspaces) IDs(ctx context.Context) ([]int64, error) {
 
 type users struct{ *Store }
 
-const userCols = `id, workspace_id, email, display_name, role, dnd_since, dnd_until, dnd_mode, deactivated_at IS NOT NULL,
+const userCols = `id, workspace_id, CASE WHEN deleted_at IS NULL THEN email ELSE '' END, display_name, role, dnd_since, dnd_until, dnd_mode, deactivated_at IS NOT NULL,
 	CASE WHEN avatar_file_id IS NULL THEN NULL ELSE '/api/files/' || avatar_file_id END,
 	(SELECT json_object('box', k.box, 'sign', k.sign) FROM user_keys k
-		WHERE k.user_id = users.id ORDER BY k.id DESC LIMIT 1), bot, nick, title`
+		WHERE k.user_id = users.id ORDER BY k.id DESC LIMIT 1), bot, nick, title, deleted_at IS NOT NULL`
 
 func scanUser(r *sql.Rows) (model.User, error) {
 	var u model.User
 	var key *string
 	var since, until *time.Time
 	var mode string
-	err := r.Scan(&u.ID, &u.WorkspaceID, &u.Email, &u.DisplayName, &u.Role, &since, &until, &mode, &u.Deactivated, &u.AvatarURL, &key, &u.Bot, &u.Nick, &u.Title)
+	err := r.Scan(&u.ID, &u.WorkspaceID, &u.Email, &u.DisplayName, &u.Role, &since, &until, &mode, &u.Deactivated, &u.AvatarURL, &key, &u.Bot, &u.Nick, &u.Title, &u.Deleted)
 	u.DND = model.NewDND(since, until, mode)
 	if key != nil {
 		var k struct{ Box, Sign string }

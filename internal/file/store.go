@@ -6,6 +6,7 @@ import (
 	"errors"
 	"slices"
 
+	"github.com/budgiechat/budgiechat/internal/httpx"
 	"github.com/budgiechat/budgiechat/model"
 	"github.com/budgiechat/budgiechat/store"
 )
@@ -29,6 +30,9 @@ func reserve(ctx context.Context, st store.Store, stores Stores, ws, user int64,
 	}
 	f, err := st.Files().Reserve(ctx, ws, user, kind, name, mime, size, quota, where,
 		func(id int64) string { return to.NewKey(ws, id) })
+	if errors.Is(err, store.ErrNotFound) {
+		err = httpx.ErrSessionEnded // the account was deleted while the request ran
+	}
 	return f, to, err
 }
 

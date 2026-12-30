@@ -33,9 +33,9 @@ func (d Disk) lost(ws, id int64) string {
 	return filepath.Join(d.Dir, "lost", strconv.FormatInt(ws, 10), strconv.FormatInt(id, 10))
 }
 
-// room says if n more bytes leave enough free space for the database and the
+// Room says if n more bytes leave enough free space for the database and the
 // admin's cleanup: 1 GB, or 5% on a disk smaller than 20 GB.
-func (d Disk) room(n int64) bool {
+func (d Disk) Room(n int64) bool {
 	free, total, ok := d.space()
 	return !ok || free-n >= keepFree(total)
 }
@@ -171,14 +171,14 @@ func rename(from, to string) error {
 	return os.Rename(from, to)
 }
 
-// size is the total of the stored files, tmp and lost left out.
+// size is the total of the stored files; tmp, lost and exports are left out.
 func (d Disk) size() (int64, error) {
 	var total int64
 	err := filepath.WalkDir(d.Dir, func(p string, e fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if e.IsDir() && (p == filepath.Join(d.Dir, "tmp") || p == filepath.Join(d.Dir, "lost")) {
+		if e.IsDir() && (p == filepath.Join(d.Dir, "tmp") || p == filepath.Join(d.Dir, "lost") || p == filepath.Join(d.Dir, "exports")) {
 			return filepath.SkipDir
 		}
 		if e.Type().IsRegular() {

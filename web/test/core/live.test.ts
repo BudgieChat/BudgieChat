@@ -497,3 +497,43 @@ it.runIf(hasGo)(
   },
   15000,
 )
+
+it.runIf(hasGo)(
+  'reports a message and deletes the account',
+  async () => {
+    const { ada, bob } = await pair()
+    const bobId = bob.get().me!.id
+    const general = Object.values(bob.get().channels).find((c) => c.name === 'general')!
+
+    bob.state.send(general.id, null, 'rude words')
+    const m = (await until(() =>
+      ada.get().pages[general.id].list.find((x) => x.body === 'rude words'),
+    )) as { id: string }
+
+    expect(await ada.api.reportMessage(m.id, { reason: 'spam', note: '' })).toEqual({
+      created: true,
+    })
+    expect((await admin.api.reports()).reports[0]).toMatchObject({
+      message_id: m.id,
+      text: 'rude words',
+      closed_by: null,
+    })
+
+    // the password is asked again, and a wrong one deletes nothing
+    const wrong = await bob.auth.authKey(bob.get().me!.email, 'not it')
+
+    await expect(bob.deleteAccount(wrong.authKey)).rejects.toMatchObject({ code: 'wrong_password' })
+    expect(bob.get().online).toBe(true)
+    const right = await bob.auth.authKey(bob.get().me!.email, 'Battery-staple-2')
+
+    expect(await bob.api.verify(right.authKey)).toMatchObject({ messages: 1, only_admin: false })
+    await bob.deleteAccount(right.authKey)
+    expect(bob.api.token).toBeNull()
+    await until(() => ada.get().users[bobId].deleted)
+    await until(async () =>
+      (await admin.api.erasures()).erasures.some((e) => e.user_id === bobId && e.finished_at),
+    )
+    await until(() => ada.get().pages[general.id].list.find((x) => x.id === m.id)?.deleted)
+  },
+  30000,
+)

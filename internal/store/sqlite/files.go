@@ -19,6 +19,13 @@ func (s files) Reserve(ctx context.Context, ws, userID int64, kind, name, mime s
 	storage string, newKey func(int64) string) (model.StoredFile, error) {
 	f := model.StoredFile{WS: ws, Storage: storage, Size: size}
 	err := s.atomic(ctx, func(s *Store) error {
+		var live bool
+		if err := s.wr().QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM users WHERE id = ? AND deleted_at IS NULL)", userID).Scan(&live); err != nil {
+			return err
+		}
+		if !live {
+			return store.ErrNotFound
+		}
 		ok, err := changed(s.wr().ExecContext(ctx, `UPDATE workspaces SET storage_used = storage_used + ?2
 			WHERE id = ?1 AND (?3 = 0 OR storage_used + ?2 <= ?3)`, ws, size, quota))
 		if err != nil {
@@ -83,6 +90,10 @@ func (s files) FreeForMessage(ctx context.Context, messageID int64) ([]model.Sto
 func (s files) FreeStale(ctx context.Context, uploadingBefore, unattachedBefore time.Time) ([]model.StoredFile, error) {
 	return s.free(ctx, `(state = 'uploading' AND created_at < ?)
 		OR (kind = 'attachment' AND message_id IS NULL AND created_at < ?)`, uploadingBefore, unattachedBefore)
+}
+
+func (s files) FreeForUser(ctx context.Context, ws, userID int64, limit int) ([]model.StoredFile, error) {
+	return s.free(ctx, "id IN (SELECT id FROM files WHERE workspace_id = ? AND uploader_id = ? LIMIT ?)", ws, userID, limit)
 }
 
 // free deletes rows and gives their bytes back to their workspaces.

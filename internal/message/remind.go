@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/budgiechat/budgiechat/internal/auth"
-	"github.com/budgiechat/budgiechat/internal/channel"
 	"github.com/budgiechat/budgiechat/internal/httpx"
 	"github.com/budgiechat/budgiechat/internal/settings"
 	"github.com/budgiechat/budgiechat/model"
@@ -156,19 +155,9 @@ func (h *Handler) fire(ctx context.Context, r model.DueReminder, now time.Time) 
 	if err != nil {
 		return err
 	}
-	bot, err := h.st.Users().Bot(ctx, r.WS)
+	bot, dm, err := h.botDM(ctx, r.WS, r.UserID)
 	if err != nil {
 		return err
-	}
-	key, ids, _ := channel.DMKey(bot.ID, []int64{r.UserID}, 2)
-	dm, created, err := h.st.Channels().OpenDM(ctx, r.WS, key, bot.ID, ids)
-	if err != nil {
-		return err
-	}
-	if created {
-		// a client that was open before the bot existed does not know it
-		h.hub.ToUsers([]int64{r.UserID}, map[string]any{"type": "user.updated", "user": bot})
-		h.hub.ToUsers([]int64{r.UserID}, map[string]any{"type": "channel.updated", "channel_id": fmt.Sprint(dm)})
 	}
 	// in the same transaction as the post: still pending, the user still active,
 	// and the text still true. Otherwise nothing is posted and the next tick looks again.
@@ -191,7 +180,7 @@ func (h *Handler) fire(ctx context.Context, r model.DueReminder, now time.Time) 
 		}
 		return nil
 	}
-	s := auth.Session{UserID: bot.ID, WorkspaceID: r.WS, Role: "member"}
+	s := auth.Session{UserID: bot, WorkspaceID: r.WS, Role: "member"}
 	_, rev, _, err := h.sendRef(ctx, s, dm, 0, reminderClientID(r.ID), body, nil, nil, false, ref, guard)
 	if errors.Is(err, errStale) {
 		return nil

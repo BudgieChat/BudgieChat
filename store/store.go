@@ -16,6 +16,8 @@ var (
 	ErrNotFound = errors.New("not found")
 	ErrConflict = errors.New("already exists") // a unique key is taken
 	ErrQuota    = errors.New("quota exceeded")
+	// ErrLastAdmin: without this account nobody could run the workspace
+	ErrLastAdmin = errors.New("the only admin")
 )
 
 // Querier runs SQL of the store's own dialect.
@@ -45,6 +47,8 @@ type Store interface {
 	Notify() NotifyStore
 	Keys() KeyStore
 	Reminders() ReminderStore
+	Privacy() PrivacyStore
+	Reports() ReportStore
 
 	// SQL is for the Pro module's own pro_ tables, which the store does not know;
 	// it reads the other tables, never writes them. Write inside Tx: outside, a
@@ -109,8 +113,8 @@ type UserStore interface {
 	Bot(ctx context.Context, ws int64) (model.User, error)
 }
 
-// KeyStore keeps users' key pairs. Rows are never deleted: devices keep old
-// keys to read old messages.
+// KeyStore keeps users' key pairs. Rows stay as long as the account: devices
+// keep old keys to read old messages.
 type KeyStore interface {
 	// Add stores a new key pair of the user with both of its locks. The older
 	// keys lose theirs: nothing should open them from the server any more.
@@ -280,7 +284,8 @@ type MessageStore interface {
 type FileStore interface {
 	// Reserve takes size bytes of the workspace quota (0 is no quota) and opens
 	// an uploading row that already says where its bytes will be: storage, and
-	// the key newKey makes from the id. ErrQuota when it does not fit.
+	// the key newKey makes from the id. ErrQuota when it does not fit,
+	// ErrNotFound when the user's account is deleted.
 	Reserve(ctx context.Context, ws, userID int64, kind, name, mime string, size, quota int64,
 		storage string, newKey func(id int64) string) (model.StoredFile, error)
 	// Ready marks an upload done with its real size and gives the rest of the
@@ -295,6 +300,8 @@ type FileStore interface {
 	Free(ctx context.Context, id int64) ([]model.StoredFile, error)
 	FreeForMessage(ctx context.Context, messageID int64) ([]model.StoredFile, error)
 	FreeStale(ctx context.Context, uploadingBefore, unattachedBefore time.Time) ([]model.StoredFile, error)
+	// FreeForUser frees at most limit uploads of the user, avatars and unfinished ones too.
+	FreeForUser(ctx context.Context, ws, userID int64, limit int) ([]model.StoredFile, error)
 	// Reconcile sets storage_used to the real sum and returns the bytes of ready files on disk.
 	Reconcile(ctx context.Context) (int64, error)
 	// Known returns the ids of ids that have a row on disk, in any state.
@@ -357,4 +364,75 @@ type NotifyStore interface {
 	// DropCallPending drops the jobs of a channel that are not pushed yet and wait
 	// on a call's started line: the call is over.
 	DropCallPending(ctx context.Context, channelID int64) error
+}
+
+// PrivacyStore deletes accounts and reads one person's data for their export.
+// Every query names the workspace or a user id of it.
+type PrivacyStore interface {
+	// Footprint counts what CloseAccount and the job after it would delete.
+	Footprint(ctx context.Context, ws, userID int64) (model.Footprint, error)
+	// CloseAccount empties the user row, ends the sessions and opens the job that
+	// deletes the rest. The email and nick are free again and no invite brings the
+	// account back. A second call returns the job of the first one, created false.
+	// ErrNotFound for the bot and other workspaces; ErrLastAdmin when no other
+	// active admin is left. Run it in a transaction with the checks before it.
+	CloseAccount(ctx context.Context, ws, userID int64, bySelf bool, total int, now time.Time) (e model.Erasure, created bool, err error)
+	Erasures(ctx context.Context, ws int64) ([]model.Erasure, error)
+	// DueErasures is the unfinished jobs whose time came, oldest first.
+	DueErasures(ctx context.Context, now time.Time) ([]model.Erasure, error)
+	// RetryErasure makes an unfinished job due now.
+	RetryErasure(ctx context.Context, ws, id int64, now time.Time) error
+	ErasureProgress(ctx context.Context, id int64, messages int) error
+	ErasureFailed(ctx context.Context, id int64, code string, next time.Time) error
+	ErasureFinished(ctx context.Context, id int64, now time.Time) error
+	// UserMessages pages the user's live messages by client id, after nil from the start. Call lines are not in it.
+	UserMessages(ctx context.Context, ws, userID int64, after []byte, limit int) ([]model.MessageRef, error)
+	// BotMessages is live messages of the user's dm with the bot, which only they could read.
+	BotMessages(ctx context.Context, ws, userID int64, limit int) ([]model.MessageRef, error)
+	// UserReacted pages the messages the user reacted to, by message id.
+	UserReacted(ctx context.Context, ws, userID, after int64, limit int) ([]model.MessageRef, error)
+	DropReactions(ctx context.Context, userID, messageID int64) error
+	// DropTraces deletes the user's mentions, thread follows and channel
+	// memberships and returns the channels they left. Dm memberships stay: the
+	// others still need to know whose dm it was.
+	DropTraces(ctx context.Context, userID int64) ([]int64, error)
+	// QueueFiles remembers freed files until FileGone says their bytes are gone too.
+	QueueFiles(ctx context.Context, erasureID int64, files []model.StoredFile) error
+	QueuedFiles(ctx context.Context, erasureID int64, limit int) ([]model.StoredFile, error)
+	FileGone(ctx context.Context, fileID int64) error
+
+	// Export is ErrNotFound when the user has none.
+	Export(ctx context.Context, userID int64) (model.Export, error)
+	StartExport(ctx context.Context, ws, userID int64, file string, now time.Time) error
+	DueExports(ctx context.Context, now time.Time) ([]model.Export, error)
+	// ExportReady, ExportLater and ExportFailed are ErrNotFound when file is not
+	// the export being made any more, as after the account was deleted.
+	ExportReady(ctx context.Context, userID int64, file string, size int64, expires time.Time) error
+	ExportLater(ctx context.Context, userID int64, file string, next time.Time) error
+	ExportFailed(ctx context.Context, userID int64, file string, expires time.Time) error
+	// DropExports deletes expired exports and returns the files of those that stay.
+	DropExports(ctx context.Context, now time.Time) (keep []string, err error)
+	// OwnMessages calls f for each live message of the user in channels they can still read, oldest first.
+	OwnMessages(ctx context.Context, ws, userID int64, f func(model.OwnMessage) error) error
+	// OwnFiles is the ready uploads of the user in those channels, unsent ones and the avatar.
+	OwnFiles(ctx context.Context, ws, userID int64) ([]model.OwnFile, error)
+	OwnReactions(ctx context.Context, ws, userID int64) ([]model.OwnReaction, error)
+	OwnSessions(ctx context.Context, userID int64) ([]model.OwnSession, error)
+	UserCreated(ctx context.Context, userID int64) (time.Time, error)
+}
+
+// ReportStore keeps reports. The admin methods never show or change a report
+// about the admin who asks.
+type ReportStore interface {
+	// Create returns false when the reporter already reported this message, or
+	// has an open report about this person.
+	Create(ctx context.Context, r model.Report) (id int64, created bool, err error)
+	// List is the open ones, or the closed ones, newest first.
+	List(ctx context.Context, ws, admin int64, closed bool) ([]model.Report, error)
+	Get(ctx context.Context, ws, admin, id int64) (model.Report, error)
+	Close(ctx context.Context, ws, admin, id int64, now time.Time) error
+	// Admins is the active admins of the workspace but except.
+	Admins(ctx context.Context, ws, except int64) ([]int64, error)
+	// DropClosed deletes reports closed before then.
+	DropClosed(ctx context.Context, before time.Time) error
 }

@@ -53,7 +53,7 @@ func (h *Handler) Upload(w http.ResponseWriter, r *http.Request) {
 	}
 	// the quota alone does not do: on a small disk it can be bigger than the
 	// disk, and every upload lands in its tmp folder first
-	if !h.Files.Disk.room(r.ContentLength) {
+	if !h.Files.Disk.Room(r.ContentLength) {
 		httpx.Error(w, http.StatusInsufficientStorage, "disk_full", "the server disk has no room for this file")
 		return
 	}
@@ -102,7 +102,7 @@ func tooLarge(w http.ResponseWriter) {
 func (h *Handler) store(w http.ResponseWriter, r *http.Request, s auth.Session, name, typ string, body io.Reader, maxFile, quota int64) {
 	ctx := r.Context()
 	reserved := r.ContentLength
-	f, to, err := reserve(ctx, h.st, h.Files, s.WorkspaceID, s.UserID, "attachment", cleanName(name), cleanMime(typ), reserved, quota)
+	f, to, err := reserve(ctx, h.st, h.Files, s.WorkspaceID, s.UserID, "attachment", CleanName(name), cleanMime(typ), reserved, quota)
 	if errors.Is(err, ErrQuota) {
 		httpx.Error(w, http.StatusRequestEntityTooLarge, "quota_exceeded", "the workspace has no room for this file")
 		return
@@ -122,7 +122,7 @@ func (h *Handler) store(w http.ResponseWriter, r *http.Request, s auth.Session, 
 		err = confirm(ctx, h.st, to, h.Files.Disk.tmp(f.ID), f, reserved, n)
 		if err == nil {
 			h.Files.Disk.removeTmp(f.ID) // s3 read it; on disk it moved
-			httpx.JSON(w, http.StatusCreated, Info{ID: f.ID, Name: cleanName(name), Mime: cleanMime(typ), Size: n})
+			httpx.JSON(w, http.StatusCreated, Info{ID: f.ID, Name: CleanName(name), Mime: cleanMime(typ), Size: n})
 			return
 		}
 	}
@@ -166,8 +166,8 @@ type Info struct {
 	Size int64  `json:"size"`
 }
 
-// cleanName drops what cannot be seen, so a name shows what the file is.
-func cleanName(name string) string {
+// CleanName drops what cannot be seen, so a name shows what the file is.
+func CleanName(name string) string {
 	if !utf8.ValidString(name) {
 		return "file"
 	}

@@ -68,7 +68,7 @@ func TestRoom(t *testing.T) {
 	if !ok || free <= 0 || total < free {
 		t.Fatalf("space: %d %d %v", free, total, ok)
 	}
-	if !d.room(0) || d.room(free) {
-		t.Fatalf("room: %v %v", d.room(0), d.room(free))
+	if !d.Room(0) || d.Room(free) {
+		t.Fatalf("room: %v %v", d.Room(0), d.Room(free))
 	}
 }

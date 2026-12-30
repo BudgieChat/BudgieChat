@@ -114,7 +114,9 @@
         {user.title}
       </p>
     {/if}
-    {#if user.deactivated}<span class="mt-1 chip bg-hover text-ink-2">Deactivated</span>{/if}
+    {#if user.deactivated && !user.deleted}<span class="mt-1 chip bg-hover text-ink-2"
+        >Deactivated</span
+      >{/if}
     {#if app.me?.privacy && user.id !== app.me.id && !user.bot && !user.deleted}
       <button
         class="btn mt-3"

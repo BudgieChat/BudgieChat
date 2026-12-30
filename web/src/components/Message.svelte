@@ -319,7 +319,9 @@
           <span class="max-w-full truncate text-sm font-bold"
             >{user?.display_name ?? 'Unknown'}</span
           >
-          {#if user?.deactivated}<span class="text-xs text-meta">(deactivated)</span>{/if}
+          {#if user?.deactivated && !user.deleted}<span class="text-xs text-meta"
+              >(deactivated)</span
+            >{/if}
           <time class="text-xs text-meta" datetime={m.created_at} title={formatTime(m.created_at)}
             >{short ? clock(m.created_at) : formatTime(m.created_at)}</time
           >

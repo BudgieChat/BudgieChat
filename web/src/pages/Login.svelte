@@ -19,6 +19,8 @@
   let password = $state('')
   let error = $state('')
   let busy = $state(false)
+  // a deleted account lands here
+  const deleted = location.search === '?deleted'
 
   async function submit(e: SubmitEvent) {
     e.preventDefault()
@@ -37,6 +39,10 @@
 
 <AuthLayout title="Log in">
   <form class="flex flex-col gap-[18px]" onsubmit={submit}>
+    {#if deleted}<Problem
+        text="Your account is closed. The server deletes your messages and files now; you can close this page."
+        done
+      />{/if}
     <div class="flex flex-col gap-1.5">
       <label for="email" class="text-[13px] font-semibold">Email</label>
       <input

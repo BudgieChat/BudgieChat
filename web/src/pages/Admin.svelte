@@ -1,11 +1,12 @@
 <script lang="ts">
   import { ask } from '../lib/confirm.svelte'
   import Avatar from '../components/Avatar.svelte'
+  import DeleteAccount from '../components/DeleteAccount.svelte'
   import Icon from '../components/Icon.svelte'
   import Problem from '../components/Problem.svelte'
   import SaveButton from '../components/SaveButton.svelte'
   import SettingsHeader from '../components/SettingsHeader.svelte'
-  import { api, errorText, type Report, type Role, type Setting } from '../lib/api'
+  import { api, errorText, type Erasure, type Report, type Role, type Setting } from '../lib/api'
   import { client } from '../lib/client.svelte'
   import { flash } from '../lib/flash.svelte'
   import { REASONS } from '../lib/report.svelte'
@@ -141,7 +142,7 @@
   // --- people ---
   const people = $derived(
     Object.values(app.users)
-      .filter((u) => !u.bot)
+      .filter((u) => !u.bot && !u.deleted)
       .sort((a, b) => a.display_name.localeCompare(b.display_name)),
   )
   // the person sets the new password with the link; nobody else ever knows it
@@ -182,6 +183,33 @@
     } catch (err) {
       errors.people = errorText(err)
     }
+  }
+
+  // --- deleted accounts: their messages and files go in the background ---
+  let deleting = $state('') // the person whose form is open
+  let erasures = $state<Erasure[]>([])
+  const loadErasures = () =>
+    client.api
+      .erasures()
+      .then((res) => (erasures = res.erasures))
+      .catch((err) => (errors.people = errorText(err)))
+  loadErasures()
+
+  // the numbers move only while one runs
+  $effect(() => {
+    if (erasures.every((e) => e.finished_at)) return
+    const t = setInterval(loadErasures, 3000)
+    return () => clearInterval(t)
+  })
+
+  async function retryErasure(id: string) {
+    errors.people = ''
+    try {
+      await client.api.retryErasure(id)
+    } catch (err) {
+      errors.people = errorText(err)
+    }
+    await loadErasures()
   }
 
   // --- reports ---
@@ -639,8 +667,9 @@
                 </div>
                 {#if u.deactivated}
                   <span class="chip bg-error-bg text-error-text">Deactivated</span>
-                {:else}
-                  <div class="flex gap-2">
+                {/if}
+                <div class="flex flex-wrap gap-2">
+                  {#if !u.deactivated}
                     <button class="btn" onclick={() => resetLink(u.id)}>Reset link</button>
                     {#if u.id !== app.me?.id}
                       <button
@@ -650,9 +679,31 @@
                         Deactivate
                       </button>
                     {/if}
-                  </div>
-                {/if}
+                  {/if}
+                  {#if u.id !== app.me?.id}
+                    <button
+                      class="btn btn-danger"
+                      aria-expanded={deleting === u.id}
+                      onclick={() => (deleting = deleting === u.id ? '' : u.id)}
+                    >
+                      Delete
+                    </button>
+                  {/if}
+                </div>
               </div>
+              {#if deleting === u.id}
+                <div class="ml-12 rounded-[14px] bg-stage p-3.5 max-md:ml-0">
+                  <DeleteAccount
+                    user={u}
+                    oncancel={() => (deleting = '')}
+                    ondone={() => {
+                      deleting = ''
+                      loadErasures()
+                      loadReports(reportState) // the ones about them went too
+                    }}
+                  />
+                </div>
+              {/if}
               {#if reset?.id === u.id}
                 <div class="ml-12 flex flex-col gap-1.5 rounded-[14px] bg-stage p-3.5 max-md:ml-0">
                   <div class="flex flex-wrap gap-2">
@@ -685,6 +736,37 @@
             </li>
           {/each}
         </ul>
+        {#if erasures.length}
+          <h3 class="label pt-3.5">Deleted accounts</h3>
+          <ul class="flex flex-col">
+            {#each erasures as e (e.id)}
+              <li
+                class="flex flex-wrap items-center gap-3 border-b border-hover py-2.5 text-sm last:border-0"
+              >
+                <span class="min-w-0 flex-[1_1_220px]">
+                  No. {e.user_id}
+                  <span class="text-ink-2"
+                    >· {formatTime(e.created_at)}, by {e.by_self ? 'the person' : 'an admin'}</span
+                  >
+                </span>
+                {#if e.finished_at}
+                  <span class="chip bg-ok-bg text-ok-text">Deleted</span>
+                {:else if e.error}
+                  <span class="text-error-text"
+                    >{e.error === 'storage'
+                      ? 'The file storage does not answer.'
+                      : 'Something went wrong.'} Tries again by itself.</span
+                  >
+                  <button class="btn" onclick={() => retryErasure(e.id)}>Try now</button>
+                {:else}
+                  <span class="text-ink-2"
+                    >Deleting, {e.done.toLocaleString('en')} of {e.total.toLocaleString('en')} messages</span
+                  >
+                {/if}
+              </li>
+            {/each}
+          </ul>
+        {/if}
       </section>
 
       <section

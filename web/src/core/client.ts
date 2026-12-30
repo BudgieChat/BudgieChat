@@ -21,6 +21,8 @@ export class Client {
   readonly auth: Auth
   private config: Config
   private ended = false
+  private deleting = false
+  private missed?: 'unauthorized' | 'closed' | 'logout' // how the session ended meanwhile
   private stopEffects: (() => void) | undefined
   private watchExtra: string[] = []
 
@@ -134,8 +136,32 @@ export class Client {
     this.config.onSessionEnded?.('logout')
   }
 
+  // deleteAccount deletes my account; auth_key proves the password. The server ends every
+  // session while the answer is on its way: that is this deletion, not another ending.
+  async deleteAccount(auth_key: string) {
+    this.deleting = true
+
+    try {
+      await this.api.deleteMe(auth_key)
+    } catch (e) {
+      this.deleting = false
+
+      if (this.missed) this.sessionEnded(this.missed)
+
+      throw e
+    }
+
+    await this.logout()
+  }
+
   private sessionEnded(reason: 'unauthorized' | 'closed' | 'logout') {
     if (this.ended) return
+
+    if (this.deleting) {
+      this.missed = reason
+
+      return
+    }
 
     this.ended = true
     this.stop()

@@ -166,7 +166,8 @@ func TestMigrateRebuild(t *testing.T) {
 			dnd_since TIMESTAMP,
 			nick TEXT,
 			title TEXT,
-			dnd_mode TEXT NOT NULL DEFAULT ''
+			dnd_mode TEXT NOT NULL DEFAULT '',
+			deleted_at TIMESTAMP
 		);
 		INSERT INTO users_new SELECT * FROM users;
 		DROP TABLE users;

@@ -40,7 +40,7 @@ type Store struct {
 }
 
 // idTables are the tables whose ids come from ids.
-var idTables = []string{"workspaces", "users", "sessions", "invites", "channels", "messages", "files", "user_keys", "reminders", "webhooks"}
+var idTables = []string{"workspaces", "users", "sessions", "invites", "channels", "messages", "files", "user_keys", "reminders", "webhooks", "erasures", "reports"}
 
 var _ store.Store = (*Store)(nil)
 

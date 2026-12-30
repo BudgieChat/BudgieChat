@@ -16,6 +16,8 @@ var (
 	ErrNotFound = errors.New("not found")
 	ErrConflict = errors.New("already exists") // a unique key is taken
 	ErrQuota    = errors.New("quota exceeded")
+	// ErrLastAdmin: without this account nobody could run the workspace
+	ErrLastAdmin = errors.New("the only admin")
 )
 
 // Querier runs SQL of the store's own dialect.
@@ -111,8 +113,8 @@ type UserStore interface {
 	Bot(ctx context.Context, ws int64) (model.User, error)
 }
 
-// KeyStore keeps users' key pairs. Rows are never deleted: devices keep old
-// keys to read old messages.
+// KeyStore keeps users' key pairs. Rows stay as long as the account: devices
+// keep old keys to read old messages.
 type KeyStore interface {
 	// Add stores a new key pair of the user with both of its locks. The older
 	// keys lose theirs: nothing should open them from the server any more.
@@ -282,7 +284,8 @@ type MessageStore interface {
 type FileStore interface {
 	// Reserve takes size bytes of the workspace quota (0 is no quota) and opens
 	// an uploading row that already says where its bytes will be: storage, and
-	// the key newKey makes from the id. ErrQuota when it does not fit.
+	// the key newKey makes from the id. ErrQuota when it does not fit,
+	// ErrNotFound when the user's account is deleted.
 	Reserve(ctx context.Context, ws, userID int64, kind, name, mime string, size, quota int64,
 		storage string, newKey func(id int64) string) (model.StoredFile, error)
 	// Ready marks an upload done with its real size and gives the rest of the
@@ -366,6 +369,12 @@ type NotifyStore interface {
 type PrivacyStore interface {
 	// Footprint counts what CloseAccount and the job after it would delete.
 	Footprint(ctx context.Context, ws, userID int64) (model.Footprint, error)
+	// CloseAccount empties the user row, ends the sessions and opens the job that
+	// deletes the rest. The email and nick are free again and no invite brings the
+	// account back. A second call returns the job of the first one, created false.
+	// ErrNotFound for the bot and other workspaces; ErrLastAdmin when no other
+	// active admin is left. Run it in a transaction with the checks before it.
+	CloseAccount(ctx context.Context, ws, userID int64, bySelf bool, total int, now time.Time) (e model.Erasure, created bool, err error)
 	// Export is ErrNotFound when the user has none.
 	Export(ctx context.Context, userID int64) (model.Export, error)
 	StartExport(ctx context.Context, ws, userID int64, file string, now time.Time) error

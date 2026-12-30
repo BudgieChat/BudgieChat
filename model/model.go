@@ -338,6 +338,21 @@ func (t Token) Valid() bool {
 	return true
 }
 
+// Erasure is the deletion of an account's messages and files, running or done.
+type Erasure struct {
+	ID         int64      `json:"id,string"`
+	WS         int64      `json:"-"`
+	UserID     int64      `json:"user_id,string"`
+	BySelf     bool       `json:"by_self"` // else an admin did it
+	Total      int        `json:"total"`   // messages
+	Done       int        `json:"done"`
+	Error      *string    `json:"error"` // storage or internal: why the last try stopped, null while it runs
+	Attempts   int        `json:"-"`
+	NextAt     time.Time  `json:"next_at"` // when it tries again after an error
+	CreatedAt  time.Time  `json:"created_at"`
+	FinishedAt *time.Time `json:"finished_at"`
+}
+
 // Footprint is what deleting an account would delete.
 type Footprint struct {
 	Messages int   `json:"messages"`

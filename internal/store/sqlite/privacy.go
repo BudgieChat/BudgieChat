@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"time"
 
 	"github.com/budgiechat/budgiechat/model"
@@ -11,6 +12,16 @@ import (
 
 type privacy struct{ *Store }
 
+// deletedName is what old mentions and dms of a deleted account show.
+const deletedName = "Deleted user"
+
+const erasureCols = "id, workspace_id, user_id, by_self, total, done, error, attempts, next_at, created_at, finished_at"
+
+func scanErasure(r *sql.Rows) (model.Erasure, error) {
+	var e model.Erasure
+	return e, r.Scan(&e.ID, &e.WS, &e.UserID, &e.BySelf, &e.Total, &e.Done, &e.Error, &e.Attempts, &e.NextAt, &e.CreatedAt, &e.FinishedAt)
+}
+
 func (s privacy) Footprint(ctx context.Context, ws, userID int64) (model.Footprint, error) {
 	var f model.Footprint
 	err := s.rd().QueryRowContext(ctx, `SELECT
@@ -18,6 +29,71 @@ func (s privacy) Footprint(ctx context.Context, ws, userID int64) (model.Footpri
 		count(*), coalesce(sum(size), 0), (SELECT count(*) FROM webhooks WHERE created_by = ?2 AND workspace_id = ?1) FROM files WHERE uploader_id = ?2 AND workspace_id = ?1 AND state = 'ready'`,
 		ws, userID).Scan(&f.Messages, &f.Files, &f.Bytes, &f.Webhooks)
 	return f, err
+}
+
+func (s privacy) CloseAccount(ctx context.Context, ws, userID int64, bySelf bool, total int, now time.Time) (model.Erasure, bool, error) {
+	var e model.Erasure
+	var created bool
+	err := s.atomic(ctx, func(s *Store) error {
+		var email string
+		var admin, deleted, others bool
+		err := s.wr().QueryRowContext(ctx, `SELECT email, role = 'admin' AND deactivated_at IS NULL, deleted_at IS NOT NULL,
+			EXISTS (SELECT 1 FROM users o WHERE o.workspace_id = ?1 AND o.id <> ?2 AND o.role = 'admin' AND o.deactivated_at IS NULL)
+			FROM users WHERE id = ?2 AND workspace_id = ?1 AND NOT bot`, ws, userID).Scan(&email, &admin, &deleted, &others)
+		if err != nil {
+			return fail(err)
+		}
+		if deleted {
+			e, err = oneErasure(ctx, s.wr(), "SELECT "+erasureCols+" FROM erasures WHERE user_id = ?", userID)
+			return err
+		}
+		if admin && !others {
+			return store.ErrLastAdmin
+		}
+		// the email index needs a value of its own; without an @ no invite and no login has it
+		_, err = s.wr().ExecContext(ctx, `UPDATE users SET email = ?, display_name = ?, password_hash = '', role = 'member', nick = NULL,
+			title = NULL, avatar_file_id = NULL, dnd_since = NULL, dnd_until = NULL, dnd_mode = '', reset_hash = NULL, reset_until = NULL,
+			reset_by = NULL, deactivated_at = coalesce(deactivated_at, ?), deleted_at = ? WHERE id = ?`,
+			fmt.Sprintf("deleted-%d", userID), deletedName, now, now, userID)
+		if err != nil {
+			return err
+		}
+		if _, err := s.wr().ExecContext(ctx, "DELETE FROM invites WHERE workspace_id = ? AND lower(email) = lower(?)", ws, email); err != nil {
+			return err
+		}
+		for _, q := range []string{
+			"DELETE FROM sessions WHERE user_id = ?",
+			"DELETE FROM notify_jobs WHERE user_id = ?",
+			"DELETE FROM user_keys WHERE user_id = ?",
+			"DELETE FROM reminders WHERE user_id = ?",
+			"DELETE FROM exports WHERE user_id = ?",
+			"DELETE FROM invites WHERE created_by = ? AND used_at IS NULL",
+			"UPDATE users SET reset_hash = NULL, reset_until = NULL, reset_by = NULL WHERE reset_by = ?",
+			"DELETE FROM reports WHERE user_id = ?",
+			// what they reported about others stays, without them
+			"UPDATE reports SET reporter_id = NULL, note = '' WHERE reporter_id = ?",
+		} {
+			if _, err := s.wr().ExecContext(ctx, q, userID); err != nil {
+				return err
+			}
+		}
+		created = true
+		e, err = oneErasure(ctx, s.wr(), `INSERT INTO erasures (id, workspace_id, user_id, by_self, total, next_at, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING `+erasureCols, s.newID(), ws, userID, bySelf, total, now, now)
+		return err
+	})
+	return e, created && err == nil, err
+}
+
+func oneErasure(ctx context.Context, q querier, sqlText string, args ...any) (model.Erasure, error) {
+	list, err := query(ctx, q, scanErasure, sqlText, args...)
+	if err == nil && len(list) == 0 {
+		err = store.ErrNotFound
+	}
+	if err != nil {
+		return model.Erasure{}, err
+	}
+	return list[0], nil
 }
 
 const exportCols = "user_id, workspace_id, state, file, size, attempts, requested_at, expires_at"

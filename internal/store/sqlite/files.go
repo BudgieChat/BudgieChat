@@ -19,6 +19,13 @@ func (s files) Reserve(ctx context.Context, ws, userID int64, kind, name, mime s
 	storage string, newKey func(int64) string) (model.StoredFile, error) {
 	f := model.StoredFile{WS: ws, Storage: storage, Size: size}
 	err := s.atomic(ctx, func(s *Store) error {
+		var live bool
+		if err := s.wr().QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM users WHERE id = ? AND deleted_at IS NULL)", userID).Scan(&live); err != nil {
+			return err
+		}
+		if !live {
+			return store.ErrNotFound
+		}
 		ok, err := changed(s.wr().ExecContext(ctx, `UPDATE workspaces SET storage_used = storage_used + ?2
 			WHERE id = ?1 AND (?3 = 0 OR storage_used + ?2 <= ?3)`, ws, size, quota))
 		if err != nil {

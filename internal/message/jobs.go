@@ -11,6 +11,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"slices"
 	"strconv"
 	"time"
 
@@ -23,22 +24,28 @@ import (
 
 const (
 	jobTick      = time.Minute
+	eraseBatch   = 20
 	exportFor    = 24 * time.Hour
 	exportTries  = 5
 	reportsFor   = 30 * 24 * time.Hour // a closed report stays this long
 	maxRetryWait = 6 * time.Hour
 )
 
+// erasePause is the least time between two batches: every open client gets an
+// event per message and is dropped when it falls 64 behind. Tests shorten it.
+var erasePause = 50 * time.Millisecond
+
 // Jobs are the long jobs of this package, for main to run.
 func (h *Handler) Jobs() map[string]func(context.Context) {
 	return map[string]func(context.Context){
-		"exports": func(ctx context.Context) { loop(ctx, h.wakeExport, h.ExportDue) },
+		"erasures": func(ctx context.Context) { loop(ctx, h.wakeErase, h.EraseDue) },
+		"exports":  func(ctx context.Context) { loop(ctx, h.wakeExport, h.ExportDue) },
 	}
 }
 
 // Wake makes the jobs look now instead of at the next tick.
 func (h *Handler) Wake() {
-	for _, c := range []chan struct{}{h.wakeExport} {
+	for _, c := range []chan struct{}{h.wakeErase, h.wakeExport} {
 		select {
 		case c <- struct{}{}:
 		default:
@@ -64,6 +71,209 @@ func loop(ctx context.Context, wake <-chan struct{}, job func(context.Context) e
 
 func retryIn(attempts int) time.Duration {
 	return min(time.Minute<<min(attempts, 10), maxRetryWait)
+}
+
+// errStorage: the rows are gone, the bytes of some files are not yet.
+var errStorage = errors.New("files not deleted")
+
+// EraseDue goes on with the deletions whose time came. Each step finds what is
+// left in the database, so one that stopped anywhere starts again safely.
+func (h *Handler) EraseDue(ctx context.Context) error {
+	due, err := h.st.Privacy().DueErasures(ctx, time.Now())
+	if err != nil {
+		return err
+	}
+	for _, e := range due {
+		err := h.eraseAccount(ctx, e)
+		if ctx.Err() != nil {
+			return nil // the server stops; the next start goes on
+		}
+		if err == nil {
+			slog.Info("account data deleted", "erasure", e.ID)
+			continue
+		}
+		code := "internal"
+		if errors.Is(err, errStorage) {
+			code = "storage"
+		}
+		slog.Error("account data not deleted yet", "erasure", e.ID, "attempt", e.Attempts+1, "err", err)
+		if err := h.st.Privacy().ErasureFailed(ctx, e.ID, code, time.Now().Add(retryIn(e.Attempts))); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (h *Handler) eraseAccount(ctx context.Context, e model.Erasure) error {
+	p := h.st.Privacy()
+	if err := h.dropExports(ctx); err != nil {
+		return err
+	}
+	var after []byte
+	for {
+		list, err := p.UserMessages(ctx, e.WS, e.UserID, after, eraseBatch)
+		if err != nil {
+			return err
+		}
+		if len(list) == 0 {
+			break
+		}
+		after = list[len(list)-1].ClientID
+		if err := h.eraseMessages(ctx, e, list, true); err != nil {
+			return err
+		}
+	}
+	for {
+		list, err := p.BotMessages(ctx, e.WS, e.UserID, eraseBatch)
+		if err != nil {
+			return err
+		}
+		if len(list) == 0 {
+			break
+		}
+		if err := h.eraseMessages(ctx, e, list, false); err != nil {
+			return err
+		}
+	}
+	for last := int64(0); ; {
+		list, err := p.UserReacted(ctx, e.WS, e.UserID, last, eraseBatch)
+		if err != nil {
+			return err
+		}
+		if len(list) == 0 {
+			break
+		}
+		last = list[len(list)-1].ID
+		err = h.batch(ctx, e.WS, func(tx store.Store, change func(channel, id int64)) error {
+			for _, m := range list {
+				if err := tx.Privacy().DropReactions(ctx, e.UserID, m.ID); err != nil {
+					return err
+				}
+				change(m.ChannelID, m.ID)
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+	// uploads no message used, and the avatar
+	for {
+		var n int
+		err := h.st.Tx(ctx, func(tx store.Store) error {
+			files, err := tx.Files().FreeForUser(ctx, e.WS, e.UserID, eraseBatch)
+			n = len(files)
+			if err == nil {
+				err = tx.Privacy().QueueFiles(ctx, e.ID, files)
+			}
+			return err
+		})
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			break
+		}
+	}
+	left, err := p.DropTraces(ctx, e.UserID)
+	if err != nil {
+		return err
+	}
+	for _, id := range left {
+		h.hub.LeftChannel(e.UserID, id)
+		if members, err := h.st.Channels().MemberIDs(ctx, id); err == nil {
+			h.hub.ToUsers(members, map[string]any{"type": "member.left", "channel_id": strconv.FormatInt(id, 10),
+				"user_id": strconv.FormatInt(e.UserID, 10)})
+		}
+	}
+	for {
+		files, err := p.QueuedFiles(ctx, e.ID, 100)
+		if err != nil {
+			return err
+		}
+		if len(files) == 0 {
+			break
+		}
+		for _, f := range files {
+			if err := h.files.Delete(ctx, f); err != nil {
+				return fmt.Errorf("%w: file %d: %w", errStorage, f.ID, err)
+			}
+			if err := p.FileGone(ctx, f.ID); err != nil {
+				return err
+			}
+		}
+	}
+	return p.ErasureFinished(ctx, e.ID, time.Now())
+}
+
+// eraseMessages deletes one batch the way Delete does it. Their files are
+// queued in the same transaction, so a crash loses no bytes to delete.
+func (h *Handler) eraseMessages(ctx context.Context, e model.Erasure, list []model.MessageRef, count bool) error {
+	return h.batch(ctx, e.WS, func(tx store.Store, change func(channel, id int64)) error {
+		for _, m := range list {
+			done, err := tx.Messages().Delete(ctx, m.ID)
+			if err != nil {
+				return err
+			}
+			if !done {
+				continue
+			}
+			files, err := tx.Files().FreeForMessage(ctx, m.ID)
+			if err == nil {
+				err = tx.Privacy().QueueFiles(ctx, e.ID, files)
+			}
+			if err != nil {
+				return err
+			}
+			change(m.ChannelID, m.ID)
+			if m.ParentID != nil {
+				change(m.ChannelID, *m.ParentID) // its reply count
+			}
+		}
+		if !count {
+			return nil
+		}
+		return tx.Privacy().ErasureProgress(ctx, e.ID, len(list))
+	})
+}
+
+// batch runs f in one transaction, records the messages it changed and
+// publishes them. Then it leaves the writer free for as long as it held it.
+func (h *Handler) batch(ctx context.Context, ws int64, f func(tx store.Store, change func(channel, id int64)) error) error {
+	type changed struct{ channel, id, rev int64 }
+	var list []changed
+	var err error
+	start := time.Now()
+	h.locked(func() {
+		err = h.st.Tx(ctx, func(tx store.Store) error {
+			list = list[:0]
+			err := f(tx, func(channel, id int64) {
+				if !slices.ContainsFunc(list, func(c changed) bool { return c.id == id }) {
+					list = append(list, changed{channel: channel, id: id})
+				}
+			})
+			for i := range list {
+				if err == nil {
+					list[i].rev, err = tx.Messages().RecordChange(ctx, ws, list[i].channel, list[i].id)
+				}
+			}
+			return err
+		})
+		if err == nil {
+			for _, c := range list {
+				h.publish(ctx, "message.updated", c.rev, c.id, nil)
+			}
+		}
+	})
+	if err != nil {
+		return err
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(max(erasePause, time.Since(start))):
+		return nil
+	}
 }
 
 func (h *Handler) dropExports(ctx context.Context) error {

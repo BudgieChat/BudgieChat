@@ -92,6 +92,10 @@ func (s files) FreeStale(ctx context.Context, uploadingBefore, unattachedBefore 
 		OR (kind = 'attachment' AND message_id IS NULL AND created_at < ?)`, uploadingBefore, unattachedBefore)
 }
 
+func (s files) FreeForUser(ctx context.Context, ws, userID int64, limit int) ([]model.StoredFile, error) {
+	return s.free(ctx, "id IN (SELECT id FROM files WHERE workspace_id = ? AND uploader_id = ? LIMIT ?)", ws, userID, limit)
+}
+
 // free deletes rows and gives their bytes back to their workspaces.
 func (s files) free(ctx context.Context, where string, args ...any) ([]model.StoredFile, error) {
 	var gone []model.StoredFile

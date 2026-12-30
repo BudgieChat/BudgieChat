@@ -300,6 +300,8 @@ type FileStore interface {
 	Free(ctx context.Context, id int64) ([]model.StoredFile, error)
 	FreeForMessage(ctx context.Context, messageID int64) ([]model.StoredFile, error)
 	FreeStale(ctx context.Context, uploadingBefore, unattachedBefore time.Time) ([]model.StoredFile, error)
+	// FreeForUser frees at most limit uploads of the user, avatars and unfinished ones too.
+	FreeForUser(ctx context.Context, ws, userID int64, limit int) ([]model.StoredFile, error)
 	// Reconcile sets storage_used to the real sum and returns the bytes of ready files on disk.
 	Reconcile(ctx context.Context) (int64, error)
 	// Known returns the ids of ids that have a row on disk, in any state.
@@ -375,6 +377,27 @@ type PrivacyStore interface {
 	// ErrNotFound for the bot and other workspaces; ErrLastAdmin when no other
 	// active admin is left. Run it in a transaction with the checks before it.
 	CloseAccount(ctx context.Context, ws, userID int64, bySelf bool, total int, now time.Time) (e model.Erasure, created bool, err error)
+	// DueErasures is the unfinished jobs whose time came, oldest first.
+	DueErasures(ctx context.Context, now time.Time) ([]model.Erasure, error)
+	ErasureProgress(ctx context.Context, id int64, messages int) error
+	ErasureFailed(ctx context.Context, id int64, code string, next time.Time) error
+	ErasureFinished(ctx context.Context, id int64, now time.Time) error
+	// UserMessages pages the user's live messages by client id, after nil from the start. Call lines are not in it.
+	UserMessages(ctx context.Context, ws, userID int64, after []byte, limit int) ([]model.MessageRef, error)
+	// BotMessages is live messages of the user's dm with the bot, which only they could read.
+	BotMessages(ctx context.Context, ws, userID int64, limit int) ([]model.MessageRef, error)
+	// UserReacted pages the messages the user reacted to, by message id.
+	UserReacted(ctx context.Context, ws, userID, after int64, limit int) ([]model.MessageRef, error)
+	DropReactions(ctx context.Context, userID, messageID int64) error
+	// DropTraces deletes the user's mentions, thread follows and channel
+	// memberships and returns the channels they left. Dm memberships stay: the
+	// others still need to know whose dm it was.
+	DropTraces(ctx context.Context, userID int64) ([]int64, error)
+	// QueueFiles remembers freed files until FileGone says their bytes are gone too.
+	QueueFiles(ctx context.Context, erasureID int64, files []model.StoredFile) error
+	QueuedFiles(ctx context.Context, erasureID int64, limit int) ([]model.StoredFile, error)
+	FileGone(ctx context.Context, fileID int64) error
+
 	// Export is ErrNotFound when the user has none.
 	Export(ctx context.Context, userID int64) (model.Export, error)
 	StartExport(ctx context.Context, ws, userID int64, file string, now time.Time) error

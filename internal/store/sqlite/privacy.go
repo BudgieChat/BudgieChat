@@ -96,6 +96,97 @@ func oneErasure(ctx context.Context, q querier, sqlText string, args ...any) (mo
 	return list[0], nil
 }
 
+func (s privacy) DueErasures(ctx context.Context, now time.Time) ([]model.Erasure, error) {
+	return query(ctx, s.rd(), scanErasure, "SELECT "+erasureCols+" FROM erasures WHERE finished_at IS NULL AND next_at <= ? ORDER BY next_at, id", now)
+}
+
+func (s privacy) ErasureProgress(ctx context.Context, id int64, n int) error {
+	return one(s.wr().ExecContext(ctx, "UPDATE erasures SET done = min(total, done + ?), error = NULL WHERE id = ?", n, id))
+}
+
+func (s privacy) ErasureFailed(ctx context.Context, id int64, code string, next time.Time) error {
+	return one(s.wr().ExecContext(ctx, "UPDATE erasures SET error = ?, attempts = attempts + 1, next_at = ? WHERE id = ?", code, next, id))
+}
+
+func (s privacy) ErasureFinished(ctx context.Context, id int64, now time.Time) error {
+	return one(s.wr().ExecContext(ctx, "UPDATE erasures SET done = total, error = NULL, finished_at = ? WHERE id = ?", now, id))
+}
+
+func scanRef(r *sql.Rows) (model.MessageRef, error) {
+	var m model.MessageRef
+	return m, r.Scan(&m.ID, &m.ChannelID, &m.ParentID, &m.ClientID)
+}
+
+// UserMessages walks the (user_id, client_id) index, so a page costs the same
+// however many messages the user has.
+func (s privacy) UserMessages(ctx context.Context, ws, userID int64, after []byte, limit int) ([]model.MessageRef, error) {
+	if after == nil {
+		after = []byte{}
+	}
+	return query(ctx, s.rd(), scanRef, `SELECT id, channel_id, parent_id, client_id FROM messages INDEXED BY messages_client_id_key
+		WHERE user_id = ? AND client_id > ? AND workspace_id = ? AND deleted_at IS NULL AND call IS NULL ORDER BY client_id LIMIT ?`,
+		userID, after, ws, limit)
+}
+
+func (s privacy) BotMessages(ctx context.Context, ws, userID int64, limit int) ([]model.MessageRef, error) {
+	return query(ctx, s.rd(), scanRef, `SELECT m.id, m.channel_id, m.parent_id, m.client_id FROM messages m
+		WHERE m.channel_id = (SELECT c.id FROM channels c JOIN users b ON b.workspace_id = c.workspace_id AND b.bot AND b.email = ''
+			WHERE c.workspace_id = ?1 AND c.kind = 'dm' AND c.dm_key IN (b.id || ':' || ?2, ?2 || ':' || b.id))
+		AND m.deleted_at IS NULL AND m.call IS NULL LIMIT ?3`, ws, userID, limit)
+}
+
+// UserReacted reads along the reactions' key: over all pages it is one walk of
+// the table on a reader, so no write waits and no index is needed.
+func (s privacy) UserReacted(ctx context.Context, ws, userID, after int64, limit int) ([]model.MessageRef, error) {
+	return query(ctx, s.rd(), scanRef, `SELECT DISTINCT m.id, m.channel_id, m.parent_id, m.client_id FROM reactions r JOIN messages m ON m.id = r.message_id
+		WHERE r.message_id > ? AND r.user_id = ? AND m.workspace_id = ? ORDER BY r.message_id LIMIT ?`, after, userID, ws, limit)
+}
+
+func (s privacy) DropReactions(ctx context.Context, userID, messageID int64) error {
+	_, err := s.wr().ExecContext(ctx, "DELETE FROM reactions WHERE message_id = ? AND user_id = ?", messageID, userID)
+	return err
+}
+
+func (s privacy) DropTraces(ctx context.Context, userID int64) ([]int64, error) {
+	var left []int64
+	err := s.atomic(ctx, func(s *Store) error {
+		for _, q := range []string{
+			"DELETE FROM mentions WHERE user_id = ?",
+			"DELETE FROM thread_follows WHERE user_id = ?",
+			"UPDATE channel_members SET last_read_seq = 0, muted = 0 WHERE user_id = ?",
+		} {
+			if _, err := s.wr().ExecContext(ctx, q, userID); err != nil {
+				return err
+			}
+		}
+		var err error
+		left, err = query(ctx, s.wr(), scanInt, `DELETE FROM channel_members
+			WHERE user_id = ? AND (SELECT kind FROM channels WHERE id = channel_id) <> 'dm' RETURNING channel_id`, userID)
+		return err
+	})
+	return left, err
+}
+
+func (s privacy) QueueFiles(ctx context.Context, erasureID int64, files []model.StoredFile) error {
+	for _, f := range files {
+		if _, err := s.wr().ExecContext(ctx, `INSERT INTO erasure_files (file_id, erasure_id, workspace_id, storage, storage_key, size)
+			VALUES (?, ?, ?, ?, ?, ?)`, f.ID, erasureID, f.WS, f.Storage, f.Key, f.Size); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s privacy) QueuedFiles(ctx context.Context, erasureID int64, limit int) ([]model.StoredFile, error) {
+	return query(ctx, s.rd(), scanStored, `SELECT file_id, workspace_id, storage, storage_key, size FROM erasure_files
+		WHERE erasure_id = ? ORDER BY file_id LIMIT ?`, erasureID, limit)
+}
+
+func (s privacy) FileGone(ctx context.Context, fileID int64) error {
+	_, err := s.wr().ExecContext(ctx, "DELETE FROM erasure_files WHERE file_id = ?", fileID)
+	return err
+}
+
 const exportCols = "user_id, workspace_id, state, file, size, attempts, requested_at, expires_at"
 
 func scanExport(r *sql.Rows) (model.Export, error) {

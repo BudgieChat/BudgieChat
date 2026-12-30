@@ -361,6 +361,13 @@ type Footprint struct {
 	Webhooks int   `json:"webhooks"` // they made these; the URLs keep working
 }
 
+// MessageRef is a message to delete.
+type MessageRef struct {
+	ID, ChannelID int64
+	ParentID      *int64
+	ClientID      []byte
+}
+
 // OwnMessage is a message in the export of its writer.
 type OwnMessage struct {
 	ID        int64           `json:"id,string"`

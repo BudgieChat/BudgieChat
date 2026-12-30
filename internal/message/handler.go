@@ -46,12 +46,12 @@ type Handler struct {
 	// taken every read waits, the session lookup too
 	searching chan struct{}
 
-	wakeExport chan struct{} // see Jobs
+	wakeErase, wakeExport chan struct{} // see Jobs
 }
 
 func NewHandler(st store.Store, settings *settings.Store, hub *realtime.Hub, files file.Stores, push notify.Deliverer, lic *license.Store) *Handler {
 	return &Handler{st: st, settings: settings, hub: hub, files: files, push: push, license: lic,
-		searching: make(chan struct{}, 2), wakeExport: make(chan struct{}, 1)}
+		searching: make(chan struct{}, 2), wakeErase: make(chan struct{}, 1), wakeExport: make(chan struct{}, 1)}
 }
 
 // locked runs f under pubMu. The unlock is deferred: a panic in f, which

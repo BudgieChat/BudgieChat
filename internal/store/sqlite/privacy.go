@@ -38,6 +38,12 @@ func (s privacy) Export(ctx context.Context, userID int64) (model.Export, error)
 	return list[0], nil
 }
 
+func (s privacy) StartExport(ctx context.Context, ws, userID int64, file string, now time.Time) error {
+	_, err := s.wr().ExecContext(ctx, `INSERT OR REPLACE INTO exports (user_id, workspace_id, state, file, next_at, requested_at)
+		VALUES (?, ?, 'preparing', ?, ?, ?)`, userID, ws, file, now, now)
+	return err
+}
+
 func (s privacy) DueExports(ctx context.Context, now time.Time) ([]model.Export, error) {
 	return query(ctx, s.rd(), scanExport, "SELECT "+exportCols+" FROM exports WHERE state = 'preparing' AND next_at <= ? ORDER BY requested_at", now)
 }

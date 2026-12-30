@@ -73,6 +73,7 @@ func New(d Deps) http.Handler {
 		d.Worker.Publish = hub.Publish
 		d.Worker.Digest = deliver.Digest
 	}
+	users.Wake = messages.Wake
 	uploads := file.NewHandler(db, st, files)
 	writes := newWriteLimit(st)
 	reads := newReadLimit()
@@ -106,6 +107,9 @@ func New(d Deps) http.Handler {
 	mux.Handle("PUT /api/me/avatar", a.Require(writes.wrap(users.PutAvatar)))
 	mux.Handle("DELETE /api/me/avatar", a.Require(writes.wrap(users.DeleteAvatar)))
 	mux.Handle("POST /api/me/verify", a.Require(account.wrap(users.Verify)))
+	mux.Handle("POST /api/me/export", a.Require(account.wrap(users.StartExport)))
+	mux.Handle("GET /api/me/export", a.Require(users.ExportStatus))
+	mux.Handle("GET /api/me/export/file", a.Require(users.ExportFile))
 	mux.Handle("GET /api/users", a.Require(users.List))
 	mux.Handle("POST /api/users/{id}/reset-link", a.RequireAdmin(users.CreateResetLink))
 	mux.Handle("POST /api/users/{id}/deactivate", a.RequireAdmin(users.Deactivate))

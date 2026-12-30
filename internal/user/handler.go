@@ -34,11 +34,13 @@ type Handler struct {
 	files     file.Stores
 	license   *license.Store
 	setup     string // the code Setup asks for; empty refuses every setup
+	// Wake starts the background jobs now; a job in the database is found without it too
+	Wake func()
 }
 
 func NewHandler(st store.Store, settings *settings.Store, hub *realtime.Hub, files file.Stores, lic *license.Store, setupCode string) *Handler {
 	return &Handler{st: st, settings: settings, limiter: newLimiter(loginBuckets), passwords: newLimiter(1 << 14), decoding: newSem(2), hub: hub, files: files,
-		license: lic, setup: setupCode}
+		license: lic, setup: setupCode, Wake: func() {}}
 }
 
 // updated tells the workspace that a user changed: joined, came back or left.

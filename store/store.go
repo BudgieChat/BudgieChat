@@ -368,6 +368,7 @@ type PrivacyStore interface {
 	Footprint(ctx context.Context, ws, userID int64) (model.Footprint, error)
 	// Export is ErrNotFound when the user has none.
 	Export(ctx context.Context, userID int64) (model.Export, error)
+	StartExport(ctx context.Context, ws, userID int64, file string, now time.Time) error
 	DueExports(ctx context.Context, now time.Time) ([]model.Export, error)
 	// ExportReady, ExportLater and ExportFailed are ErrNotFound when file is not
 	// the export being made any more, as after the account was deleted.

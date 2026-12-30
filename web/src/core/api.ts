@@ -2,9 +2,12 @@
 import type { FetchLike } from './adapters'
 import type {
   Channel,
+  DataExport,
   Device,
   DND,
+  Erasure,
   FileInfo,
+  Footprint,
   Invite,
   InviteCreated,
   KeyRecord,
@@ -19,6 +22,8 @@ import type {
   PasswordFields,
   PushStatus,
   Reminder,
+  Report,
+  ReportReason,
   ResetLink,
   Role,
   Setting,
@@ -248,6 +253,31 @@ export class Api {
     kid: string
     locked: string
   }) => this.request('POST', '/me/password', b)
+
+  // --- deletion and export: auth_key proves the password again ---
+
+  // the password and what would go; user_id is for admins, about someone else
+  verify = (auth_key: string, user_id?: string) =>
+    this.request<Footprint>('POST', '/me/verify', { auth_key, user_id })
+  deleteMe = (auth_key: string) => this.request<{ erasure: Erasure }>('DELETE', '/me', { auth_key })
+  deleteUser = (id: string, auth_key: string, email: string) =>
+    this.request<{ erasure: Erasure }>('DELETE', `/users/${enc(id)}`, { auth_key, email })
+  erasures = () => this.request<{ erasures: Erasure[] }>('GET', '/admin/erasures')
+  retryErasure = (id: string) => this.request('POST', `/admin/erasures/${enc(id)}/retry`)
+  startExport = (auth_key: string) => this.request<DataExport>('POST', '/me/export', { auth_key })
+  exportStatus = () => this.request<DataExport>('GET', '/me/export')
+
+  // --- reports ---
+
+  // text is what this app shows of an encrypted message, which the server cannot read
+  reportMessage = (id: string, b: { reason: ReportReason; note: string; text?: string }) =>
+    this.request<{ created: boolean }>('POST', `/messages/${enc(id)}/report`, b)
+  reportUser = (id: string, b: { reason: ReportReason; note: string }) =>
+    this.request<{ created: boolean }>('POST', `/users/${enc(id)}/report`, b)
+  reports = (state: 'open' | 'closed' = 'open') =>
+    this.request<{ reports: Report[] }>('GET', `/admin/reports${query({ state })}`)
+  closeReport = (id: string) => this.request('POST', `/admin/reports/${enc(id)}/close`)
+  deleteReported = (id: string) => this.request('DELETE', `/admin/reports/${enc(id)}/message`)
 
   // --- users ---
 

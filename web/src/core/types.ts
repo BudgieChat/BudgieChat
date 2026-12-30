@@ -23,6 +23,7 @@ export interface User {
   role: Role
   dnd: DND | null
   deactivated: boolean
+  deleted?: boolean // the account is gone; only the id and a fixed name are left
   avatar_url: string | null
   key: PublicKey | null // the newest key pair; messages to them are sealed to it
   bot?: boolean // budgie, which posts reminders; its dm is read only
@@ -49,6 +50,7 @@ export interface Me extends User {
   workspace: { uid: string; name: string }
   license: License | null
   pro_build: boolean // the server binary has the Pro module
+  privacy?: boolean // the server has deletion, export and reports; missing before 0.2.0
 }
 
 // A Pro license as the server checked it. on is false after grace_until.
@@ -167,6 +169,55 @@ export interface MessageInfo {
   message: Message
   channel: Channel | null
   sender_name: string
+}
+
+// What a deletion would take, from POST /me/verify.
+export interface Footprint {
+  messages: number
+  files: number
+  bytes: number
+  webhooks: number // they made these; the URLs keep working
+  only_admin: boolean
+}
+
+// A deleted account whose messages and files go in the background.
+export interface Erasure {
+  id: string
+  user_id: string
+  by_self: boolean
+  total: number
+  done: number
+  error: 'storage' | 'internal' | null
+  next_at: string
+  created_at: string
+  finished_at: string | null
+}
+
+export interface DataExport {
+  state: 'none' | 'preparing' | 'ready' | 'failed'
+  size: number
+  requested_at: string | null
+  expires_at: string | null
+}
+
+export type ReportReason = 'spam' | 'harassment' | 'violence_sexual' | 'other'
+
+export interface Report {
+  id: string
+  user_id: string
+  reporter_id: string | null
+  message_id: string | null // null: about the person
+  reason: ReportReason
+  note: string
+  text: string
+  sealed: boolean // the text came from the reporter's app, the server could not check it
+  files: number
+  created_at: string
+  closed_at: string | null
+  closed_by: string | null
+  channel_kind: Channel['kind'] | null
+  channel_name: string | null
+  message_deleted: boolean
 }
 
 export interface Setting {

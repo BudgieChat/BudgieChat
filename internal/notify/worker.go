@@ -32,6 +32,8 @@ type Worker struct {
 
 	// Reminders fire every second next to the pushes; nil for none. Set it before Run.
 	Reminders Reminders
+	// Jobs are longer jobs by name, each for its own goroutine; main runs them
+	Jobs map[string]func(ctx context.Context)
 	// DNDRule is the rule of a dnd's mode in the workspace, nil for plain dnd.
 	// Publish and Digest tell the user how many notifications a quiet phase
 	// kept back: on the socket, and on the phones when away. Set them before Run.

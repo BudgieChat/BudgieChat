@@ -68,6 +68,7 @@ func New(d Deps) http.Handler {
 	}
 	if d.Worker != nil {
 		d.Worker.Reminders = messages
+		d.Worker.Jobs = messages.Jobs()
 		d.Worker.DNDRule = lic.DNDRule
 		d.Worker.Publish = hub.Publish
 		d.Worker.Digest = deliver.Digest

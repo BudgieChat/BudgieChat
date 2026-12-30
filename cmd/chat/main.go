@@ -342,6 +342,9 @@ func run() error {
 	}
 	// after server.New, which gives it the reminders and the dnd modes
 	bg.Go(func() { keep(ctx, "notify worker", worker.Run) })
+	for name, job := range worker.Jobs {
+		bg.Go(func() { keep(ctx, name, job) })
+	}
 	// Shutdown does not wait for hijacked websockets
 	srv.RegisterOnShutdown(hub.CloseAll)
 	errc := make(chan error, 2)

@@ -366,6 +366,23 @@ type NotifyStore interface {
 type PrivacyStore interface {
 	// Footprint counts what CloseAccount and the job after it would delete.
 	Footprint(ctx context.Context, ws, userID int64) (model.Footprint, error)
+	// Export is ErrNotFound when the user has none.
+	Export(ctx context.Context, userID int64) (model.Export, error)
+	DueExports(ctx context.Context, now time.Time) ([]model.Export, error)
+	// ExportReady, ExportLater and ExportFailed are ErrNotFound when file is not
+	// the export being made any more, as after the account was deleted.
+	ExportReady(ctx context.Context, userID int64, file string, size int64, expires time.Time) error
+	ExportLater(ctx context.Context, userID int64, file string, next time.Time) error
+	ExportFailed(ctx context.Context, userID int64, file string, expires time.Time) error
+	// DropExports deletes expired exports and returns the files of those that stay.
+	DropExports(ctx context.Context, now time.Time) (keep []string, err error)
+	// OwnMessages calls f for each live message of the user in channels they can still read, oldest first.
+	OwnMessages(ctx context.Context, ws, userID int64, f func(model.OwnMessage) error) error
+	// OwnFiles is the ready uploads of the user in those channels, unsent ones and the avatar.
+	OwnFiles(ctx context.Context, ws, userID int64) ([]model.OwnFile, error)
+	OwnReactions(ctx context.Context, ws, userID int64) ([]model.OwnReaction, error)
+	OwnSessions(ctx context.Context, userID int64) ([]model.OwnSession, error)
+	UserCreated(ctx context.Context, userID int64) (time.Time, error)
 }
 
 // ReportStore keeps reports. The admin methods never show or change a report

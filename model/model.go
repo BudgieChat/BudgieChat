@@ -345,3 +345,49 @@ type Footprint struct {
 	Bytes    int64 `json:"bytes"`
 	Webhooks int   `json:"webhooks"` // they made these; the URLs keep working
 }
+
+// OwnMessage is a message in the export of its writer.
+type OwnMessage struct {
+	ID        int64           `json:"id,string"`
+	ChannelID int64           `json:"channel_id,string"`
+	Channel   string          `json:"channel"`
+	ThreadID  *int64          `json:"thread_id,string"`
+	CreatedAt time.Time       `json:"created_at"`
+	EditedAt  *time.Time      `json:"edited_at"`
+	Body      string          `json:"body"`
+	E2E       json.RawMessage `json:"e2e,omitempty"` // an encrypted message, as the server has it
+}
+
+// OwnFile is an uploaded file in the export of its uploader.
+type OwnFile struct {
+	StoredFile
+	MessageID *int64
+	Name      string
+	CreatedAt time.Time
+}
+
+// OwnReaction is a reaction in the export of who gave it.
+type OwnReaction struct {
+	MessageID int64     `json:"message_id,string"`
+	Emoji     string    `json:"emoji"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// OwnSession is a logged in device in the export of its user.
+type OwnSession struct {
+	Platform   string    `json:"platform"`
+	DeviceName string    `json:"device_name"`
+	CreatedAt  time.Time `json:"created_at"`
+	LastSeenAt time.Time `json:"last_seen_at"`
+}
+
+// Export is a user's data copy.
+type Export struct {
+	UserID, WS  int64
+	State       string // preparing, ready or failed
+	File        string
+	Size        int64
+	Attempts    int
+	RequestedAt time.Time
+	ExpiresAt   *time.Time
+}
